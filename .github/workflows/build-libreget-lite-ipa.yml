@@ -64,7 +64,7 @@ jobs:
             -o "$RUNNER_TEMP/native-parser-fixtures"
           "$RUNNER_TEMP/native-parser-fixtures"
 
-      - name: Test app-owned streaming, iOS download recovery and video auto-save
+      - name: Test app-owned streaming, iOS download recovery and video/GIF auto-save
         run: python3 libreget-ios/tests/run_download_validation.py
 
       - name: Test user Douyin share, streaming and full download
@@ -78,6 +78,17 @@ jobs:
             libreget-ios/tests/LiveDouyinSmoke.swift \
             -o "$RUNNER_TEMP/live-douyin-smoke"
           "$RUNNER_TEMP/live-douyin-smoke" "$RUNNER_TEMP/douyin-live"
+
+      - name: Test user X animated source and real GIF conversion
+        run: |
+          swiftc -parse-as-library -target "$(uname -m)-apple-macosx13.0" \
+            libreget-ios/LibreGetLite/LibreGetLite/MediaModels.swift \
+            libreget-ios/LibreGetLite/LibreGetLite/NativeMediaParser.swift \
+            libreget-ios/LibreGetLite/LibreGetLite/AppOwnedStreamDownloader.swift \
+            libreget-ios/LibreGetLite/LibreGetLite/GIFExporter.swift \
+            libreget-ios/tests/LiveXGIFSmoke.swift \
+            -o "$RUNNER_TEMP/live-x-gif-smoke"
+          "$RUNNER_TEMP/live-x-gif-smoke" "$RUNNER_TEMP/x-gif-live"
 
       - name: Prepare embedded Python and yt-dlp
         run: python3 libreget-ios/LibreGetLite/scripts/prepare_python_runtime.py
@@ -114,8 +125,8 @@ jobs:
           test -d "$app_path"
           /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app_path/Info.plist" | grep -qx 'com.openselena.libreget.ioslite'
           /usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$app_path/Info.plist" | grep -qx '16.0'
-          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app_path/Info.plist" | grep -qx '0.2.4'
-          /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app_path/Info.plist" | grep -qx '6'
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app_path/Info.plist" | grep -qx '0.2.5'
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app_path/Info.plist" | grep -qx '7'
           /usr/libexec/PlistBuddy -c 'Print :UIBackgroundModes' "$app_path/Info.plist" | grep -q 'audio'
           test -n "$(/usr/libexec/PlistBuddy -c 'Print :NSPhotoLibraryAddUsageDescription' "$app_path/Info.plist")"
           xcrun lipo "$app_path/LibreGetLite" -verify_arch arm64
@@ -175,6 +186,7 @@ jobs:
           path: |
             ${{ runner.temp }}/libreget-download-validation/*.json
             ${{ runner.temp }}/libreget-download-validation/*.log
+            ${{ runner.temp }}/libreget-download-validation/gif-exporter-fixtures-output/*.gif
             ${{ runner.temp }}/signed-entitlements.plist
           if-no-files-found: ignore
           retention-days: 14
@@ -185,6 +197,15 @@ jobs:
         with:
           name: LibreGet-Douyin-validation
           path: ${{ runner.temp }}/douyin-live/douyin-swift-report.json
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Upload X GIF sample validation report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: LibreGet-X-GIF-validation
+          path: ${{ runner.temp }}/x-gif-live/x-gif-swift-report.json
           if-no-files-found: ignore
           retention-days: 14
 
