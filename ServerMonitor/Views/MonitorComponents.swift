@@ -238,19 +238,14 @@ struct ServerCard: View {
                     if !node.os.isEmpty { Pill(title: node.os, color: .secondary) }
                     if node.ipv4 != nil { Pill(title: "IPv4", color: MonitorStyle.mint) }
                     if node.ipv6 != nil { Pill(title: "IPv6", color: MonitorStyle.mint) }
-                    if let route = node.routeReport, !route.paths.isEmpty {
-                        ForEach(route.paths) { path in
-                            Pill(title: path.badge, color: route.isStale() ? .secondary : MonitorStyle.blue)
-                                .accessibilityLabel("线路检测，\(path.badge)，\(route.ipVersionLabel)，\(route.directionLabel)")
-                        }
-                        if route.isStale() { Pill(title: "线路待重测", color: .secondary) }
-                    } else {
-                        Pill(title: "线路未检测", color: .secondary)
-                    }
                     ForEach(Array(node.tags.enumerated()), id: \.offset) { _, tag in
                         Pill(title: tag, color: MonitorStyle.violet)
                     }
                 }
+            }
+            VStack(spacing: 8) {
+                RouteDirectionPanel(direction: .forward, measurement: node.routeReport?.forward)
+                RouteDirectionPanel(direction: .returnRoute, measurement: node.routeReport?.returnRoute)
             }
             Divider()
             VStack(spacing: 11) {
@@ -312,5 +307,117 @@ struct ServerCard: View {
         .background(MonitorStyle.card, in: RoundedRectangle(cornerRadius: 17))
         .overlay(RoundedRectangle(cornerRadius: 17).stroke(Color.primary.opacity(0.035), lineWidth: 1))
         .contentShape(RoundedRectangle(cornerRadius: 17))
+    }
+}
+
+/// Shared by the dashboard and details so neither direction disappears into a scrolling badge strip.
+struct RouteDirectionPanel: View {
+    let direction: RouteDirection
+    let measurement: RouteMeasurement?
+    var detailed = false
+
+    private var tint: Color { direction == .forward ? MonitorStyle.blue : MonitorStyle.mint }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Label(direction.title, systemImage: direction.symbol)
+                    .font(.system(size: 12, weight: .bold)).foregroundColor(tint)
+                Text(direction.caption).font(.system(size: 10)).foregroundColor(.secondary)
+                Spacer(minLength: 0)
+            }
+            if let measurement {
+                HStack(spacing: 5) {
+                    Text(measurement.ipVersionLabel)
+                    Text("·")
+                    Text(measurement.checkedAt.formatted(date: .numeric, time: .shortened))
+                    Spacer(minLength: 0)
+                }.font(.system(size: 9)).foregroundColor(.secondary)
+                if measurement.isStale() {
+                    Text("超过 48 小时 · 待重测，下方为上次结果")
+                        .font(.system(size: 10)).foregroundColor(.orange)
+                }
+                Text(measurement.cn2Summary)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(measurement.containsCN2 ? .red : .secondary)
+                ForEach(measurement.paths) { path in
+                    pathView(path, stale: measurement.isStale())
+                }
+            } else {
+                Text("\(direction.title)未检测").font(.system(size: 11)).foregroundColor(.secondary)
+                if detailed {
+                    Text(direction == .forward ? "等待国内测点向 VPS 发起探测。" : "等待 VPS 向国内目标发起探测。")
+                        .font(.system(size: 10)).foregroundColor(.secondary)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(11)
+        .background(tint.opacity(0.045), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(tint.opacity(0.14), lineWidth: 1))
+    }
+
+    private func pathView(_ path: RoutePath, stale: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(direction == .forward ? "\(path.carrier)测点" : "\(path.carrier)目标")
+                .font(.system(size: 10, weight: .semibold)).foregroundColor(.secondary)
+            if path.backbones.isEmpty {
+                Text("无法判断 · 未识别到表内 ASN")
+                    .font(.system(size: 11)).foregroundColor(.secondary)
+            } else {
+                ForEach(path.backbones) { backbone in
+                    backboneView(backbone, stale: stale)
+                }
+            }
+            // The source is essential for a forward measurement even in the compact card.
+            if direction == .forward || detailed {
+                Text("来源：\(path.source ?? (direction == .forward ? "测点未提供" : "VPS 本机"))")
+                    .font(.system(size: 9)).foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if detailed {
+                Text("目标：\(path.target)")
+                    .font(.system(size: 10, design: .monospaced)).textSelection(.enabled)
+                Text(path.reachedTarget ? "已到达目标" : "未确认到达目标 · 已显示可见网段")
+                    .font(.system(size: 10)).foregroundColor(path.reachedTarget ? .secondary : .orange)
+                if !path.evidence.isEmpty {
+                    Text(path.evidence.joined(separator: " → "))
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundColor(.secondary).textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            } else if !path.reachedTarget {
+                Text("未确认到达目标").font(.system(size: 9)).foregroundColor(.orange)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func backboneView(_ backbone: RouteBackbone, stale: Bool) -> some View {
+        let color = stale ? Color.secondary : backboneColor(backbone)
+        return HStack(alignment: .top, spacing: 6) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("\(backbone.asn) · \(backbone.name)")
+                    .font(.system(size: 11, weight: .semibold))
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(backbone.carrier).font(.system(size: 9)).foregroundColor(.secondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Text(backbone.tier)
+                .font(.system(size: 9, weight: .semibold))
+                .padding(.horizontal, 5).padding(.vertical, 3)
+                .background(color.opacity(0.09), in: RoundedRectangle(cornerRadius: 4))
+                .fixedSize()
+        }
+        .foregroundColor(color)
+        .accessibilityElement(children: .combine)
+    }
+
+    private func backboneColor(_ backbone: RouteBackbone) -> Color {
+        switch backbone.carrier {
+        case "中国电信": return .red
+        case "中国联通": return MonitorStyle.violet
+        default: return MonitorStyle.mint
+        }
     }
 }

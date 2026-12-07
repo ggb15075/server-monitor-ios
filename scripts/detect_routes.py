@@ -2,14 +2,16 @@
 """Bounded IPv4 return-route measurement using NextTrace 1.7.6.
 
 No administrator credentials are required or read. stdout contains one route
-report; diagnostics go to stderr. An optional node-scoped upload uses only the
-existing Agent endpoint and token to update this node's public remark.
+report; diagnostics go to stderr. An optional upload uses only the existing
+Agent endpoint and token. The panel's route hub merges this node's return report
+with the separately measured forward report and current public remark.
 """
 
 from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+from html import escape
 import ipaddress
 import json
 from pathlib import Path
@@ -26,18 +28,17 @@ TARGETS = (
     ("mobile", "移动", "211.136.192.6"),
 )
 
-# A target carrier and the backbone carrying traffic to it need not match.
-# Preserve observed special backbone segments across carriers before considering
-# the target's ordinary domestic network. These labels do not prove a product tier.
-SPECIAL_BACKBONES = {
-    "AS4809": "电信CN2",
-    "AS9929": "联通9929",
-    "AS58807": "移动CMIN2",
-    "AS58453": "移动CMI",
-}
-ORDINARY_BACKBONES = {
-    "电信": (("AS4134", "电信163"),),
-    "联通": (("AS4837", "联通169"),),
+# Names describe the ASN's network family. In particular, AS4809 by itself
+# cannot distinguish a commercial CN2 GT service from CN2 GIA.
+ROUTE_CATALOG = {
+    "AS58807": {"carrier": "中国移动", "name": "CMIN2 / CMI2", "level": "精品"},
+    "AS58453": {"carrier": "中国移动", "name": "CMI", "level": "普通"},
+    "AS4809": {"carrier": "中国电信", "name": "CN2（GT / GIA）", "level": "精品"},
+    "AS36678": {"carrier": "中国电信", "name": "CTGNet / CTG", "level": "精品"},
+    "AS4134": {"carrier": "中国电信", "name": "ChinaNet（163 骨干网）", "level": "普通"},
+    "AS9929": {"carrier": "中国联通", "name": "CUII（A 网）", "level": "精品"},
+    "AS10099": {"carrier": "中国联通", "name": "CUG", "level": "精品"},
+    "AS4837": {"carrier": "中国联通", "name": "China169（骨干网）", "level": "普通"},
 }
 
 
@@ -49,6 +50,25 @@ def normalized_asn(value: Any) -> str | None:
     if not match or int(match.group(1)) > 4294967295:
         return None
     return "AS" + str(int(match.group(1)))
+
+
+def observed_lines(evidence: Any) -> list[dict[str, str]]:
+    """Map explicit ASN evidence in observation order, keeping every known segment."""
+    if not isinstance(evidence, (list, tuple)):
+        return []
+    lines = []
+    seen: set[str] = set()
+    for value in evidence:
+        asn = normalized_asn(value)
+        if asn in ROUTE_CATALOG and asn not in seen:
+            seen.add(asn)
+            lines.append({"asn": asn, **ROUTE_CATALOG[asn]})
+    return lines
+
+
+def route_label(evidence: Any) -> str:
+    return " + ".join(f"{line['asn']} · {line['carrier']} · {line['name']}"
+                      for line in observed_lines(evidence))
 
 
 def parse_trace(stdout: str, carrier: str, target: str) -> dict[str, Any]:
@@ -111,17 +131,9 @@ def parse_trace(stdout: str, carrier: str, target: str) -> dict[str, Any]:
             if asn and asn not in seen:
                 seen.add(asn)
                 path["evidence"].append(asn)
-    observed_special = [SPECIAL_BACKBONES[asn] for asn in path["evidence"]
-                        if asn in SPECIAL_BACKBONES]
-    if observed_special:
-        # Several special backbone segments may be visible. Keep them in path
-        # observation order instead of inventing a single dominant carrier.
-        path["label"] = " + ".join(observed_special)
-        return path
-    for asn, label in ORDINARY_BACKBONES.get(carrier, ()):
-        if asn in seen:
-            path["label"] = label
-            break
+    # An ordinary domestic tail must remain visible alongside premium transit;
+    # neither the target carrier nor a priority list is a reason to hide it.
+    path["label"] = route_label(path["evidence"])
     return path
 
 
@@ -181,23 +193,158 @@ def agent_endpoint_and_token(config_path: Path) -> tuple[str, str]:
                 or not token or len(token) > 4096 or parts.port == 0):
             raise ValueError("invalid agent settings")
         api = urlunsplit((parts.scheme, parts.netloc,
-                          parts.path.rstrip("/") + "/api/clients/v2/rpc", "", ""))
+                          parts.path.rstrip("/") + "/api/yunshao/routes", "", ""))
         return api, token
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
         raise ValueError("Cannot read a valid endpoint and token from the agent config.") from error
 
 
+def markdown_text(value: Any, limit: int = 256) -> str:
+    """Keep measured metadata as text in Markdown, including table cells."""
+    text = escape(str(value)[:limit]).replace("\r", " ").replace("\n", " ")
+    for character in "\\`*_{}[]()#!":
+        text = text.replace(character, "\\" + character)
+    return text.replace("|", "&#124;")
+
+
+def measurement_time(value: Any) -> str:
+    try:
+        checked = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        if checked.tzinfo is None:
+            return markdown_text(value)
+        from datetime import timedelta
+        return checked.astimezone(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M:%S（北京时间）")
+    except (ValueError, TypeError, OverflowError):
+        return markdown_text(value or "未提供")
+
+
+def render_measurement(report: dict[str, Any] | None, title: str) -> str:
+    """Human-readable route evidence, also used by the panel's forward worker."""
+    lines = [f"### {markdown_text(title)}", ""]
+    if report is None:
+        return "\n".join(lines + ["线路未检测", ""])
+    lines.extend([f"检测时间：{measurement_time(report.get('checked_at'))}  ",
+                  f"{markdown_text(report.get('direction', '方向未提供'))} · "
+                  f"{markdown_text(report.get('ip_version', 'IP 协议未提供'))}", ""])
+    paths = report.get("paths", [])
+    if not isinstance(paths, list) or not paths:
+        lines.extend(["无可用路径，无法判断线路。", ""])
+    for path in paths[:3]:
+        if not isinstance(path, dict):
+            continue
+        lines.extend([f"**{markdown_text(path.get('carrier', '测点'))}**", ""])
+        if path.get("source"):
+            lines.extend([f"来源：{markdown_text(path['source'])}  "])
+        reached = "已到达目标" if path.get("reached_target") is True else "未确认到达目标"
+        lines.extend([f"目标：{markdown_text(path.get('target', '未提供'))} · {reached}", ""])
+        evidence = path.get("evidence", [])
+        catalog = observed_lines(evidence)
+        if catalog:
+            lines.extend(["| ASN | 运营商 | 线路名称 | 级别 |",
+                          "| --- | --- | --- | --- |"])
+            for line in catalog:
+                lines.append(f"| **{line['asn']}** | {line['carrier']} | **{line['name']}** | {line['level']} |")
+        else:
+            lines.append("未识别到已收录线路，无法判断。")
+        asns = []
+        if isinstance(evidence, list):
+            asns = [asn for value in evidence[:64] if (asn := normalized_asn(value))]
+        lines.extend(["", "可见 ASN：" + (" → ".join(asns) if asns else "未获得有效 ASN"), ""])
+    lines.extend(["级别表示该 ASN 对应的网络类别；AS4809 归为 CN2，GT / GIA 尚未区分。", ""])
+    return "\n".join(lines)
+
+
+def route_markers(forward: bool = False) -> tuple[str, str]:
+    name = "yunshao-forward-v1" if forward else "yunshao-route-v1"
+    return f"[{name}]", f"[/{name}]"
+
+
+def display_markers(forward: bool = False) -> tuple[str, str]:
+    name = "yunshao-forward-display-v1" if forward else "yunshao-return-display-v1"
+    return f"<!-- {name}:start -->", f"<!-- {name}:end -->"
+
+
+def render_route_block(report: dict[str, Any] | None, forward: bool = False) -> str:
+    """An independently replaceable direction, with machine data folded away."""
+    start, end = display_markers(forward)
+    title = "去程线路 · 中国大陆 → VPS" if forward else "回程线路 · VPS → 中国大陆"
+    content = start + "\n\n" + render_measurement(report, title)
+    if report is not None:
+        opening, closing = route_markers(forward)
+        # These substitutions retain valid JSON while preventing report strings
+        # from ending a code fence, details element or versioned data block.
+        document = json.dumps(report, ensure_ascii=False, separators=(",", ":"))
+        for character, replacement in (("<", "\\u003c"), (">", "\\u003e"),
+                                       ("&", "\\u0026"), ("`", "\\u0060"), ("/", "\\/")):
+            document = document.replace(character, replacement)
+        content += ("\n<details><summary>查看原始检测报告</summary>\n\n```json\n" + opening + "\n"
+                    + document + "\n" + closing + "\n```\n\n</details>\n")
+    return content + "\n" + end
+
+
+def extract_measurement(remark: str, forward: bool = False) -> dict[str, Any] | None:
+    opening, closing = route_markers(forward)
+    if opening not in remark:
+        return None
+    payload = remark.split(opening, 1)[1].split(closing, 1)
+    if len(payload) != 2:
+        return None
+    try:
+        report = json.loads(payload[0])
+        return report if isinstance(report, dict) and report.get("schema") == 1 else None
+    except (ValueError, TypeError):
+        return None
+
+
+def replace_measurement(remark: str, report: dict[str, Any], forward: bool = False) -> str:
+    """Replace this direction only; never reinterpret the other as its reverse."""
+    if not isinstance(remark, str) or len(remark.encode("utf-8")) > 65536:
+        raise ValueError("The existing public remark is invalid or exceeds 64 KiB.")
+    start, end = display_markers(forward)
+    opening, closing = route_markers(forward)
+    block = render_route_block(report, forward)
+    pattern = re.escape(start) + r".*?" + re.escape(end)
+    if start in remark:
+        if end not in remark:
+            raise ValueError("The saved route display is incomplete; public remark was left unchanged.")
+        updated = re.sub(pattern, lambda _: block, remark, flags=re.DOTALL)
+    else:
+        # Migrate only the known old detector wrapper, without swallowing a
+        # user's surrounding details or the independently saved other direction.
+        legacy = (r"<details>\s*<summary>云哨线路检测</summary>\s*" + re.escape(opening)
+                  + r".*?" + re.escape(closing) + r"\s*</details>")
+        if re.search(legacy, remark, flags=re.DOTALL):
+            updated = re.sub(legacy, lambda _: block, remark, flags=re.DOTALL)
+        elif opening in remark:
+            if closing not in remark:
+                raise ValueError("The saved route report is incomplete; public remark was left unchanged.")
+            updated = re.sub(re.escape(opening) + r".*?" + re.escape(closing),
+                             lambda _: block, remark, flags=re.DOTALL)
+        else:
+            updated = remark.rstrip() + ("\n\n" if remark.strip() else "") + block
+    other_start, _ = display_markers(not forward)
+    other_opening, _ = route_markers(not forward)
+    if other_start not in updated and other_opening not in updated:
+        placeholder = render_route_block(None, not forward)
+        if forward:
+            updated += "\n\n" + placeholder
+        else:
+            updated = updated.replace(block, placeholder + "\n\n" + block, 1)
+    if len(updated.encode("utf-8")) > 65536:
+        raise ValueError("The combined public remark exceeds 64 KiB.")
+    return updated
+
+
 def upload_report(report: dict[str, Any], config_path: Path, prefix: str = "",
                   runner: Any = subprocess.run) -> bool:
+    """Submit to the panel's single writer; no direct basicInfo overwrite fallback.
+
+    prefix remains an accepted argument for existing service invocations. The
+    panel always merges its current public remark, so stale local prefixes are
+    intentionally not sent or used as the source of saved remarks.
+    """
     endpoint, token = agent_endpoint_and_token(config_path)
-    document = json.dumps(report, ensure_ascii=False, separators=(",", ":"))
-    remark = prefix.rstrip() + ("\n" if prefix.strip() else "")
-    remark += "<details><summary>云哨线路检测</summary>\n\n[yunshao-route-v1]\n"
-    remark += document + "\n[/yunshao-route-v1]\n\n</details>"
-    if len(remark.encode("utf-8")) > 65536:
-        raise ValueError("The combined public remark exceeds 64 KiB.")
-    body = json.dumps({"jsonrpc": "2.0", "id": "yunshao-route", "token": token,
-                       "method": "agent.basicInfo", "params": {"info": {"public_remark": remark}}},
+    body = json.dumps({"token": token, "report": report},
                       ensure_ascii=False, separators=(",", ":"))
     command = ["curl", "--silent", "--show-error", "--request", "POST",
                "--header", "Content-Type: application/json", "--data-binary", "@-",
@@ -214,10 +361,8 @@ def upload_report(report: dict[str, Any], config_path: Path, prefix: str = "",
             if completed.returncode or not separator or not status.isdigit() or not 200 <= int(status) < 300:
                 continue
             response = json.loads(response_text)
-            if (isinstance(response, dict) and response.get("jsonrpc") == "2.0"
-                    and response.get("id") == "yunshao-route" and "error" not in response
-                    and isinstance(response.get("result"), dict)
-                    and response["result"].get("status") == "success"):
+            if (isinstance(response, dict) and "error" not in response
+                    and response.get("status") == "success"):
                 return True
         except (OSError, ValueError, subprocess.TimeoutExpired):
             continue
@@ -230,9 +375,9 @@ def main() -> int:
     parser.add_argument("--timeout", type=float, default=150, help="Per-target timeout, 1–150 seconds")
     parser.add_argument("--output-dir", type=Path, help="Save a new private subdirectory containing raw JSON and report")
     parser.add_argument("--agent-config", type=Path,
-                        help="Upload with this node's existing Komari agent endpoint/token after measuring")
+                        help="Submit to the panel route hub with this node's existing Agent endpoint/token")
     parser.add_argument("--remark-prefix-file", type=Path,
-                        help="Existing public remark text to keep before the route block (UTF-8)")
+                        help="Legacy service compatibility; current public remarks are preserved by the route hub")
     arguments = parser.parse_args()
     if not 1 <= arguments.timeout <= 150:
         parser.error("--timeout must be between 1 and 150 seconds")
@@ -290,10 +435,11 @@ def main() -> int:
         except ValueError:
             uploaded = False
         if not uploaded:
-            print("Route report was measured, but the node-scoped upload failed. No credentials are printed.",
+            print("Route report was measured, but the panel route hub upload failed. "
+                  "Check /api/yunshao/routes is deployed. No direct remark overwrite was attempted.",
                   file=sys.stderr)
             return 1
-        print("Route report uploaded with this node's existing agent identity.", file=sys.stderr)
+        print("Route report accepted by the panel route hub with this node's existing agent identity.", file=sys.stderr)
     # Unknown or unreachable paths are valid measurements, not collector errors.
     return 0
 

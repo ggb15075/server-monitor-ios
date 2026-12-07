@@ -1,0 +1,21 @@
+[Unit]
+Description=YunShao forward and return route hub
+After=network-online.target yunshao-komari.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+UMask=0077
+WorkingDirectory=/opt/yunshao-route-hub
+ExecStart=/usr/bin/python3 /opt/yunshao-route-hub/route_hub.py --credentials /etc/yunshao-route-hub/credentials.json --database /var/lib/yunshao-monitor/data/komari.db --nexttrace /opt/yunshao-route/nexttrace --cache /var/lib/yunshao-route-hub/checked.json --source "国内面板 · 阿里云上海（单测点）"
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/yunshao-route-hub
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

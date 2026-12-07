@@ -15,11 +15,16 @@ enum DemoData {
                        expiresAt: now.addingTimeInterval(352 * 86400), trafficLimitBytes: 400_000_000_000,
                        trafficLimitType: "sum", trafficUsedBytes: 2_797_000_000,
                        pings: [ping(id: "ct", name: "电信", base: 159, loss: 0), ping(id: "cu", name: "联通", base: 140, loss: 1.7), ping(id: "cm", name: "移动", base: 137, loss: 0)],
-                       routeReport: RouteReport(checkedAt: now, direction: "VPS → 中国大陆（回程）· 示例", ipVersion: "IPv4", paths: [
-                           RoutePath(carrier: "电信", label: "电信 CN2", evidence: ["AS4809"], target: "192.0.2.10", reachedTarget: true),
-                           RoutePath(carrier: "联通", label: "联通 9929", evidence: ["AS9929"], target: "198.51.100.10", reachedTarget: true),
-                           RoutePath(carrier: "移动", label: "移动 CMI", evidence: ["AS58453"], target: "203.0.113.10", reachedTarget: true)
-                       ])),
+                       routeReport: RouteReport(
+                           forward: RouteMeasurement(checkedAt: now, direction: "国内测点 → VPS · 示例", ipVersion: "IPv4", paths: [
+                               RoutePath(carrier: "国内面板（示例）", label: "", evidence: ["AS4134", "AS4809"],
+                                         target: "192.0.2.1", reachedTarget: true, source: "国内面板服务器 · 演示数据")
+                           ]),
+                           returnRoute: RouteMeasurement(checkedAt: now, direction: "VPS → 中国大陆（回程）· 示例", ipVersion: "IPv4", paths: [
+                               RoutePath(carrier: "电信（示例）", label: "", evidence: ["AS4809", "AS4134"], target: "192.0.2.10", reachedTarget: true),
+                               RoutePath(carrier: "联通（示例）", label: "", evidence: ["AS10099", "AS9929", "AS4837"], target: "198.51.100.10", reachedTarget: true),
+                               RoutePath(carrier: "移动（示例）", label: "", evidence: ["AS58807"], target: "203.0.113.10", reachedTarget: true)
+                           ]))),
             ServerNode(id: "demo-tokyo", name: "Tokyo · Edge 01", region: "JP", os: "Ubuntu 24.04", cpuName: "AMD EPYC",
                        tags: ["东京", "1 Gbps"], cpuCores: 4, isOnline: true, lastSeen: now,
                        cpuPercent: 18.4, memoryPercent: 42, diskPercent: 28, load1: 0.31,

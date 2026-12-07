@@ -92,11 +92,13 @@ final class KomariParsingTests: XCTestCase {
 
     func testRouteReportReadsOnlyVersionedBlockAndPreservesMeasurementMeaning() throws {
         let remark = "自己的公开备注\n" + routeBlock + "\n其他说明"
-        let report = try XCTUnwrap(RouteReportParser.parse(remark))
-        XCTAssertEqual(report.directionLabel, "VPS → 中国大陆（回程）")
+        let parsed = try XCTUnwrap(RouteReportParser.parse(remark))
+        XCTAssertNil(parsed.forward)
+        let report = try XCTUnwrap(parsed.returnRoute)
+        XCTAssertEqual(report.direction, "VPS → 中国大陆（回程）")
         XCTAssertEqual(report.ipVersionLabel, "IPv4")
         XCTAssertEqual(report.paths.count, 2)
-        XCTAssertEqual(report.paths[0].badge, "电信163")
+        XCTAssertEqual(report.paths[0].displayLabel, "AS4134 · ChinaNet（163 骨干网）")
         XCTAssertEqual(report.paths[0].evidence, ["AS4134"])
         XCTAssertTrue(report.paths[0].reachedTarget)
         XCTAssertEqual(report.paths[1].displayLabel, "无法判断")
@@ -129,15 +131,73 @@ final class KomariParsingTests: XCTestCase {
         let metadataData = try JSONSerialization.data(withJSONObject: ["result": ["n": ["name": "Node", "public_remark": routeBlock]]])
         let metadata = try KomariClient.decode([String: KomariNodeDTO].self, data: metadataData)
         let node = try XCTUnwrap(KomariMapper.nodes(metadata, statuses: [:]).first)
-        XCTAssertEqual(node.routeReport?.paths.first?.label, "电信163")
-        XCTAssertNotNil(node.routeReport?.checkedAt)
+        XCTAssertEqual(node.routeReport?.returnRoute?.paths.first?.label, "电信163")
+        XCTAssertNotNil(node.routeReport?.returnRoute?.checkedAt)
+        XCTAssertNil(node.routeReport?.forward)
     }
 
     func testRouteReportBecomesStaleAfter48HoursWithoutChangingItsEvidence() throws {
-        let report = try XCTUnwrap(RouteReportParser.parse(routeBlock))
+        let report = try XCTUnwrap(RouteReportParser.parse(routeBlock)?.returnRoute)
         XCTAssertFalse(report.isStale(at: report.checkedAt.addingTimeInterval(48 * 60 * 60)))
         XCTAssertTrue(report.isStale(at: report.checkedAt.addingTimeInterval(48 * 60 * 60 + 1)))
         XCTAssertEqual(report.paths.first?.evidence, ["AS4134"])
+    }
+
+    func testForwardAndReturnReportsKeepSeparateEvidenceSourcesAndTimestamps() throws {
+        for remark in [forwardBlock + routeBlock, routeBlock + forwardBlock] {
+            let report = try XCTUnwrap(RouteReportParser.parse(remark))
+            let forward = try XCTUnwrap(report.forward)
+            let returnRoute = try XCTUnwrap(report.returnRoute)
+            XCTAssertEqual(forward.paths.first?.evidence, ["AS4134", "AS4809"])
+            XCTAssertEqual(forward.paths.first?.source, "上海面板服务器")
+            XCTAssertEqual(forward.paths.first?.target, "198.51.100.20")
+            XCTAssertEqual(returnRoute.paths.first?.evidence, ["AS4134"])
+            XCTAssertNil(returnRoute.paths.first?.source)
+            XCTAssertTrue(forward.containsCN2)
+            XCTAssertFalse(returnRoute.containsCN2)
+            XCTAssertEqual(forward.cn2Summary, "观察到 CN2 · AS4809")
+            XCTAssertEqual(returnRoute.cn2Summary, "CN2 待确认")
+            XCTAssertFalse(forward.isStale(at: forward.checkedAt))
+            XCTAssertTrue(returnRoute.isStale(at: forward.checkedAt))
+        }
+    }
+
+    func testOneInvalidDirectionDoesNotHideTheOtherOrCopyItsResults() throws {
+        let returnOnly = try XCTUnwrap(RouteReportParser.parse("[yunshao-forward-v1]{invalid}[/yunshao-forward-v1]" + routeBlock))
+        XCTAssertNil(returnOnly.forward)
+        XCTAssertNotNil(returnOnly.returnRoute)
+        let forwardOnly = try XCTUnwrap(RouteReportParser.parse(forwardBlock + "[yunshao-route-v1]{invalid}[/yunshao-route-v1]"))
+        XCTAssertNotNil(forwardOnly.forward)
+        XCTAssertNil(forwardOnly.returnRoute)
+        XCTAssertNotNil(RouteReportParser.parse(forwardBlock)?.forward)
+        XCTAssertNil(RouteReportParser.parse(forwardBlock)?.returnRoute)
+    }
+
+    func testASNDisplayPreservesCrossCarrierSegmentsAndIgnoresPromotionalLabels() throws {
+        let mixed = RoutePath(carrier: "电信", label: "商家声称全程 CN2 GIA", evidence: ["as10099", "9929", "AS4134", "AS9929", "AS58453", "AS58807", "AS36678", "AS4837"], target: "192.0.2.1", reachedTarget: false)
+        XCTAssertEqual(mixed.backbones.map(\.asn), ["AS10099", "AS9929", "AS4134", "AS58453", "AS58807", "AS36678", "AS4837"])
+        XCTAssertEqual(mixed.backbones.map(\.name), ["CUG", "CUII（A 网）", "ChinaNet（163 骨干网）", "CMI", "CMIN2 / CMI2", "CTGNet / CTG", "China169（骨干网）"])
+        XCTAssertEqual(mixed.backbones.map(\.isPremium), [true, true, false, false, true, true, false])
+        XCTAssertFalse(mixed.displayLabel.contains("GIA"))
+        let unknown = RoutePath(carrier: "电信", label: "CN2 GIA", evidence: ["AS54574", "CN2 AS4809", "AS0", "AS4294967296"], target: "192.0.2.1", reachedTarget: true)
+        XCTAssertEqual(unknown.displayLabel, "无法判断")
+        XCTAssertTrue(unknown.backbones.isEmpty)
+        let cn2 = try XCTUnwrap(RouteBackbone.lookup("4809"))
+        XCTAssertEqual(cn2.name, "CN2（GT / GIA）")
+        XCTAssertEqual(cn2.tier, "精品")
+        let ordinary = RouteMeasurement(checkedAt: Date(), direction: "回程", ipVersion: "IPv4", paths: [mixed])
+        XCTAssertEqual(ordinary.cn2Summary, "未观察到 CN2")
+    }
+
+    func testParserNormalizesASNFieldsWithoutAcceptingFreeFormEvidence() throws {
+        let block = forwardBlock.replacingOccurrences(of: "[\"AS4134\",\"AS4809\"]", with: "[\" as4809 \",\"4809\",\"AS4134\",\"CN2 AS4809\",\"AS0\",\"AS4294967296\",\"AS54574\"]")
+        let measurement = try XCTUnwrap(RouteReportParser.parse(block)?.forward)
+        XCTAssertEqual(measurement.paths.first?.evidence, ["AS4809", "AS4134", "AS54574"])
+        XCTAssertEqual(measurement.paths.first?.backbones.map(\.asn), ["AS4809", "AS4134"])
+    }
+
+    private var forwardBlock: String {
+        #"[yunshao-forward-v1]{"schema":1,"checked_at":"2026-11-20T01:00:00Z","direction":"中国大陆 → VPS（去程）","ip_version":"IPv4","paths":[{"carrier":"国内面板","label":"CN2 GIA","evidence":["AS4134","AS4809"],"target":"198.51.100.20","reached_target":true,"source":"上海面板服务器"}]}[/yunshao-forward-v1]"#
     }
 
     private var routeBlock: String {
