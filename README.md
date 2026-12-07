@@ -1,5 +1,7 @@
 # 云哨 · Server Monitor for iOS
 
+1.2.0 线路显示：网页与 App 分别展示去程、回程，按实测 ASN 显示线路名称。包含 CN2（GT / GIA）、CTGNet / CTG、CUG、CUII（A 网）、CMIN2 / CMI2、CMI、ChinaNet、China169。去程由国内面板单测点实际发起，回程保留各 VPS 的三网目标检测；详见[去程与回程线路](docs/ROUTES.md)。
+
 <p align="center"><img src="assets/logo.svg" width="132" alt="云哨图标" /></p>
 
 原生 iPhone 服务器监控客户端。NAS 的 Docker 运行开源 [Komari](https://github.com/komari-monitor/komari) 后端，每台服务器通过 Agent 上报数据，云哨读取 NAS 面板的数据并显示为紧凑卡片。

@@ -112,7 +112,7 @@ VPS 必须能主动连接面板；手机在外面也需要一条访问 NAS 的�
 先在 Komari 管理后台设置中启用并复制**自动发现密钥**。这是用于创建新节点的专用密钥，不是管理员 API Key，也不能读取现有监控数据；它可以重复创建节点，因此应像其他管理凭据一样保密。执行下面命令时，替换面板地址和密钥：
 
 ```sh
-bash <(curl -fsSL https://raw.githubusercontent.com/ggb15075/server-monitor-ios/agent-v1.0.0/deploy/install.sh) \
+bash <(curl -fsSL https://raw.githubusercontent.com/ggb15075/server-monitor-ios/agent-v1.1.0/deploy/install.sh) \
   --endpoint https://monitor.example.com \
   --auto-discovery 'YOUR_AUTO_DISCOVERY_KEY' \
   --name 'server-name'

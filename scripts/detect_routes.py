@@ -304,10 +304,12 @@ def replace_measurement(remark: str, report: dict[str, Any], forward: bool = Fal
     opening, closing = route_markers(forward)
     block = render_route_block(report, forward)
     pattern = re.escape(start) + r".*?" + re.escape(end)
-    if start in remark:
-        if end not in remark:
+    if start in remark or end in remark:
+        if remark.count(start) != 1 or remark.count(end) != 1:
             raise ValueError("The saved route display is incomplete; public remark was left unchanged.")
-        updated = re.sub(pattern, lambda _: block, remark, flags=re.DOTALL)
+        updated, replaced = re.subn(pattern, lambda _: block, remark, flags=re.DOTALL)
+        if replaced != 1:
+            raise ValueError("The saved route display markers are out of order; public remark was left unchanged.")
     else:
         # Migrate only the known old detector wrapper, without swallowing a
         # user's surrounding details or the independently saved other direction.
@@ -315,11 +317,13 @@ def replace_measurement(remark: str, report: dict[str, Any], forward: bool = Fal
                   + r".*?" + re.escape(closing) + r"\s*</details>")
         if re.search(legacy, remark, flags=re.DOTALL):
             updated = re.sub(legacy, lambda _: block, remark, flags=re.DOTALL)
-        elif opening in remark:
-            if closing not in remark:
+        elif opening in remark or closing in remark:
+            if remark.count(opening) != 1 or remark.count(closing) != 1:
                 raise ValueError("The saved route report is incomplete; public remark was left unchanged.")
-            updated = re.sub(re.escape(opening) + r".*?" + re.escape(closing),
-                             lambda _: block, remark, flags=re.DOTALL)
+            updated, replaced = re.subn(re.escape(opening) + r".*?" + re.escape(closing),
+                                       lambda _: block, remark, flags=re.DOTALL)
+            if replaced != 1:
+                raise ValueError("The saved route report markers are out of order; public remark was left unchanged.")
         else:
             updated = remark.rstrip() + ("\n\n" if remark.strip() else "") + block
     other_start, _ = display_markers(not forward)

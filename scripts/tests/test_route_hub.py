@@ -1,6 +1,7 @@
 import copy
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
+from http.client import HTTPConnection
 import importlib.util
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -10,6 +11,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -120,8 +122,19 @@ class HubHTTPTests(unittest.TestCase):
 
     def test_large_request_is_rejected_before_panel_access(self):
         self.rpc.fail_nodes = True
-        status, _ = self.post(b"x" * (hub_module.MAX_REPORT_BODY + 1))
-        self.assertEqual(status, 413)
+        connection = HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
+        try:
+            connection.putrequest("POST", hub_module.ROUTE_PATH)
+            connection.putheader("Content-Type", "application/json")
+            connection.putheader("Content-Length", str(hub_module.MAX_REPORT_BODY + 1))
+            connection.endheaders()
+            # The advertised size alone must trigger rejection, before the
+            # server reads any body or attempts to call the panel.
+            response = connection.getresponse()
+            self.assertEqual(response.status, 413)
+            response.read()
+        finally:
+            connection.close()
         self.assertEqual(self.rpc.edits, [])
 
     def test_invalid_direction_target_time_and_evidence_are_rejected(self):
@@ -317,6 +330,28 @@ class DatabaseAndForwardTests(unittest.TestCase):
         self.assertEqual(hub.collect_forward(), 0)
         self.assertEqual(rpc.edits, [])
 
+    def test_bad_node_remark_does_not_stop_other_forward_measurements(self):
+        rpc = FakeRPC()
+        rpc.value[NODE]["public_remark"] = "malformed managed markers"
+        rpc.value[OTHER]["ipv4"] = "1.1.1.1"
+        original = hub_module.routes.replace_measurement
+
+        def merge(remark, report, forward=False):
+            if remark == "malformed managed markers":
+                raise ValueError("Invalid managed route marker")
+            return original(remark, report, forward=forward)
+
+        def collector(binary, carrier, target, timeout):
+            return {"carrier": carrier, "target": target, "label": "", "evidence": [],
+                    "reached_target": False}, "", ""
+
+        hub = hub_module.RouteHub(rpc, clock=lambda: NOW, collector=collector)
+        with patch.object(hub_module.routes, "replace_measurement", side_effect=merge):
+            self.assertEqual(hub.collect_forward(), 1)
+        self.assertEqual(hub.forward_failures, 1)
+        self.assertEqual([identifier for identifier, _ in rpc.edits], [OTHER])
+        self.assertEqual(rpc.value[NODE]["public_remark"], "malformed managed markers")
+
     def test_only_real_public_ipv4_addresses_are_targets(self):
         for value in ["192.168.1.1", "127.0.0.1", "169.254.1.1", "100.64.0.1", "0.0.0.0",
                       "224.0.0.1", "255.255.255.255",
@@ -384,6 +419,42 @@ class LocalRPCTransportTests(unittest.TestCase):
             with self.subTest(endpoint=endpoint):
                 with self.assertRaises(hub_module.HubError):
                     hub_module.KomariRPC(endpoint, Path("unused.json"))
+
+    def test_omitted_nil_result_is_accepted_only_for_successful_client_edit(self):
+        class PanelHandler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                response = {"jsonrpc": "2.0", "id": body["id"]}
+                if body.get("params", {}).get("public_remark") == "reject":
+                    response["error"] = {"code": -1, "message": "rejected"}
+                payload = json.dumps(response).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), PanelHandler)
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                credentials = Path(directory) / "credentials.json"
+                credentials.write_text(json.dumps({"apiKey": "admin-local-test-key"}), encoding="utf-8")
+                credentials.chmod(0o600)
+                rpc = hub_module.KomariRPC("http://127.0.0.1:" + str(server.server_port), credentials)
+                self.assertIsNone(rpc.edit_remark(NODE, "accepted"))
+                with self.assertRaises(hub_module.HubError):
+                    rpc.nodes()
+                with self.assertRaises(hub_module.HubError):
+                    rpc.edit_remark(NODE, "reject")
+        finally:
+            server.shutdown()
+            server.server_close()
+            worker.join(timeout=2)
 
 
 if __name__ == "__main__":

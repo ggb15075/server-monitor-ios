@@ -302,6 +302,21 @@ class RouteDetectionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             routes.replace_measurement("备" * 22000, self.saved_report())
 
+    def test_reversed_incomplete_or_duplicate_managed_markers_are_not_a_successful_update(self):
+        for forward in (False, True):
+            start, end = routes.display_markers(forward)
+            opening, closing = routes.route_markers(forward)
+            for damaged in (end + "\n用户备注\n" + start + "truncated",
+                            closing + "\n用户备注\n" + opening + "truncated",
+                            start + "unclosed", end + "orphaned",
+                            closing + "orphaned", opening + "unclosed",
+                            start + "one" + end + start + "two" + end,
+                            opening + "{}" + closing + opening + "{}" + closing):
+                with self.subTest(forward=forward, damaged=damaged):
+                    with self.assertRaises(ValueError):
+                        routes.replace_measurement(damaged, self.saved_report(forward=forward),
+                                                   forward=forward)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -255,9 +255,11 @@ class KomariRPC:
         response = json_object(data)
         if (status_code != 200 or not isinstance(response, dict) or "error" in response
                 or response.get("jsonrpc") != "2.0" or response.get("id") != request_id
-                or "result" not in response):
+                or ("result" not in response and method != "admin:editClient")):
             raise HubError("The panel RPC was rejected.")
-        return response["result"]
+        # Komari 1.6.2 omits its nil result on a successful partial client edit.
+        # Read methods must still return an explicit result, never a guessed one.
+        return response.get("result")
 
     def nodes(self) -> dict[str, dict[str, Any]]:
         value = self.call("common:getNodes")
@@ -368,7 +370,10 @@ class RouteHub:
         remark = current.get("public_remark", "")
         if not isinstance(remark, str) or len(remark.encode("utf-8")) > MAX_REMARK_BYTES:
             raise HubError("Cannot read a valid current public remark.")
-        merged = routes.replace_measurement(remark, report, forward=forward)
+        try:
+            merged = routes.replace_measurement(remark, report, forward=forward)
+        except (ValueError, TypeError) as error:
+            raise HubError("Cannot merge the current public remark.") from error
         if not isinstance(merged, str) or len(merged.encode("utf-8")) > MAX_REMARK_BYTES:
             raise HubError("The merged public remark is too large.")
         self.rpc.edit_remark(identifier, merged)
