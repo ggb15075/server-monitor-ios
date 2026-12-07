@@ -274,7 +274,7 @@ class DatabaseAndForwardTests(unittest.TestCase):
             hub = hub_module.RouteHub(rpc, nexttrace="/opt/nexttrace", cache=cache,
                                       source="国内面板 · 单测点", clock=lambda: NOW, collector=collector)
             self.assertEqual(hub.collect_forward(), 1)
-        self.assertEqual(calls, [("/opt/nexttrace", "国内", "8.8.8.8", 150)])
+            self.assertEqual(calls, [("/opt/nexttrace", "国内", "8.8.8.8", 150)])
             updated = rpc.value[NODE]["public_remark"]
             document = updated.split("[yunshao-forward-v1]", 1)[1].split("[/yunshao-forward-v1]", 1)[0]
             forward = json.loads(document)
