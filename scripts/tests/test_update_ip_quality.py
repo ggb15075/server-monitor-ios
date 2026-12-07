@@ -62,7 +62,7 @@ class DeploymentTests(unittest.TestCase):
             def private_write(path, data, mode=0o600):
                 # Redirect Linux-only backup/state paths into this fixture.
                 text_path = str(path).replace("\\", "/")
-                if text_path.startswith("/var/"):
+                if text_path.startswith("/var/") and not path.is_relative_to(root):
                     path = root / text_path.lstrip("/")
                 original_write(path, data, mode)
                 if concurrent and path == files["assets/routes.js"] and data == new_data["assets/routes.js"]:
@@ -71,7 +71,7 @@ class DeploymentTests(unittest.TestCase):
             original_mkdir = Path.mkdir
             def private_mkdir(path, *args, **kwargs):
                 text_path = str(path).replace("\\", "/")
-                if text_path.startswith("/var/"):
+                if text_path.startswith("/var/") and not path.is_relative_to(root):
                     path = root / text_path.lstrip("/")
                 return original_mkdir(path, *args, **kwargs)
             stack.enter_context(patch.object(Path, "mkdir", private_mkdir))
