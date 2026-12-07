@@ -431,7 +431,7 @@ class RouteHub:
                                   and not self.cache.due(identifier, target, self.clock())):
                 continue
             # Real source->destination measurement, outside the remark writer lock.
-            path, _, _ = self.collector(self.nexttrace, "国内测点", target, timeout=150)
+            path, _, _ = self.collector(self.nexttrace, "国内", target, timeout=150)
             path["source"] = self.source
             report = {"schema": 1, "checked_at": iso_time(self.clock()),
                       "direction": FORWARD_DIRECTION, "ip_version": "IPv4", "paths": [path]}

@@ -35,6 +35,12 @@ scripts/route_hub.py 仅监听 127.0.0.1:25776，使用面板本地管理凭据�
 
 新接口 /api/yunshao/routes 接收 {token,report}。兼容中继 /api/clients/v2/rpc 识别旧检测器的线路 agent.basicInfo 上报，合并最新去程和用户其它备注；普通 Agent RPC 原样透传。现有 VPS 无需重新注册或重装 Agent。报告上传失败时不能降级为覆盖另一方向。
 
+官方 Agent 使用的查询参数鉴权、gzip 请求仍由 Caddy 直接送往 Komari；中继只接收不含查询参数及 Content-Encoding 的原检测器 JSON，保持原指标链路。
+
+## 网页主题线路区块
+
+Komari 默认主题未直接显示公开备注时，可通过自定义 HTML 加载 `assets/routes.js` 与 `assets/routes.css`。将两文件部署到同站点静态路径，例如 `/yunshao-routes/routes.js`、`/yunshao-routes/routes.css`，并在面板的 custom_body 中加入同源样式和 defer 脚本。网页使用当前登录会话读取数据，不嵌入管理员 Key。首页每个节点卡片及详情都显示去程与回程；原始监控和图表继续由 Komari 负责。
+
 新 VPS 继续使用原接入命令。面板公开安装器中的 detect_routes.py 和文件摘要必须同步更新。独立源码安装器固定版本为 agent-v1.1.0；目标面板需先部署本中枢。更新线路功能不修改节点 token、价格、到期日、流量额度或监控历史。
 
 ## 数据兼容与手动检测

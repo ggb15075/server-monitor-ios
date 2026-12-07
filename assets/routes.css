@@ -1,0 +1,73 @@
+/* Isolated route display styles; inherits the Komari theme font and text color. */
+.ys-route-root {
+  --ys-route-border: rgba(100, 116, 139, .2);
+  --ys-route-muted: #64748b;
+  --ys-route-surface: rgba(148, 163, 184, .055);
+  --ys-route-telecom: #b91c1c;
+  --ys-route-unicom: #7e22ce;
+  --ys-route-mobile: #15803d;
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  margin: 12px 0 0;
+  color: inherit;
+  font: inherit;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.ys-route-root *, .ys-route-root *::before, .ys-route-root *::after { box-sizing: border-box; }
+.ys-route-root p, .ys-route-root h2 { margin: 0; }
+.ys-route-directions { display: grid; grid-template-columns: minmax(0, 1fr); gap: 9px; min-width: 0; }
+.ys-route-direction { min-width: 0; padding: 11px; border: 1px solid var(--ys-route-border); border-radius: 10px; background: var(--ys-route-surface); }
+.ys-route-forward { border-color: rgba(59, 130, 246, .24); }
+.ys-route-returnRoute { border-color: rgba(16, 185, 129, .24); }
+.ys-route-heading { display: flex; align-items: baseline; flex-wrap: wrap; gap: 5px 9px; margin-bottom: 5px; }
+.ys-route-title { font-size: 13px; font-weight: 750; }
+.ys-route-forward .ys-route-title { color: #2563eb; }
+.ys-route-returnRoute .ys-route-title { color: #059669; }
+.ys-route-caption, .ys-route-meta, .ys-route-note, .ys-route-owner { color: var(--ys-route-muted); font-size: 11px; }
+.ys-route-cn2 { color: var(--ys-route-muted); font-size: 12px; font-weight: 650; margin-top: 6px !important; }
+.ys-route-cn2-found { color: var(--ys-route-telecom); }
+.ys-route-warning { color: #b45309; font-size: 11px; margin-top: 4px !important; }
+.ys-route-empty { color: var(--ys-route-muted); font-size: 12px; margin-top: 5px !important; }
+.ys-route-path { display: grid; gap: 5px; margin-top: 9px; min-width: 0; }
+.ys-route-carrier { color: var(--ys-route-muted); font-size: 11px; font-weight: 650; }
+.ys-route-network { display: flex; align-items: flex-start; gap: 7px; min-width: 0; }
+.ys-route-identity { display: grid; gap: 1px; flex: 1 1 auto; min-width: 0; }
+.ys-route-name { font-size: 12px; font-weight: 700; white-space: normal; }
+.ys-route-telecom { color: var(--ys-route-telecom); }
+.ys-route-unicom { color: var(--ys-route-unicom); }
+.ys-route-mobile { color: var(--ys-route-mobile); }
+.ys-route-tier { flex: 0 0 auto; white-space: nowrap; font-size: 10px; font-weight: 650; padding: 2px 5px; border: 1px solid currentColor; border-radius: 5px; opacity: .85; }
+.ys-route-target, .ys-route-evidence { font: 11px/1.5 ui-monospace, SFMono-Regular, Consolas, monospace; color: var(--ys-route-muted); word-break: break-word; user-select: text; }
+.ys-route-stale .ys-route-network { color: var(--ys-route-muted); }
+.ys-route-detail { padding: 16px; margin: 16px 0; border: 1px solid var(--ys-route-border); border-radius: 13px; }
+.ys-route-detail .ys-route-directions { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.ys-route-section-title { margin-bottom: 12px !important; font-size: 16px; font-weight: 700; }
+.ys-route-note { margin-top: 10px !important; }
+html.dark .ys-route-root, html[data-theme="dark"] .ys-route-root, body.dark .ys-route-root {
+  --ys-route-muted: #a5afbd;
+  --ys-route-border: rgba(148, 163, 184, .23);
+  --ys-route-surface: rgba(148, 163, 184, .055);
+  --ys-route-telecom: #fca5a5;
+  --ys-route-unicom: #c4b5fd;
+  --ys-route-mobile: #86efac;
+}
+html.dark .ys-route-warning, html[data-theme="dark"] .ys-route-warning, body.dark .ys-route-warning { color: #fbbf24; }
+html.dark .ys-route-forward .ys-route-title, html[data-theme="dark"] .ys-route-forward .ys-route-title { color: #93c5fd; }
+html.dark .ys-route-returnRoute .ys-route-title, html[data-theme="dark"] .ys-route-returnRoute .ys-route-title { color: #6ee7b7; }
+@media (prefers-color-scheme: dark) {
+  html:not(.light):not([data-theme="light"]) .ys-route-root {
+    --ys-route-muted: #a5afbd;
+    --ys-route-border: rgba(148, 163, 184, .23);
+    --ys-route-telecom: #fca5a5;
+    --ys-route-unicom: #c4b5fd;
+    --ys-route-mobile: #86efac;
+  }
+}
+@media (max-width: 640px) {
+  .ys-route-detail { padding: 11px; }
+  .ys-route-detail .ys-route-directions { grid-template-columns: minmax(0, 1fr); }
+  .ys-route-direction { padding: 9px; }
+  .ys-route-caption { font-size: 10px; }
+}
