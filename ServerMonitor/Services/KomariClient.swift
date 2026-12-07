@@ -5,6 +5,8 @@ struct MonitorSnapshot {
     var pingWarning: String?
 }
 
+private struct DiagnosticEnvelopeStatus: Decodable { var status: String }
+
 /// Do not forward a panel key to another origin, including HTTP redirects.
 private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate {
     func urlSession(_ session: URLSession, task: URLSessionTask,
@@ -16,6 +18,7 @@ private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate {
 }
 
 actor KomariClient {
+    private let panelURL: URL
     private let url: URL
     private let token: String
     private let session: URLSession
@@ -23,7 +26,9 @@ actor KomariClient {
     private var pingUpdatedAt: Date?
 
     init(config: PanelConfig, token: String) throws {
-        self.url = try config.validatedURL().appendingPathComponent("api/rpc2")
+        let panelURL = try config.validatedURL()
+        self.panelURL = panelURL
+        self.url = panelURL.appendingPathComponent("api/rpc2")
         self.token = token.trimmingCharacters(in: .whitespacesAndNewlines)
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 20
@@ -75,6 +80,53 @@ actor KomariClient {
             "type": "load", "uuid": nodeID, "hours": 1, "maxCount": 180
         ])
         return KomariMapper.history(dto, nodeID: nodeID)
+    }
+
+    func routeStatus(nodeID: String) async throws -> RouteStatusResponse {
+        try await diagnostic("status", nodeID: nodeID)
+    }
+
+    func ipQuality(nodeID: String) async throws -> IPQualityResponse {
+        try await diagnostic("ip-quality", nodeID: nodeID)
+    }
+
+    func runRoutes(nodeID: String) async throws -> RouteRunResponse {
+        try await diagnostic("run", body: ["uuid": nodeID, "direction": "both"])
+    }
+
+    func runIPQuality(nodeID: String) async throws -> IPQualityRunResponse {
+        try await diagnostic("ip-quality/run", body: ["uuid": nodeID])
+    }
+
+    private func diagnostic<T: Decodable>(_ path: String, nodeID: String? = nil,
+                                          body: [String: Any]? = nil) async throws -> T {
+        guard var parts = URLComponents(url: panelURL.appendingPathComponent("api/yunshao/routes/" + path),
+                                        resolvingAgainstBaseURL: false) else { throw MonitorError.invalidURL }
+        if let nodeID { parts.queryItems = [URLQueryItem(name: "uuid", value: nodeID)] }
+        guard let endpoint = parts.url else { throw MonitorError.invalidURL }
+        var request = URLRequest(url: endpoint)
+        request.httpMethod = body == nil ? "GET" : "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        if !token.isEmpty { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+        if let body {
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        }
+        let (data, response) = try await session.data(for: request)
+        try Task.checkCancellation()
+        guard let response = response as? HTTPURLResponse else { throw MonitorError.invalidResponse }
+        if [401, 403].contains(response.statusCode) { throw MonitorError.unauthorized }
+        guard (200...299).contains(response.statusCode) else { throw MonitorError.http(response.statusCode) }
+        return try Self.decodeDiagnostic(T.self, data: data)
+    }
+
+    nonisolated static func decodeDiagnostic<T: Decodable>(_ type: T.Type, data: Data) throws -> T {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        guard data.count <= 2 * 1024 * 1024,
+              let status = try? decoder.decode(DiagnosticEnvelopeStatus.self, from: data), status.status == "success",
+              let value = try? decoder.decode(T.self, from: data) else { throw MonitorError.invalidResponse }
+        return value
     }
 
     private func call<T: Decodable>(_ method: String, params: [String: Any] = [:]) async throws -> T {

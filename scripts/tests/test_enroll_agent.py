@@ -213,6 +213,7 @@ class EnrollmentHelperTests(unittest.TestCase):
             config_path.write_bytes(original)
             (source / "detect_routes.py").write_text("# collector\n")
             (source / "route_worker.py").write_text("# worker\n")
+            (source / "collect_ip_quality.py").write_text("# IPPure collector\n")
             operations = []
             requests = []
             def systemctl(*args, **kwargs):
@@ -233,6 +234,7 @@ class EnrollmentHelperTests(unittest.TestCase):
             self.assertEqual(requests, [("/api/clients/v2/rpc", {"jsonrpc": "2.0", "id": "yunshao-install",
                 "token": "saved-node-token", "method": "agent.basicInfo", "params": {"info": {}}})])
             self.assertEqual((route_root / "route_worker.py").read_bytes(), (source / "route_worker.py").read_bytes())
+            self.assertEqual((route_root / "collect_ip_quality.py").read_bytes(), (source / "collect_ip_quality.py").read_bytes())
             self.assertTrue((route_root / "state").is_dir())
             self.assertFalse((route_root / "remark-prefix.txt").exists())
             self.assertFalse((unit_root / "yunshao-route.timer").exists())
@@ -240,12 +242,41 @@ class EnrollmentHelperTests(unittest.TestCase):
             self.assertIn(("restart", "yunshao-route-worker.service"), operations)
             self.assertNotIn(("start", "--no-block", "yunshao-route.service"), operations)
 
-    def test_public_bootstrap_pins_the_exact_three_installed_helpers(self):
+    def test_missing_native_collector_fails_before_network_download_or_any_install_write(self):
+        with tempfile.TemporaryDirectory() as directory:
+            task_root = Path(directory)
+            agent_root, route_root, unit_root, source = (task_root / name for name in ("agent", "route", "units", "source"))
+            agent_root.mkdir()
+            source.mkdir()
+            saved = b'{"endpoint":"https://monitor.example","token":"saved-node-token"}'
+            (agent_root / "config.json").write_bytes(saved)
+            (source / "detect_routes.py").write_text("# route collector\n")
+            (source / "route_worker.py").write_text("# requires collect_ip_quality\n")
+            def systemctl(*args, **kwargs):
+                self.assertEqual(args[0], "show")
+                return subprocess.CompletedProcess(args, 0, "", "")
+            with patch.object(enroll, "AGENT_ROOT", agent_root), patch.object(enroll, "ROUTE_ROOT", route_root), \
+                    patch.object(enroll, "UNIT_ROOT", unit_root), patch.object(enroll, "run_systemctl", systemctl), \
+                    patch.object(enroll, "download_checked") as download, \
+                    patch.object(enroll, "request_json") as request, patch.object(enroll, "atomic_write") as write, \
+                    patch.object(enroll, "choose_family") as choose, \
+                    patch.object(enroll.platform, "machine", return_value="x86_64"):
+                with self.assertRaisesRegex(ValueError, "source bundle is incomplete"):
+                    enroll.install("https://monitor.example", "", "", "", source)
+                download.assert_not_called()
+                request.assert_not_called()
+                write.assert_not_called()
+                choose.assert_not_called()
+            self.assertEqual((agent_root / "config.json").read_bytes(), saved)
+            self.assertFalse(route_root.exists())
+
+    def test_public_bootstrap_pins_the_exact_four_installed_helpers(self):
         root = MODULE_PATH.parents[1]
         bootstrap = (root / "deploy/install.sh").read_text(encoding="utf-8")
         for variable, name in (("TASK_ENROLL_SHA256", "enroll_agent.py"),
                                ("TASK_ROUTES_SHA256", "detect_routes.py"),
-                               ("TASK_WORKER_SHA256", "route_worker.py")):
+                               ("TASK_WORKER_SHA256", "route_worker.py"),
+                               ("TASK_NATIVE_SHA256", "collect_ip_quality.py")):
             expected = re.search(variable + r"='([0-9a-f]{64})'", bootstrap)
             self.assertIsNotNone(expected, variable)
             actual = hashlib.sha256((root / "scripts" / name).read_bytes()).hexdigest()

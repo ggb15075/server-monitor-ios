@@ -1,4 +1,5 @@
 import Foundation
+import Network
 
 /// Each direction has its own measurement, timestamp and evidence.
 struct RouteReport: Equatable {
@@ -49,7 +50,7 @@ enum RouteReportParser {
 
     /// Ordinary remarks, labels and node tags never count as route evidence.
     static func parse(_ remark: String?) -> RouteReport? {
-        guard let remark, remark.utf8.count <= 65_536 else { return nil }
+        guard let remark, remark.utf8.count <= 256 * 1024 else { return nil }
         let forward = measurement(in: remark, openingMarker: forwardOpeningMarker,
                                   closingMarker: forwardClosingMarker)
         let returnRoute = measurement(in: remark, openingMarker: openingMarker,
@@ -73,13 +74,24 @@ enum RouteReportParser {
             let target = path.target.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !carrier.isEmpty, carrier.count <= 32, !target.isEmpty, target.count <= 128,
                   seen.insert(carrier + "-" + target).inserted else { return nil }
-            var observed = Set<String>()
-            let evidence = path.evidence.prefix(32).compactMap(RouteBackbone.normalizedASN)
-                .filter { observed.insert($0).inserted }
+            let hops = (path.hops ?? []).prefix(512).compactMap { hop -> RouteHop? in
+                guard let ttl = hop.ttl, (1...255).contains(ttl) else { return nil }
+                let ip = String((hop.ip ?? "").prefix(64))
+                let success = hop.success == true
+                let asn = success && RouteHop.isPublicAddress(ip) ? hop.asn.flatMap(RouteBackbone.normalizedASN) : nil
+                let rtt = hop.rttMs.flatMap { $0.isFinite && (0...600_000).contains($0) ? $0 : nil }
+                return RouteHop(ttl: ttl, ip: ip, asn: asn, organization: hop.organization,
+                                location: hop.location, hostname: hop.hostname, success: success, rttMilliseconds: rtt)
+            }
+            let rawEvidence = hops.isEmpty ? (path.evidence ?? []).prefix(512).compactMap(RouteBackbone.normalizedASN) : hops.compactMap(\.asn)
+            // Preserve path loops and separate responders; collapse adjacent repeats only.
+            var evidence: [String] = []
+            for asn in rawEvidence where evidence.last != asn { evidence.append(asn) }
             let source = path.source?.trimmingCharacters(in: .whitespacesAndNewlines)
-            return RoutePath(carrier: carrier, label: String(path.label.prefix(128)), evidence: evidence,
+            return RoutePath(carrier: carrier, label: String((path.label ?? "").prefix(128)), evidence: evidence,
                              target: target, reachedTarget: path.reachedTarget,
-                             source: source.flatMap { $0.isEmpty ? nil : String($0.prefix(256)) })
+                             source: source.flatMap { $0.isEmpty ? nil : String($0.prefix(256)) },
+                             hops: hops, error: path.error.map { String($0.prefix(512)) })
         }
         guard !paths.isEmpty else { return nil }
         return RouteMeasurement(checkedAt: checkedAt, direction: String(wire.direction.prefix(80)),
@@ -96,11 +108,24 @@ enum RouteReportParser {
 
     private struct StoredPath: Decodable {
         var carrier: String
-        var label: String
-        var evidence: [String]
+        var label: String?
+        var evidence: [String]?
         var target: String
         var reachedTarget: Bool
         var source: String?
+        var hops: [StoredHop]?
+        var error: String?
+    }
+
+    private struct StoredHop: Decodable {
+        var ttl: Int?
+        var ip: String?
+        var asn: String?
+        var organization: String?
+        var location: String?
+        var hostname: String?
+        var success: Bool?
+        var rttMs: Double?
     }
 }
 
@@ -113,6 +138,18 @@ struct RoutePath: Identifiable, Equatable {
     var target: String
     var reachedTarget: Bool
     var source: String? = nil
+    var hops: [RouteHop] = []
+    var error: String? = nil
+
+    var asnSummary: String {
+        evidence.map { number in
+            if let known = RouteBackbone.lookup(number) { return "\(number) · \(known.name)" }
+            if let organization = hops.first(where: { $0.asn == number && !($0.organization ?? "").isEmpty })?.organization {
+                return "\(number) · \(organization)"
+            }
+            return number
+        }.joined(separator: " → ")
+    }
 
     var backbones: [RouteBackbone] {
         var seen = Set<String>()
@@ -121,6 +158,36 @@ struct RoutePath: Identifiable, Equatable {
 
     var displayLabel: String {
         backbones.isEmpty ? "无法判断" : backbones.map { "\($0.asn) · \($0.name)" }.joined(separator: " → ")
+    }
+}
+
+struct RouteHop: Equatable {
+    var ttl: Int
+    var ip: String
+    var asn: String?
+    var organization: String?
+    var location: String?
+    var hostname: String?
+    var success: Bool
+    var rttMilliseconds: Double?
+
+    static func isPublicAddress(_ text: String) -> Bool {
+        if let address = IPv4Address(text) {
+            let b = Array(address.rawValue)
+            let a = Int(b[0]), second = Int(b[1]), third = Int(b[2])
+            return !(a == 0 || a == 10 || a == 127 || a >= 224 ||
+                (a == 100 && (64...127).contains(second)) || (a == 169 && second == 254) ||
+                (a == 172 && (16...31).contains(second)) ||
+                (a == 192 && (second == 168 || (second == 0 && (third == 0 || third == 2)))) ||
+                (a == 198 && (second == 18 || second == 19 || (second == 51 && third == 100))) ||
+                (a == 203 && second == 0 && third == 113))
+        }
+        if let address = IPv6Address(text) {
+            let b = Array(address.rawValue)
+            // Only global unicast 2000::/3; exclude the documentation allocation.
+            return b[0] & 0xe0 == 0x20 && !(b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x0d && b[3] == 0xb8)
+        }
+        return false
     }
 }
 

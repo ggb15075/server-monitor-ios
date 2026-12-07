@@ -391,7 +391,7 @@ def install(endpoint: str, key: str, token: str, name: str, source_dir: Path,
         preflight_directory(directory)
     for path in (AGENT_ROOT / ".yunshao-install", AGENT_ROOT / "komari-agent",
                  ROUTE_ROOT / "nexttrace", ROUTE_ROOT / "detect_routes.py",
-                 ROUTE_ROOT / "route_worker.py",
+                 ROUTE_ROOT / "route_worker.py", ROUTE_ROOT / "collect_ip_quality.py",
                  ROUTE_ROOT / "remark-prefix.txt", UNIT_ROOT / "yunshao-agent.service",
                  UNIT_ROOT / "yunshao-route.service", UNIT_ROOT / "yunshao-route-worker.service"):
         preflight_file(path)
@@ -401,7 +401,8 @@ def install(endpoint: str, key: str, token: str, name: str, source_dir: Path,
         raise ValueError("This installer supports Linux amd64 and arm64 only.")
     collector = source_dir / "detect_routes.py"
     worker = source_dir / "route_worker.py"
-    if not collector.is_file() or not worker.is_file():
+    native_collector = source_dir / "collect_ip_quality.py"
+    if any(not path.is_file() or path.is_symlink() for path in (collector, worker, native_collector)):
         raise ValueError("The installer source bundle is incomplete.")
     if existing is not None:
         # A saved identity remains bound to its original entry point. Do not
@@ -451,6 +452,7 @@ def install(endpoint: str, key: str, token: str, name: str, source_dir: Path,
         atomic_write(ROUTE_ROOT / "nexttrace", trace_binary.read_bytes(), 0o700)
         atomic_write(ROUTE_ROOT / "detect_routes.py", collector.read_bytes(), 0o700)
         atomic_write(ROUTE_ROOT / "route_worker.py", worker.read_bytes(), 0o700)
+        atomic_write(ROUTE_ROOT / "collect_ip_quality.py", native_collector.read_bytes(), 0o700)
         prefix_path = ROUTE_ROOT / "remark-prefix.txt"
         if not prefix_path.exists() and new_node:
             atomic_write(prefix_path, "", 0o600)
@@ -473,6 +475,7 @@ def install(endpoint: str, key: str, token: str, name: str, source_dir: Path,
     print("YUNSHAO_VPS_INSTALLED")
     print("Refresh the existing panel in YunShao. Metrics appear after the first agent report.")
     print("Route worker is ready; the panel dispatches manual checks and daily 08:00 Asia/Shanghai checks.")
+    print("IPPure node attributes are ready for panel-managed hourly and manual checks.")
     return 0
 
 

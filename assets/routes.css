@@ -10,7 +10,7 @@
   width: 100%;
   min-width: 0;
   margin: 12px 0 0;
-  color: inherit;
+  color: var(--gray-12, #0f172a);
   font: inherit;
   line-height: 1.45;
   overflow-wrap: anywhere;
@@ -75,6 +75,78 @@
 .ys-route-detail .ys-route-directions { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .ys-route-section-title { margin-bottom: 12px !important; font-size: 16px; font-weight: 700; }
 .ys-route-note { margin-top: 10px !important; }
+
+/* The overview contains summaries only. Full paths never live inside a row. */
+.ys-route-compact { margin: 10px 0; padding: 10px 0 0; border-top: 1px solid var(--ys-route-border); }
+.ys-route-mini-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 8px; }
+.ys-route-mini-title { color: var(--ys-route-muted); font-size: 11px; font-weight: 600; }
+.ys-route-details-button { appearance: none; flex: 0 0 auto; min-height: 27px; padding: 3px 9px; border: 1px solid var(--ys-route-border); border-radius: 6px; background: transparent; color: inherit; font: inherit; font-size: 11px; line-height: 1.5; cursor: pointer; white-space: nowrap; }
+.ys-route-details-button:hover { background: var(--ys-route-surface); border-color: rgba(100, 116, 139, .45); }
+.ys-route-details-button:focus-visible, .ys-route-modal-close:focus-visible { outline: 2px solid #3b82f6; outline-offset: 2px; }
+.ys-route-mini-direction { display: grid; grid-template-columns: 30px minmax(0, 1fr); align-items: baseline; gap: 8px; margin-top: 6px; min-width: 0; font-size: 11px; line-height: 1.6; }
+.ys-route-mini-label { font-weight: 650; }
+.ys-route-mini-forward { color: #2563eb; }
+.ys-route-mini-returnRoute { color: #059669; }
+.ys-route-mini-values { display: grid; gap: 4px; min-width: 0; }
+.ys-route-mini-path { display: flex; align-items: baseline; gap: 7px; min-width: 0; }
+.ys-route-mini-carrier { flex: 0 0 25px; color: var(--ys-route-muted); font-size: 10px; }
+.ys-route-mini-value { display: block; flex: 1 1 auto; overflow: hidden; min-width: 0; text-overflow: ellipsis; white-space: nowrap; }
+.ys-route-mini-empty { color: var(--ys-route-muted); }
+.ys-route-root.ys-route-inline { display: flex; flex-wrap: wrap; gap: 5px; width: max-content; max-width: 100%; margin: 4px 0 0; padding: 0; }
+.ys-route-inline .ys-route-details-button { min-height: 24px; padding: 2px 8px; font-size: 10px; }
+.ys-route-toolbar { align-items: center; padding: 11px 14px; }
+.ys-route-toolbar .ys-route-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 16px; }
+.ys-route-toolbar .ys-route-section-title { margin: 0 !important; font-size: 13px; }
+.ys-route-toolbar .ys-route-task-state { flex-basis: 100%; color: var(--ys-route-muted); font-size: 11px; }
+
+/* Native modal keeps large hop tables outside both table and card layouts. */
+body.ys-route-modal-lock { overflow: hidden; }
+.ys-route-root.ys-route-modal { position: fixed; inset: 0; width: min(1080px, calc(100vw - 48px)); max-width: none; height: fit-content; max-height: calc(100dvh - 48px); margin: auto; padding: 0; overflow: hidden; border: 1px solid var(--ys-route-border); border-radius: 16px; background: var(--color-background, #fff); box-shadow: 0 24px 80px rgba(15, 23, 42, .2); }
+.ys-route-modal[open] { display: flex; flex-direction: column; }
+.ys-route-modal::backdrop { background: rgba(15, 23, 42, .42); backdrop-filter: blur(3px); }
+.ys-route-modal-header { display: flex; flex: 0 0 auto; align-items: center; justify-content: space-between; gap: 20px; padding: 18px 22px; border-bottom: 1px solid var(--ys-route-border); }
+.ys-route-modal-title { margin: 0 0 4px !important; font-size: 17px; line-height: 1.4; font-weight: 700; overflow-wrap: anywhere; }
+.ys-route-modal-close { flex: 0 0 auto; min-width: 54px; border-color: var(--ys-route-border); background: transparent; }
+.ys-route-modal-body { min-height: 0; padding: 18px 22px 22px; overflow: auto; overscroll-behavior: contain; }
+.ys-route-tabs { display: flex; flex: 0 0 auto; gap: 5px; padding: 10px 22px 0; border-bottom: 1px solid var(--ys-route-border); }
+.ys-route-tab { appearance: none; padding: 9px 15px; border: 0; border-bottom: 2px solid transparent; background: transparent; color: var(--ys-route-muted); font: inherit; font-size: 13px; font-weight: 650; cursor: pointer; }
+.ys-route-tab[aria-selected="true"] { border-bottom-color: #3b82f6; color: inherit; }
+.ys-route-tab:focus-visible, .ys-quality-config summary:focus-visible, .ys-quality-history summary:focus-visible, .ys-quality-key:focus-visible, .ys-quality-registration:focus-visible { outline: 2px solid #3b82f6; outline-offset: 2px; }
+.ys-route-detail-heading { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; margin-bottom: 12px; }
+.ys-route-detail-heading .ys-route-section-title { margin: 0 !important; }
+.ys-quality-mini { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; margin-top: 9px; padding-top: 8px; border-top: 1px solid var(--ys-route-border); font-size: 10px; }
+.ys-quality-mini > span { overflow: hidden; min-width: 0; text-overflow: ellipsis; white-space: nowrap; }
+.ys-quality-controls { display: grid; gap: 5px; margin-bottom: 14px; }
+.ys-route-toolbar .ys-quality-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; margin: 0; padding-left: 16px; border-left: 1px solid var(--ys-route-border); }
+.ys-route-toolbar .ys-quality-controls .ys-route-task-state, .ys-route-toolbar .ys-quality-controls .ys-route-warning { flex-basis: 100%; }
+.ys-quality-node-status { color: var(--ys-route-muted); font-size: 12px; margin-bottom: 12px !important; }
+.ys-quality-address { margin-top: 16px; min-width: 0; }
+.ys-quality-address-title { margin: 0 0 10px; font: 650 14px/1.5 ui-monospace, SFMono-Regular, Consolas, monospace; overflow-wrap: anywhere; user-select: text; }
+.ys-quality-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; align-items: start; min-width: 0; }
+.ys-quality-source { display: grid; gap: 8px; padding: 14px; border: 1px solid var(--ys-route-border); border-radius: 10px; background: var(--ys-route-surface); min-width: 0; }
+.ys-quality-source-heading { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.ys-quality-source-title { margin: 0; font-size: 13px; font-weight: 700; }
+.ys-quality-badge { flex: 0 0 auto; padding: 2px 6px; border: 1px solid var(--ys-route-border); border-radius: 5px; font-size: 10px; color: var(--ys-route-muted); }
+.ys-quality-fields { display: grid; grid-template-columns: 90px minmax(0, 1fr); gap: 6px 12px; margin: 0; font-size: 12px; }
+.ys-quality-fields dt { color: var(--ys-route-muted); }
+.ys-quality-fields dd { margin: 0; min-width: 0; overflow-wrap: anywhere; user-select: text; }
+.ys-quality-score, .ys-quality-native-score { font-size: 16px; font-weight: 700; }
+.ys-quality-source-time { color: var(--ys-route-muted); font-size: 10px; }
+.ys-quality-config, .ys-quality-history { margin-top: 16px; padding: 12px 14px; border: 1px solid var(--ys-route-border); border-radius: 9px; font-size: 12px; }
+.ys-quality-config summary, .ys-quality-history summary { cursor: pointer; padding: 3px 0; font-weight: 650; }
+.ys-quality-config-form { display: grid; gap: 8px; margin: 12px 0; max-width: 520px; }
+.ys-quality-key { appearance: none; width: 100%; min-width: 0; min-height: 36px; padding: 7px 10px; border: 1px solid var(--ys-route-border); border-radius: 6px; background: var(--color-background, #fff); color: inherit; font: inherit; }
+.ys-quality-registration { color: #2563eb; text-decoration: underline; text-underline-offset: 2px; }
+.ys-quality-history ol { display: grid; gap: 8px; margin: 10px 0 0; padding-left: 22px; color: var(--ys-route-muted); }
+.ys-route-modal-content { margin: 0; }
+.ys-route-modal-content .ys-route-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 14px; margin-bottom: 16px; }
+.ys-route-modal-content .ys-route-task-state { flex-basis: 100%; }
+.ys-route-modal-content .ys-route-directions { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: start; gap: 16px; }
+.ys-route-modal-content .ys-route-direction { padding: 14px; }
+.ys-route-modal-content .ys-route-title { font-size: 14px; }
+.ys-route-modal-content .ys-route-table-scroll, .ys-route-detail .ys-route-table-scroll { max-height: 360px; overflow: auto; }
+.ys-route-modal-content .ys-route-table th, .ys-route-detail .ys-route-table th { position: sticky; top: 0; background: var(--color-background, #fff); }
+.ys-route-modal-content .ys-route-hops summary { min-height: 28px; padding: 4px 0; }
 html.dark .ys-route-root, html[data-theme="dark"] .ys-route-root, body.dark .ys-route-root {
   --ys-route-muted: #a5afbd;
   --ys-route-border: rgba(148, 163, 184, .23);
@@ -82,6 +154,7 @@ html.dark .ys-route-root, html[data-theme="dark"] .ys-route-root, body.dark .ys-
   --ys-route-telecom: #fca5a5;
   --ys-route-unicom: #c4b5fd;
   --ys-route-mobile: #86efac;
+  color: var(--gray-12, #e2e8f0);
 }
 html.dark .ys-route-warning, html[data-theme="dark"] .ys-route-warning, body.dark .ys-route-warning { color: #fbbf24; }
 html.dark .ys-route-error, html[data-theme="dark"] .ys-route-error, body.dark .ys-route-error { color: #fca5a5; }
@@ -96,9 +169,24 @@ html.dark .ys-route-returnRoute .ys-route-title, html[data-theme="dark"] .ys-rou
     --ys-route-mobile: #86efac;
   }
 }
+@media (max-width: 760px) {
+  .ys-route-modal-content .ys-route-directions { grid-template-columns: minmax(0, 1fr); }
+  .ys-quality-grid { grid-template-columns: minmax(0, 1fr); }
+  .ys-route-toolbar .ys-quality-controls { flex-basis: 100%; padding-left: 0; padding-top: 8px; border-left: 0; border-top: 1px solid var(--ys-route-border); }
+}
 @media (max-width: 640px) {
   .ys-route-detail { padding: 11px; }
   .ys-route-detail .ys-route-directions { grid-template-columns: minmax(0, 1fr); }
   .ys-route-direction { padding: 9px; }
   .ys-route-caption { font-size: 10px; }
+  .ys-route-root.ys-route-modal { width: calc(100vw - 16px); max-height: calc(100dvh - 16px); border-radius: 12px; }
+  .ys-route-modal-header { padding: 14px; gap: 12px; }
+  .ys-route-modal-title { font-size: 15px; }
+  .ys-route-modal-body { padding: 14px; }
+  .ys-route-tabs { padding: 6px 14px 0; }
+  .ys-quality-source { padding: 11px; }
+  .ys-quality-fields { grid-template-columns: 76px minmax(0, 1fr); gap: 6px 9px; }
+  .ys-route-modal-content .ys-route-direction { padding: 11px; }
+  .ys-route-toolbar { gap: 8px 12px; }
+  .ys-route-toolbar .ys-route-controls { gap: 6px 10px; }
 }

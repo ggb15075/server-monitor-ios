@@ -2,6 +2,36 @@ import Foundation
 
 /// Used only after the user explicitly selects 演示模式. Never used as a network fallback.
 enum DemoData {
+    static func routeStatus(nodeID: String) throws -> RouteStatusResponse {
+        let time = ISO8601DateFormatter().string(from: Date())
+        let jobs: [[String: Any]] = ["forward", "return"].map { direction in
+            ["id": "demo-\(direction)", "uuid": nodeID, "direction": direction, "status": "succeeded",
+             "trigger": "manual", "created_at": time, "finished_at": time]
+        }
+        let payload: [String: Any] = ["status": "success", "can_run": false, "jobs": jobs,
+            "worker_last_seen": time, "schedule": ["timezone": "Asia/Shanghai", "daily_at": "08:00", "enabled": true]]
+        return try KomariClient.decodeDiagnostic(RouteStatusResponse.self, data: JSONSerialization.data(withJSONObject: payload))
+    }
+
+    static func ipQuality(nodeID: String) throws -> IPQualityResponse {
+        let time = ISO8601DateFormatter().string(from: Date())
+        func source(_ name: String, data: [String: Any]) -> [String: Any] {
+            ["status": "ok", "source": name, "checked_at": time, "last_success_at": time, "stale": false, "data": data]
+        }
+        let sources: [String: Any] = [
+            "native": source("IPPure", data: ["score": 60, "residential": false, "broadcast": false, "ip": "192.0.2.1"]),
+            "risk": source("Proxycheck", data: ["score": 0, "proxy": false, "vpn": false, "hosting": true, "type": "Hosting", "provider": "演示服务商"]),
+            "geo": source("ipwho.is", data: ["country": "美国（演示）", "country_code": "US", "region": "加利福尼亚", "city": "洛杉矶", "asn": "AS4134", "isp": "演示 ISP", "organization": "示例机构"]),
+            "network": source("RIPEstat", data: ["prefix": "192.0.2.0/24", "asns": ["AS4134"]]),
+            "blacklist": ["status": "not_configured", "message": "演示 · 黑名单数据源尚未接入。"]]
+        let payload: [String: Any] = ["status": "success", "can_run": false, "configured": ["proxycheck": true],
+            "schedule": ["timezone": "Asia/Shanghai", "interval_seconds": 3600],
+            "nodes": [nodeID: ["uuid": nodeID, "status": "completed", "checked_at": time, "last_success_at": time,
+                "addresses": [["ip": "192.0.2.1", "version": 4, "status": "completed", "sources": sources]],
+                "history": [["checked_at": time, "ip": "192.0.2.1", "message": "演示 · 首次 IP 质量检测已完成。"]]]]]
+        return try KomariClient.decodeDiagnostic(IPQualityResponse.self, data: JSONSerialization.data(withJSONObject: payload))
+    }
+
     static var nodes: [ServerNode] {
         let now = Date()
         return [
@@ -18,7 +48,11 @@ enum DemoData {
                        routeReport: RouteReport(
                            forward: RouteMeasurement(checkedAt: now, direction: "国内测点 → VPS · 示例", ipVersion: "IPv4", paths: [
                                RoutePath(carrier: "国内面板（示例）", label: "", evidence: ["AS4134", "AS4809"],
-                                         target: "192.0.2.1", reachedTarget: true, source: "国内面板服务器 · 演示数据")
+                                         target: "192.0.2.1", reachedTarget: true, source: "国内面板服务器 · 演示数据", hops: [
+                                            RouteHop(ttl: 1, ip: "192.0.2.10", asn: "AS4134", organization: "演示电信测点", location: "中国 · 示例", success: true, rttMilliseconds: 2.1),
+                                            RouteHop(ttl: 2, ip: "192.0.2.11", asn: "AS4809", organization: "演示 CN2 网络", location: "示例节点", success: true, rttMilliseconds: 136.8),
+                                            RouteHop(ttl: 3, ip: "192.0.2.1", asn: nil, organization: nil, location: "美国 · 示例", success: true, rttMilliseconds: 159.2)
+                                         ])
                            ]),
                            returnRoute: RouteMeasurement(checkedAt: now, direction: "VPS → 中国大陆（回程）· 示例", ipVersion: "IPv4", paths: [
                                RoutePath(carrier: "电信（示例）", label: "", evidence: ["AS4809", "AS4134"], target: "192.0.2.10", reachedTarget: true),

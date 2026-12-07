@@ -31,10 +31,10 @@ jobs:
       - name: Test collector, identity, queue, schedule and HTTP contracts
         run: python3 -m unittest discover -s scripts/tests -v
       - name: Test route rendering and manual controls
-        run: node --test scripts/tests/routes_web.test.mjs
+        run: node --test scripts/tests/*_web.test.mjs
       - name: Validate installers and deployment helper
         run: |
           bash -n deploy/install.sh
           sh -n deploy/install-route-detector.sh
           sh -n deploy/upgrade-route-worker.sh
-          python3 -m py_compile scripts/route_hub.py scripts/route_jobs.py scripts/route_worker.py deploy/update-route-web.py
+          python3 -m py_compile scripts/route_hub.py scripts/route_jobs.py scripts/route_worker.py scripts/ip_quality.py scripts/native_quality.py scripts/collect_ip_quality.py deploy/update-route-web.py deploy/update-ip-quality.py

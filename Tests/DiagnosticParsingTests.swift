@@ -1,0 +1,200 @@
+import XCTest
+@testable import ServerMonitor
+
+final class DiagnosticParsingTests: XCTestCase {
+    func testQualityResponseKeepsProviderEvidenceZeroFalseAndUnknownSeparate() throws {
+        let response: IPQualityResponse = try diagnostic(qualityResponse)
+        let node = try XCTUnwrap(response.nodes["ali"])
+        let address = try XCTUnwrap(node.addresses.first)
+        let native = try XCTUnwrap(address.sources["native"])
+        let risk = try XCTUnwrap(address.sources["risk"])
+        XCTAssertTrue(response.canRun)
+        XCTAssertEqual(response.configured?.proxycheck, true)
+        XCTAssertEqual(address.version, 4)
+        XCTAssertEqual(native.source, "IPPure")
+        XCTAssertEqual(native.data?.score, 0)
+        XCTAssertEqual(native.data?.residential, false)
+        XCTAssertNil(native.data?.broadcast)
+        XCTAssertNil(native.data?.hosting)
+        XCTAssertEqual(risk.source, "Proxycheck")
+        XCTAssertEqual(risk.data?.score, 66)
+        XCTAssertEqual(risk.data?.vpn, true)
+        XCTAssertEqual(risk.data?.proxy, false)
+        XCTAssertNil(risk.data?.residential)
+        XCTAssertEqual(risk.data?.typeTitle, "住宅（Residential）")
+        XCTAssertEqual(response.schedule?.timezone, "Asia/Shanghai")
+        XCTAssertEqual(response.schedule?.intervalSeconds, 3600)
+        XCTAssertEqual(response.schedule?.nextRunAt, "2026-12-07T16:00:00Z")
+        XCTAssertNil(response.schedule?.dailyAt)
+    }
+
+    func testMalformedFlagsRemainUnknownWithoutDiscardingOtherMeasurements() throws {
+        let value: IPQualityData = try plain(#"{"score":60,"proxy":"no","vpn":0,"hosting":null,"residential":1,"broadcast":"false","country":" 美国 ","asn":"as15169"}"#)
+        XCTAssertEqual(value.score, 60)
+        XCTAssertNil(value.proxy)
+        XCTAssertNil(value.vpn)
+        XCTAssertNil(value.hosting)
+        XCTAssertNil(value.residential)
+        XCTAssertNil(value.broadcast)
+        XCTAssertEqual(value.country, "美国")
+        XCTAssertEqual(value.asn, "AS15169")
+    }
+
+    func testAbsentNullAndInvalidScoresNeverBecomeZero() throws {
+        for value in ["{}", #"{"score":null}"#, #"{"score":true}"#,
+                      #"{"score":"0"}"#, #"{"score":-1}"#, #"{"score":101}"#] {
+            let data: IPQualityData = try plain(value)
+            XCTAssertNil(data.score, value)
+        }
+        let zero: IPQualityData = try plain(#"{"score":0,"proxy":false}"#)
+        XCTAssertEqual(zero.score, 0)
+        XCTAssertEqual(zero.proxy, false)
+        XCTAssertNil(zero.residential)
+        XCTAssertEqual(DiagnosticStatus.flag(false), "否")
+        XCTAssertEqual(DiagnosticStatus.flag(nil), "未知")
+        XCTAssertEqual(DiagnosticStatus.score(nil), "未知")
+        XCTAssertTrue(DiagnosticStatus.score(zero.score).hasSuffix("/100"))
+    }
+
+    func testFailedSourceRetainsPriorEvidenceAndItsOriginalSuccessTime() throws {
+        let source: IPQualitySource = try plain(#"{"status":"error","source":"IPPure","checked_at":"2026-12-07T15:01:00Z","last_success_at":"2026-12-07T14:00:00Z","stale":true,"message":"上游查询失败","data":{"ip":"203.0.113.10","score":0,"residential":false,"broadcast":false}}"#)
+        XCTAssertTrue(source.hasData)
+        XCTAssertEqual(source.statusTitle, "检测失败")
+        XCTAssertEqual(source.lastSuccessAt, "2026-12-07T14:00:00Z")
+        XCTAssertEqual(source.data?.score, 0)
+        XCTAssertEqual(source.data?.broadcast, false)
+        XCTAssertTrue(source.isStale(at: try date("2026-12-07T15:01:00Z")))
+    }
+
+    func testSourceAgeUsesLastSuccessRatherThanLatestFailedAttempt() throws {
+        let source: IPQualitySource = try plain(#"{"status":"queued","checked_at":"2026-12-07T15:29:59Z","last_success_at":"2026-12-07T14:00:00Z","stale":false,"data":{"score":12}}"#)
+        XCTAssertTrue(source.hasData)
+        XCTAssertFalse(source.isStale(at: try date("2026-12-07T15:30:00Z")))
+        XCTAssertTrue(source.isStale(at: try date("2026-12-07T15:30:01Z")))
+    }
+
+    func testUnverifiedOrMismatchedNativeValuesAreNotDisplayableEvidence() throws {
+        for status in ["awaiting_agent", "ip_mismatch", "error", "queued"] {
+            let source: IPQualitySource = try plain("{\"status\":\"\(status)\",\"data\":{\"score\":60,\"residential\":false}}")
+            XCTAssertFalse(source.hasData, status)
+        }
+        let unknown: IPQualitySource = try plain(#"{"status":"awaiting_agent","data":null,"stale":false}"#)
+        XCTAssertFalse(unknown.hasData)
+        XCTAssertFalse(unknown.isStale(at: Date()))
+    }
+
+    func testNativeQueueDoesNotBlockIndependentCentralQualityRefresh() throws {
+        let text = qualityResponse.replacingOccurrences(of: #""source":"IPPure","status":"ok""#,
+                                                        with: #""source":"IPPure","status":"awaiting_agent""#)
+        let response: IPQualityResponse = try diagnostic(text)
+        let node = try XCTUnwrap(response.nodes["ali"])
+        XCTAssertEqual(node.addresses.first?.sources["native"]?.status, "awaiting_agent")
+        XCTAssertEqual(node.status, "completed")
+        XCTAssertFalse(node.isBusy)
+        let pending: IPQualityNode = try plain(#"{"uuid":"ali","status":"queued","addresses":[]}"#)
+        XCTAssertTrue(pending.isBusy)
+    }
+
+    func testMaskedAddressAndUnavailableProviderDoNotInventQualityValues() throws {
+        let response: IPQualityResponse = try diagnostic(#"{"status":"success","can_run":false,"nodes":{"private":{"uuid":"private","status":"no_address","addresses":[],"checked_at":null,"last_success_at":null,"history":[],"message":"面板未公开公网地址"}},"configured":{"proxycheck":false}}"#)
+        let node = try XCTUnwrap(response.nodes["private"])
+        XCTAssertFalse(response.canRun)
+        XCTAssertEqual(response.configured?.proxycheck, false)
+        XCTAssertTrue(node.addresses.isEmpty)
+        XCTAssertNil(node.lastSuccessAt)
+        XCTAssertEqual(node.statusTitle, "暂无可查询公网 IP")
+    }
+
+    func testRouteJobsKeepDirectionStatusAndWorkerTimestampIndependent() throws {
+        let response: RouteStatusResponse = try diagnostic(routeResponse)
+        XCTAssertTrue(response.canRun)
+        XCTAssertEqual(response.workerLastSeen, "2026-12-07T15:00:01Z")
+        XCTAssertEqual(response.jobs.map(\.directionTitle), ["去程", "回程", "回程", "去程"])
+        XCTAssertEqual(response.jobs.map(\.isActive), [true, true, false, false])
+        XCTAssertEqual(response.jobs.map(\.statusTitle), ["已排队", "检测中", "检测失败", "已完成"])
+        XCTAssertEqual(response.jobs[2].error, "节点未领取任务，请检查采集服务后重试。")
+        XCTAssertNil(response.jobs[0].startedAt)
+        XCTAssertNotNil(response.jobs[1].startedAt)
+        XCTAssertEqual(response.schedule?.dailyAt, "08:00")
+        XCTAssertEqual(response.schedule?.enabled, true)
+        XCTAssertNil(response.schedule?.intervalSeconds)
+    }
+
+    func testQualityEnqueueResponseSeparatesCentralAndNativeCounts() throws {
+        let response: IPQualityRunResponse = try diagnostic(#"{"status":"success","queued":0,"native_queued":1}"#)
+        XCTAssertEqual(response.queued, 0)
+        XCTAssertEqual(response.nativeQueued, 1)
+        let oldResponse: IPQualityRunResponse = try diagnostic(#"{"status":"success","queued":1}"#)
+        XCTAssertEqual(oldResponse.queued, 1)
+        XCTAssertNil(oldResponse.nativeQueued)
+    }
+
+    func testDiagnosticErrorAndLoginHTMLCannotMasqueradeAsSuccessfulResults() {
+        for text in ["<html>login</html>", #"{"status":"error","can_run":true,"nodes":{}}"#,
+                     #"{"can_run":true,"nodes":{}}"#,
+                     #"{"status":"success","can_run":"true","nodes":{}}"#] {
+            XCTAssertThrowsError(try KomariClient.decodeDiagnostic(IPQualityResponse.self, data: Data(text.utf8)), text)
+        }
+    }
+
+    func testRichRouteEvidenceComesFromRespondingPublicHopsAndPreservesLoops() throws {
+        let remark = #"[yunshao-forward-v1]{"schema":1,"checked_at":"2026-12-07T15:00:00Z","direction":"中国大陆 → VPS（去程）","ip_version":"IPv4","paths":[{"carrier":"国内","label":"商家声称 CN2 GIA","target":"8.8.8.8","reached_target":true,"source":"上海面板服务器","evidence":["AS4809"],"hops":[{"ttl":1,"ip":"10.0.0.1","asn":"AS4809","rtt_ms":0,"success":true},{"ttl":2,"ip":"8.8.4.4","asn":"AS15169","organization":"Google","rtt_ms":0,"success":true},{"ttl":3,"ip":"1.1.1.1","asn":"AS13335","organization":"Cloudflare","rtt_ms":12.5,"success":true},{"ttl":4,"ip":null,"asn":"AS4134","rtt_ms":null,"success":false},{"ttl":5,"ip":"8.8.8.8","asn":"AS15169","organization":"Google","rtt_ms":18.5,"success":true}]}]}[/yunshao-forward-v1]"#
+        let measurement = try XCTUnwrap(RouteReportParser.parse(remark)?.forward)
+        let path = try XCTUnwrap(measurement.paths.first)
+        XCTAssertEqual(path.hops.count, 5)
+        XCTAssertNil(path.hops[0].asn)
+        XCTAssertEqual(path.hops[1].rttMilliseconds, 0)
+        XCTAssertFalse(path.hops[3].success)
+        XCTAssertNil(path.hops[3].asn)
+        XCTAssertNil(path.hops[3].rttMilliseconds)
+        XCTAssertEqual(path.evidence, ["AS15169", "AS13335", "AS15169"])
+        XCTAssertFalse(measurement.containsCN2)
+        XCTAssertEqual(path.source, "上海面板服务器")
+        XCTAssertTrue(path.asnSummary.contains("AS15169 · Google"))
+        XCTAssertTrue(path.asnSummary.contains("AS13335 · Cloudflare"))
+        XCTAssertFalse(path.asnSummary.contains("AS4809"))
+    }
+
+    func testMultipathRespondersAtSameTTLAndFailedRouteErrorRemainVisible() throws {
+        let remark = #"[yunshao-route-v1]{"schema":1,"checked_at":"2026-12-07T15:00:00Z","direction":"VPS → 中国大陆（回程）","ip_version":"IPv4","paths":[{"carrier":"联通","target":"8.8.8.8","reached_target":false,"error":"目标未响应","hops":[{"ttl":2,"ip":"1.1.1.1","asn":"AS13335","rtt_ms":3.5,"success":true},{"ttl":2,"ip":"1.0.0.1","asn":"AS13335","rtt_ms":null,"success":true},{"ttl":3,"ip":"100.64.0.1","asn":"AS4809","rtt_ms":1,"success":true},{"ttl":4,"ip":"192.0.2.1","asn":"AS4134","rtt_ms":1,"success":true}]}]}[/yunshao-route-v1]"#
+        let path = try XCTUnwrap(RouteReportParser.parse(remark)?.returnRoute?.paths.first)
+        XCTAssertEqual(path.hops.map(\.ttl), [2, 2, 3, 4])
+        XCTAssertEqual(path.hops[0].rttMilliseconds, 3.5)
+        XCTAssertNil(path.hops[1].rttMilliseconds)
+        XCTAssertNil(path.hops[2].asn)
+        XCTAssertNil(path.hops[3].asn)
+        XCTAssertEqual(path.evidence, ["AS13335"])
+        XCTAssertEqual(path.error, "目标未响应")
+        XCTAssertFalse(path.reachedTarget)
+    }
+
+    func testLegacyEvidencePreservesRevisitedASNWithoutInferringItFromLabels() throws {
+        let remark = #"[yunshao-route-v1]{"schema":1,"checked_at":"2026-12-07T15:00:00Z","direction":"VPS → 中国大陆（回程）","ip_version":"IPv4","paths":[{"carrier":"电信","label":"CN2 GIA","evidence":["AS4134","AS4134","AS15169","AS4134"],"target":"8.8.8.8","reached_target":true}]}[/yunshao-route-v1]"#
+        let measurement = try XCTUnwrap(RouteReportParser.parse(remark)?.returnRoute)
+        XCTAssertEqual(measurement.paths.first?.evidence, ["AS4134", "AS15169", "AS4134"])
+        XCTAssertTrue(try XCTUnwrap(measurement.paths.first).hops.isEmpty)
+        XCTAssertFalse(measurement.containsCN2)
+    }
+
+    private func diagnostic<T: Decodable>(_ text: String) throws -> T {
+        try KomariClient.decodeDiagnostic(T.self, data: Data(text.utf8))
+    }
+
+    private func plain<T: Decodable>(_ text: String) throws -> T {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return try decoder.decode(T.self, from: Data(text.utf8))
+    }
+
+    private func date(_ text: String) throws -> Date {
+        try XCTUnwrap(KomariDate.parse(text))
+    }
+
+    private var qualityResponse: String {
+        #"{"status":"success","can_run":true,"configured":{"proxycheck":true},"nodes":{"ali":{"uuid":"ali","status":"completed","addresses":[{"ip":"203.0.113.10","version":4,"status":"completed","checked_at":"2026-12-07T15:00:00Z","last_success_at":"2026-12-07T15:00:00Z","sources":{"geo":{"source":"ipwho.is","status":"ok","data":{"country":"中国","country_code":"CN","region":"上海","city":"上海","asn":"AS64500","isp":"Example Network","organization":"Example Network"},"stale":false},"network":{"source":"RIPEstat","status":"ok","data":{"prefix":"203.0.113.0/24","asns":["AS64500"]},"stale":false},"risk":{"source":"Proxycheck","status":"ok","data":{"score":66,"proxy":false,"vpn":true,"hosting":true,"type":"Residential","provider":"Example"},"checked_at":"2026-12-07T15:00:00Z","last_success_at":"2026-12-07T15:00:00Z","stale":false},"native":{"source":"IPPure","status":"ok","data":{"ip":"203.0.113.10","score":0,"residential":false,"broadcast":null},"checked_at":"2026-12-07T15:00:00Z","last_success_at":"2026-12-07T15:00:00Z","stale":false}}}],"checked_at":"2026-12-07T15:00:00Z","last_success_at":"2026-12-07T15:00:00Z","history":[]}},"schedule":{"timezone":"Asia/Shanghai","interval_seconds":3600,"next_run_at":"2026-12-07T16:00:00Z"}}"#
+    }
+
+    private var routeResponse: String {
+        #"{"status":"success","can_run":true,"worker_last_seen":"2026-12-07T15:00:01Z","workers":{"ali":{"last_seen":"2026-12-07T15:00:01Z"}},"jobs":[{"id":"one","uuid":"ali","direction":"forward","status":"queued","trigger":"manual","created_at":"2026-12-07T15:00:00Z","started_at":null,"finished_at":null,"error":null},{"id":"two","uuid":"ali","direction":"return","status":"running","trigger":"manual","created_at":"2026-12-07T15:00:00Z","started_at":"2026-12-07T15:00:01Z","finished_at":null,"error":null},{"id":"three","uuid":"ali","direction":"return","status":"failed","trigger":"scheduled","created_at":"2026-12-06T00:00:00Z","started_at":null,"finished_at":"2026-12-07T00:00:01Z","error":"节点未领取任务，请检查采集服务后重试。"},{"id":"four","uuid":"ali","direction":"forward","status":"succeeded","trigger":"scheduled","created_at":"2026-12-06T00:00:00Z","started_at":"2026-12-06T00:00:01Z","finished_at":"2026-12-06T00:01:00Z","error":null}],"schedule":{"timezone":"Asia/Shanghai","daily_at":"08:00","enabled":true,"next_run_at":"2026-12-08T00:00:00Z"}}"#
+    }
+}

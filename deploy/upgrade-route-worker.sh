@@ -6,10 +6,11 @@ umask 077
 
 TASK_SOURCE=''
 TASK_STAGE=''
-TASK_BASE_URL='https://raw.githubusercontent.com/ggb15075/server-monitor-ios/route-web-v1.3.0/scripts'
+TASK_BASE_URL=''
 TASK_ROUTES_SHA256='32fc6c3542973af818fdd0d9350624fa2f7ad1de02754a3ba5ea4dadac79cba0'
-TASK_WORKER_SHA256='c5071c04734d8a1c2ac42c94967d1f70ddd3882bff7131d86388b4e0e68851fb'
-TASK_ENROLL_SHA256='0fd00aa7aa7c9d12b6119ac0c3ec680293ef783ae2c003ff1cdf1e189579b5a6'
+TASK_WORKER_SHA256='2962379479a8fd01bcd2a6a5fceb7a8b6ca7ad569db88387f1baa761ba38bc04'
+TASK_ENROLL_SHA256='0b8aeb353499eb1e84f0a516910b3cb11855b65d82ae2f83095751a4e7895c44'
+TASK_NATIVE_SHA256='7507103892d494321ff5148312395050a3ab3eb3441acee453e3cf347c60043b'
 TASK_ROOT=/opt/yunshao-route
 TASK_CONFIG=/opt/yunshao-agent/config.json
 
@@ -17,10 +18,11 @@ task_usage() {
   cat <<'USAGE'
 YunShao route worker upgrade for an already enrolled Linux node, run as root.
   sh upgrade-route-worker.sh
-  sh upgrade-route-worker.sh --base-url https://monitor.example/assets/worker-v130
+  sh upgrade-route-worker.sh --base-url https://monitor.example/yunshao-routes/worker-v150
   sh upgrade-route-worker.sh --source-dir /path/to/server-monitor-ios
 
-The HTTPS base URL must contain the three versioned Python helpers directly.
+The HTTPS base URL must contain the four versioned Python helpers directly.
+By default it uses this node's saved panel endpoint and worker-v150 assets.
 Downloaded helpers must match the fixed SHA-256 hashes in this upgrade script.
 --source-dir uses an operator-verified local repository without downloading.
 No registration key, node token or administrator credential is accepted.
@@ -46,6 +48,18 @@ test -x "$TASK_ROOT/nexttrace" || { echo 'An existing NextTrace installation is 
 if [ -n "$TASK_SOURCE" ]; then
   TASK_SOURCE=$(CDPATH= cd -- "$TASK_SOURCE" && pwd)
 else
+  if [ -z "$TASK_BASE_URL" ]; then
+    TASK_BASE_URL=$(python3 - "$TASK_CONFIG" <<'PY'
+import json,sys
+from urllib.parse import urlsplit
+value=json.load(open(sys.argv[1],encoding='utf-8')).get('endpoint','')
+parts=urlsplit(value)
+if parts.scheme!='https' or not parts.hostname or parts.username or parts.password or parts.query or parts.fragment:
+    raise SystemExit('Use --base-url with the current panel HTTPS worker-v150 assets.')
+print(parts.scheme+'://'+parts.netloc+'/yunshao-routes/worker-v150')
+PY
+)
+  fi
   TASK_BASE_URL=$(python3 - "$TASK_BASE_URL" <<'PY'
 import sys
 from urllib.parse import urlsplit, urlunsplit
@@ -67,7 +81,7 @@ PY
   mkdir -m 700 "$TASK_STAGE/scripts"
   TASK_SOURCE=$TASK_STAGE
   command -v sha256sum >/dev/null
-  for TASK_HELPER in detect_routes.py route_worker.py enroll_agent.py; do
+  for TASK_HELPER in detect_routes.py route_worker.py enroll_agent.py collect_ip_quality.py; do
     curl --fail --location --silent --show-error --connect-timeout 15 --max-time 60 \
       --proto '=https' --proto-redir '=https' \
       "$TASK_BASE_URL/$TASK_HELPER" --output "$TASK_SOURCE/scripts/$TASK_HELPER"
@@ -75,76 +89,24 @@ PY
   printf '%s  %s\n' "$TASK_ROUTES_SHA256" "$TASK_SOURCE/scripts/detect_routes.py" | sha256sum --check
   printf '%s  %s\n' "$TASK_WORKER_SHA256" "$TASK_SOURCE/scripts/route_worker.py" | sha256sum --check
   printf '%s  %s\n' "$TASK_ENROLL_SHA256" "$TASK_SOURCE/scripts/enroll_agent.py" | sha256sum --check
+  printf '%s  %s\n' "$TASK_NATIVE_SHA256" "$TASK_SOURCE/scripts/collect_ip_quality.py" | sha256sum --check
 fi
 
-# Validate every source, destination and existing unit before stopping anything.
-# Read the literal unit from enrollment so both installation paths stay aligned.
-python3 - "$TASK_SOURCE" <<'PY'
-import ast
-from pathlib import Path
-import sys
-
-source = Path(sys.argv[1])
-root = Path('/opt/yunshao-route')
-config = Path('/opt/yunshao-agent/config.json')
-unit_root = Path('/etc/systemd/system')
-for path in (root, root / 'state', config.parent):
-    if path.is_symlink() or (path.exists() and not path.is_dir()):
-        raise SystemExit('Unexpected route upgrade directory; no services were changed.')
-for path in (config, root / 'nexttrace', root / 'detect_routes.py', root / 'route_worker.py'):
-    if path.is_symlink() or (path.exists() and not path.is_file()):
-        raise SystemExit('Unexpected route upgrade file; no services were changed.')
-for name, required in (
-    ('yunshao-route-worker.service', 'ExecStart=/usr/bin/python3 /opt/yunshao-route/route_worker.py'),
-    ('yunshao-route.service', 'ExecStart=/usr/bin/python3 /opt/yunshao-route/detect_routes.py'),
-    ('yunshao-route.timer', 'Unit=yunshao-route.service')):
-    unit = unit_root / name
-    if unit.is_symlink() or (unit.exists() and required not in unit.read_text(encoding='utf-8')):
-        raise SystemExit('An unrelated route unit exists; no services were changed.')
-for name in ('detect_routes.py', 'route_worker.py', 'enroll_agent.py'):
-    content = (source / 'scripts' / name).read_text(encoding='utf-8')
-    compile(content, name, 'exec')
-tree = ast.parse((source / 'scripts/enroll_agent.py').read_text(encoding='utf-8'))
-unit = next((ast.literal_eval(node.value) for node in tree.body
-             if isinstance(node, ast.Assign)
-             and any(isinstance(target, ast.Name) and target.id == 'ROUTE_WORKER_UNIT'
-                     for target in node.targets)), None)
-if (not isinstance(unit, str)
-        or 'ExecStart=/usr/bin/python3 /opt/yunshao-route/route_worker.py ' not in unit
-        or 'ReadWritePaths=/opt/yunshao-route/state' not in unit):
-    raise SystemExit('The source bundle has no supported route worker unit.')
-PY
-
-systemctl disable --now yunshao-route.timer 2>/dev/null || true
-systemctl stop yunshao-route.service 2>/dev/null || true
-systemctl stop yunshao-route-worker.service 2>/dev/null || true
-
+# Complete validation and backup before changing code or service state. Keeping
+# the transaction in one process also covers systemctl failures after copying.
+# BEGIN YUNSHAO_UPGRADE_TRANSACTION
 python3 - "$TASK_SOURCE" <<'PY'
 import ast
 from datetime import datetime, timezone
+import json
 import os
 from pathlib import Path
-import shutil
+import stat
+import subprocess
 import sys
 import tempfile
 
-source = Path(sys.argv[1])
-root = Path('/opt/yunshao-route')
-unit_path = Path('/etc/systemd/system/yunshao-route-worker.service')
-tree = ast.parse((source / 'scripts/enroll_agent.py').read_text(encoding='utf-8'))
-unit = next(ast.literal_eval(node.value) for node in tree.body
-            if isinstance(node, ast.Assign)
-            and any(isinstance(target, ast.Name) and target.id == 'ROUTE_WORKER_UNIT'
-                    for target in node.targets))
-state = root / 'state'
-state.mkdir(mode=0o700, exist_ok=True)
-state.chmod(0o700)
-backup = root / ('upgrade-backup-' + datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ'))
-backup.mkdir(mode=0o700)
-for existing in (root / 'detect_routes.py', root / 'route_worker.py', unit_path):
-    if existing.exists():
-        shutil.copyfile(existing, backup / existing.name)
-        (backup / existing.name).chmod(0o600)
+
 def replace(path, content, mode):
     descriptor, name = tempfile.mkstemp(prefix='.route-upgrade-', dir=str(path.parent))
     temporary = Path(name)
@@ -157,14 +119,170 @@ def replace(path, content, mode):
         os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
-replace(root / 'detect_routes.py', (source / 'scripts/detect_routes.py').read_bytes(), 0o700)
-replace(root / 'route_worker.py', (source / 'scripts/route_worker.py').read_bytes(), 0o700)
-replace(unit_path, unit.encode('utf-8'), 0o644)
-PY
 
-systemctl daemon-reload
-systemctl enable yunshao-route-worker.service
-systemctl start yunshao-route-worker.service
-systemctl is-active --quiet yunshao-route-worker.service
-echo YUNSHAO_ROUTE_WORKER_UPGRADED
-echo 'Route worker ready. Agent identity, metric service, NextTrace binary and remote-control settings were preserved.'
+
+def upgrade(source, root=Path('/opt/yunshao-route'), unit_root=Path('/etc/systemd/system'),
+            config=Path('/opt/yunshao-agent/config.json'), runner=subprocess.run):
+    source = Path(source)
+    helpers = ('detect_routes.py', 'route_worker.py', 'collect_ip_quality.py')
+    units = ('yunshao-route-worker.service', 'yunshao-route.service', 'yunshao-route.timer')
+    for path in (root, root / 'state', config.parent, unit_root):
+        if path.is_symlink() or (path.exists() and not path.is_dir()):
+            raise ValueError('Unexpected route upgrade directory; no services were changed.')
+    for path in (config, root / 'nexttrace', *(root / name for name in helpers)):
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise ValueError('Unexpected route upgrade file; no services were changed.')
+    for name, required in (
+        (units[0], 'ExecStart=/usr/bin/python3 /opt/yunshao-route/route_worker.py'),
+        (units[1], 'ExecStart=/usr/bin/python3 /opt/yunshao-route/detect_routes.py'),
+        (units[2], 'Unit=yunshao-route.service')):
+        path = unit_root / name
+        if path.is_symlink() or (path.exists() and (not path.is_file() or required not in path.read_text(encoding='utf-8'))):
+            raise ValueError('An unrelated route unit exists; no services were changed.')
+    contents = {}
+    for name in (*helpers, 'enroll_agent.py'):
+        path = source / 'scripts' / name
+        if path.is_symlink() or not path.is_file():
+            raise ValueError('The route upgrade source bundle is incomplete.')
+        content = path.read_bytes()
+        compile(content, name, 'exec')
+        contents[name] = content
+    tree = ast.parse(contents['enroll_agent.py'])
+    unit = next((ast.literal_eval(node.value) for node in tree.body
+                 if isinstance(node, ast.Assign)
+                 and any(isinstance(target, ast.Name) and target.id == 'ROUTE_WORKER_UNIT'
+                         for target in node.targets)), None)
+    if (not isinstance(unit, str)
+            or 'ExecStart=/usr/bin/python3 /opt/yunshao-route/route_worker.py ' not in unit
+            or 'ReadWritePaths=/opt/yunshao-route/state' not in unit):
+        raise ValueError('The source bundle has no supported route worker unit.')
+    writes = {root / name: (contents[name], 0o700) for name in helpers}
+    writes[unit_root / units[0]] = (unit.encode('utf-8'), 0o644)
+
+    def systemctl(*arguments, check=True):
+        result = runner(['systemctl', *arguments], capture_output=True, text=True,
+                        encoding='utf-8', errors='replace', timeout=45, check=False)
+        if check and result.returncode:
+            raise RuntimeError('Route service operation failed: ' + ' '.join(arguments))
+        return result
+
+    def service_state(name):
+        return {'enabled': systemctl('is-enabled', name, check=False).stdout.strip() or 'unknown',
+                'active': systemctl('is-active', name, check=False).stdout.strip() in ('active', 'activating', 'reloading')}
+
+    previous = {name: service_state(name) for name in units}
+    desired = (previous[units[0]]['enabled'] == 'enabled' and previous[units[0]]['active']
+               and not previous[units[1]]['active'] and not previous[units[2]]['active']
+               and previous[units[2]]['enabled'] not in ('enabled', 'enabled-runtime'))
+    if desired and all(path.is_file() and path.read_bytes() == content
+                       and stat.S_IMODE(path.stat().st_mode) == mode
+                       for path, (content, mode) in writes.items()):
+        return None
+
+    backup = root / ('upgrade-backup-' + datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ'))
+    backup.mkdir(mode=0o700)
+    # Record all related units, even though only the worker unit is replaced.
+    paths = [*(root / name for name in helpers), *(unit_root / name for name in units)]
+    snapshots = {}
+    for path in paths:
+        item = {'exists': path.exists(), 'mode': stat.S_IMODE(path.stat().st_mode) if path.exists() else None}
+        if item['exists']:
+            replace(backup / path.name, path.read_bytes(), 0o600)
+        snapshots[path] = item
+    record = {'status': 'prepared', 'services': previous,
+              'files': {str(path): value for path, value in snapshots.items()}}
+    replace(backup / 'upgrade-state.json', json.dumps(record, indent=2).encode('utf-8'), 0o600)
+
+    def restore_enabled(name, state):
+        current = systemctl('is-enabled', name, check=False).stdout.strip()
+        target = state['enabled']
+        if current == target:
+            return
+        if current in ('enabled', 'enabled-runtime'):
+            systemctl('disable', name)
+        if target in ('enabled', 'enabled-runtime'):
+            systemctl('enable', *(['--runtime'] if target == 'enabled-runtime' else []), name)
+        elif target in ('masked', 'masked-runtime'):
+            systemctl('mask', *(['--runtime'] if target == 'masked-runtime' else []), name)
+
+    try:
+        if previous[units[2]]['enabled'] in ('enabled', 'enabled-runtime'):
+            systemctl('disable', '--now', units[2])
+        elif previous[units[2]]['active']:
+            systemctl('stop', units[2])
+        for name in units[:2]:
+            if previous[name]['active']:
+                systemctl('stop', name)
+        state = root / 'state'
+        if not state.exists():
+            state.mkdir(mode=0o700)
+        for path, (content, mode) in writes.items():
+            replace(path, content, mode)
+        systemctl('daemon-reload')
+        systemctl('enable', units[0])
+        systemctl('start', units[0])
+        systemctl('is-active', '--quiet', units[0])
+        record['status'] = 'completed'
+        replace(backup / 'upgrade-state.json', json.dumps(record, indent=2).encode('utf-8'), 0o600)
+    except Exception as failure:
+        rollback_errors = []
+        # Stop the new worker before replacing executable modules under it.
+        try:
+            systemctl('stop', units[0], check=False)
+        except Exception:
+            rollback_errors.append('stop-worker')
+        if previous[units[0]]['enabled'] not in ('enabled', 'enabled-runtime'):
+            try:
+                # Remove links created by this upgrade while the new unit still
+                # exists, including when no worker unit existed before it.
+                systemctl('disable', units[0], check=False)
+            except Exception:
+                rollback_errors.append('disable-new-worker')
+        for path, item in snapshots.items():
+            try:
+                if item['exists']:
+                    replace(path, (backup / path.name).read_bytes(), item['mode'])
+                elif path in writes:
+                    path.unlink(missing_ok=True)
+            except Exception:
+                rollback_errors.append('restore-file:' + path.name)
+        try:
+            systemctl('daemon-reload')
+        except Exception:
+            rollback_errors.append('daemon-reload')
+        for name, state in previous.items():
+            try:
+                restore_enabled(name, state)
+            except Exception:
+                rollback_errors.append('restore-enable:' + name)
+        for name in (units[1], units[0], units[2]):
+            try:
+                if previous[name]['active']:
+                    systemctl('start', name)
+                    systemctl('is-active', '--quiet', name)
+                else:
+                    systemctl('stop', name, check=False)
+            except Exception:
+                rollback_errors.append('restore-active:' + name)
+        record.update(status='rollback_failed' if rollback_errors else 'rolled_back', rollback_errors=rollback_errors)
+        try:
+            replace(backup / 'upgrade-state.json', json.dumps(record, indent=2).encode('utf-8'), 0o600)
+        except Exception:
+            rollback_errors.append('save-rollback-record')
+        if rollback_errors:
+            raise RuntimeError('Route upgrade failed; rollback needs attention. Backup: ' + str(backup)) from failure
+        raise RuntimeError('Route upgrade failed; previous code and route service states were restored. Backup: ' + str(backup)) from failure
+    return backup
+
+
+if __name__ == '__main__':
+    try:
+        backup = upgrade(Path(sys.argv[1]))
+    except Exception as error:
+        print(str(error), file=sys.stderr)
+        raise SystemExit(1)
+    print('YUNSHAO_ROUTE_WORKER_UPGRADED' if backup else 'YUNSHAO_ROUTE_WORKER_ALREADY_CURRENT')
+    if backup:
+        print('Upgrade backup: ' + str(backup))
+    print('Route and IP quality worker ready. Agent identity, metric service, NextTrace binary and remote-control settings were preserved.')
+PY

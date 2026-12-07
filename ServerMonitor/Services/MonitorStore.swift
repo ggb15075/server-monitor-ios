@@ -41,6 +41,9 @@ final class MonitorStore: ObservableObject {
         return KeychainStore.read(account: url.absoluteString)
     }
 
+    /// Changes when the panel/session changes so detail tasks discard previous credentials and data.
+    var connectionID: String { generation.uuidString }
+
     func testConnection(_ config: PanelConfig, token: String) async throws -> Int {
         let candidate = try KomariClient(config: config, token: token)
         do {
@@ -115,6 +118,40 @@ final class MonitorStore: ObservableObject {
         if isDemo { return DemoData.history(nodeID: nodeID) }
         guard let client = client else { return [] }
         return try await client.history(nodeID: nodeID)
+    }
+
+    func fetchRouteStatus(nodeID: String) async throws -> RouteStatusResponse {
+        if isDemo { return try DemoData.routeStatus(nodeID: nodeID) }
+        guard !isDemo, let client else { throw MonitorError.invalidResponse }
+        let requestGeneration = generation
+        let result = try await client.routeStatus(nodeID: nodeID)
+        guard requestGeneration == generation else { throw CancellationError() }
+        return result
+    }
+
+    func fetchIPQuality(nodeID: String) async throws -> IPQualityResponse {
+        if isDemo { return try DemoData.ipQuality(nodeID: nodeID) }
+        guard !isDemo, let client else { throw MonitorError.invalidResponse }
+        let requestGeneration = generation
+        let result = try await client.ipQuality(nodeID: nodeID)
+        guard requestGeneration == generation else { throw CancellationError() }
+        return result
+    }
+
+    func runRoutes(nodeID: String) async throws -> RouteRunResponse {
+        guard !isDemo, let client else { throw MonitorError.invalidResponse }
+        let requestGeneration = generation
+        let result = try await client.runRoutes(nodeID: nodeID)
+        guard requestGeneration == generation else { throw CancellationError() }
+        return result
+    }
+
+    func runIPQuality(nodeID: String) async throws -> IPQualityRunResponse {
+        guard !isDemo, let client else { throw MonitorError.invalidResponse }
+        let requestGeneration = generation
+        let result = try await client.runIPQuality(nodeID: nodeID)
+        guard requestGeneration == generation else { throw CancellationError() }
+        return result
     }
 
     func setActive(_ value: Bool) {

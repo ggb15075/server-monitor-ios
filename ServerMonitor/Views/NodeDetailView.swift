@@ -22,9 +22,9 @@ struct NodeDetailView: View {
                         MessageBanner(text: "\(error) 当前显示上次成功获取的数据。", color: .red)
                     }
                     ServerCard(node: node)
+                    NodeNetworkView(node: node)
                     historySection
                     if !node.pings.isEmpty { networkSection(node) }
-                    routeSection(node)
                     informationSection(node)
                 } else {
                     VStack(spacing: 12) {

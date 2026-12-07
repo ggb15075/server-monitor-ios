@@ -15,11 +15,14 @@
     { key: "forward", title: "去程", caption: "国内测点 → VPS", marker: "yunshao-forward-v1" },
     { key: "returnRoute", title: "回程", caption: "VPS → 国内目标", marker: "yunshao-route-v1" }
   ]);
-  const ROOT_SELECTOR = "[data-ys-route-root]", OWN_SELECTOR = ROOT_SELECTOR + ", [data-ys-route-toolbar]";
+  const ROOT_SELECTOR = "[data-ys-route-root]", OWN_SELECTOR = ROOT_SELECTOR + ", [data-ys-route-toolbar], [data-ys-route-modal]";
   const MAX_REMARK = 256 * 1024, ACTIVE = new Set(["queued", "running"]);
   const state = { nodes: new Map(), jobs: [], fetchedAt: 0, fetching: false, timer: 0, path: location.pathname,
     statusFetching: false, statusAt: 0, pollTimer: 0, pollUntil: 0, pollExpired: false,
-    submitting: new Set(), messages: new Map(), canRun: null, statusUnavailable: false, schedule: null };
+    submitting: new Set(), messages: new Map(), canRun: null, statusUnavailable: false, schedule: null,
+    workers: null, modal: null, quality: new Map(), qualityConfigured: false, qualityCanRun: null,
+    qualitySchedule: null, qualityAt: 0, qualityFetching: false, qualityUnavailable: false,
+    qualitySubmitting: new Set(), qualityMessages: new Map(), qualityPoll: 0, qualityPollUntil: 0, qualitySaving: false };
   const dateFormat = new Intl.DateTimeFormat("zh-CN", { timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit",
     day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
 
@@ -171,6 +174,11 @@
     if (message) return message;
     const jobs = scopeJobs(uuid), active = jobs.filter(function (job) { return ACTIVE.has(job.status); });
     if (active.length) {
+      if (state.workers) {
+        const waiting = active.filter(function (job) { return job.direction === "return" && job.status === "queued" && !state.workers[job.uuid]; });
+        if (uuid && waiting.length) return "采集服务未接入，等待节点升级。";
+        if (!uuid && waiting.length === active.length) return waiting.length + " 台节点等待接入采集服务。";
+      }
       if (state.pollExpired) return "任务仍在后台执行，可稍后点刷新查看结果。";
       const running = active.filter(function (job) { return job.status === "running"; }).length;
       return running ? "正在检测线路…" + (active.length > 1 ? "（" + running + " 项进行中，" + (active.length - running) + " 项等待）" : "") : "已加入检测队列，等待测点领取…";
@@ -199,12 +207,195 @@
     if (state.statusUnavailable && (detailed || toolbar)) paragraph(box, "ys-route-warning", "暂时无法连接线路检测服务，仍显示上次结果。");
     return box;
   }
-  function component(uuid, report, detailed) {
-    const root = element("div", "ys-route-root" + (detailed ? " ys-route-detail" : " ys-route-compact"));
-    root.dataset.ysRouteRoot = uuid; root.dataset.ysRouteMode = detailed ? "detail" : "card";
+  function pathSummary(path) {
+    return path.evidence.length ? path.evidence.map(function (number) { return networkName(number, path); }).join(" → ") : "尚无可用 ASN";
+  }
+  function qualitySource(value) {
+    value = value && typeof value === "object" ? value : {};
+    const data = value.data && typeof value.data === "object" ? value.data : {}, safe = {};
+    ["country", "country_code", "region", "city", "isp", "organization", "prefix", "type", "provider"].forEach(function (key) { safe[key] = text(data[key], 256); });
+    safe.ip = text(data.ip, 64);
+    safe.asn = asn(typeof data.asn === "number" ? String(data.asn) : data.asn);
+    safe.asns = Array.isArray(data.asns) ? data.asns.slice(0, 32).map(function (item) { return asn(typeof item === "number" ? String(item) : item); }).filter(Boolean) : [];
+    safe.score = typeof data.score === "number" && Number.isFinite(data.score) && data.score >= 0 && data.score <= 100 ? data.score : null;
+    ["proxy", "vpn", "hosting", "residential", "broadcast"].forEach(function (key) { safe[key] = typeof data[key] === "boolean" ? data[key] : null; });
+    return { status: ["ok", "error", "not_configured", "not_supported", "queued", "running", "awaiting_agent", "ip_mismatch"].includes(value.status) ? value.status : "unknown",
+      checked_at: text(value.checked_at, 64), last_success_at: text(value.last_success_at, 64), stale: value.stale === true,
+      source: text(value.source, 64), message: text(value.message, 512), data: safe };
+  }
+  function normalizeQuality(value, uuid) {
+    if (!value || typeof value !== "object" || !Array.isArray(value.addresses)) return null;
+    return { uuid: uuid, status: text(value.status, 32), checked_at: text(value.checked_at, 64), last_success_at: text(value.last_success_at, 64),
+      addresses: value.addresses.slice(0, 8).filter(function (address) { return address && typeof address.ip === "string" && [4, 6].includes(address.version); }).map(function (address) {
+        const sources = address.sources && typeof address.sources === "object" ? address.sources : {}, safe = {};
+        ["geo", "network", "risk", "blacklist", "native"].forEach(function (key) { safe[key] = qualitySource(sources[key]); });
+        return { ip: text(address.ip, 64), version: address.version, status: text(address.status, 32), checked_at: text(address.checked_at, 64), sources: safe };
+      }), history: (Array.isArray(value.history) ? value.history : []).slice(0, 30).filter(function (entry) { return entry && typeof entry === "object"; }).map(function (entry) {
+        return { checked_at: text(entry.checked_at, 64), ip: text(entry.ip, 64), message: text(entry.message, 512) };
+      }) };
+  }
+  function qualityBusy(uuid) {
+    // Node status describes the central lookups. A disconnected native collector
+    // has its own source status and must not block another central lookup.
+    if (state.qualitySubmitting.has("all") || state.qualitySubmitting.has(uuid || "all")) return true;
+    return Array.from(state.quality.values()).some(function (node) { return (!uuid || node.uuid === uuid) && ACTIVE.has(node.status); });
+  }
+  function qualityNeedsPoll() {
+    return qualityBusy(null) || Array.from(state.quality.values()).some(function (node) {
+      return node.addresses.some(function (address) { return ACTIVE.has(address.sources.native.status); });
+    });
+  }
+  function qualitySummary(uuid) {
+    const node = state.quality.get(uuid);
+    if (node && ACTIVE.has(node.status)) return "IP 质量检测中…";
+    if (state.qualityUnavailable) return "IP 质量暂不可用";
+    if (!node) return "IP 质量未检测";
+    if (node.status === "no_address") return "未发现公网 IP";
+    const risks = node.addresses.map(function (address) { return address.sources.risk; });
+    if (risks.some(function (risk) { return risk.stale || risk.status === "error"; })) return "风险数据待更新";
+    if (risks.some(function (risk) { return risk.status === "not_configured"; })) return "风险数据未配置";
+    const scores = risks.filter(function (risk) { return risk.status === "ok" && risk.data.score !== null; }).map(function (risk) { return risk.data.score; });
+    return scores.length ? "Proxycheck 风险 " + Math.max.apply(null, scores) + "/100" : "风险评分未知";
+  }
+  function qualityTime(value) { return Number.isFinite(Date.parse(value)) ? dateFormat.format(new Date(value)) + " 北京时间" : "—"; }
+  function qualityExpired(source) {
+    const time = Date.parse(source.last_success_at || source.checked_at);
+    return source.stale || (Number.isFinite(time) && Date.now() - time > 90 * 60 * 1000);
+  }
+  function qualityFields(parent, rows) {
+    const fields = element("dl", "ys-quality-fields"); rows.forEach(function (row) {
+      fields.appendChild(element("dt", "", row[0])); fields.appendChild(element("dd", "", row[1] === null || row[1] === undefined || row[1] === "" ? "—" : String(row[1]))); }); parent.appendChild(fields);
+  }
+  function qualityType(value) {
+    const names = { residential: "住宅", business: "商业", wireless: "移动网络", hosting: "机房 / 托管", datacenter: "数据中心", "data center": "数据中心" };
+    return value ? (Object.hasOwn(names, value.toLowerCase()) ? names[value.toLowerCase()] + "（" + value + "）" : value) : "未知";
+  }
+  function qualitySourcePanel(key, source) {
+    const names = { geo: "基础信息 · ipwho.is", network: "BGP 网段 · RIPEstat", risk: "风险标签 · Proxycheck", blacklist: "黑名单", native: "住宅 / 广播属性 · IPPure" };
+    const panel = element("section", "ys-quality-source"), header = element("div", "ys-quality-source-heading");
+    panel.dataset.ysQualitySource = key;
+    header.appendChild(element("h3", "ys-quality-source-title", names[key]));
+    const labels = { ok: "已查询", error: "查询失败", not_configured: "未配置", not_supported: "未接入", unknown: "未知", queued: "等待采集", running: "采集中", awaiting_agent: "等待节点升级", ip_mismatch: "出口 IP 不匹配" };
+    header.appendChild(element("span", "ys-quality-badge", labels[source.status])); panel.appendChild(header);
+    if (["error", "ip_mismatch"].includes(source.status) || qualityExpired(source)) paragraph(panel, "ys-route-warning", source.last_success_at ? "数据已过期，下方保留上次成功结果。" : "本次查询未成功，结果未知。");
+    const data = source.data, hasData = source.status === "ok" || Boolean(source.last_success_at);
+    if (key === "geo" && hasData) qualityFields(panel, [["国家 / 地区", [data.country, data.country_code].filter(Boolean).join(" · ")], ["省 / 城市", [data.region, data.city].filter(Boolean).join(" · ")], ["ASN", data.asn], ["ISP", data.isp], ["机构", data.organization]]);
+    if (key === "network" && hasData) { qualityFields(panel, [["宣告网段", data.prefix], ["宣告 ASN", data.asns.join(" · ")]]); paragraph(panel, "ys-route-meta", "基于 RIPEstat 周期性路由数据。"); }
+    if (key === "risk") {
+      const score = hasData ? data.score : null;
+      paragraph(panel, "ys-quality-score", "Proxycheck 风险评分：" + (score === null ? "未知" : score + "/100"));
+      if (score !== null) paragraph(panel, "ys-route-meta", "数值越高表示该数据源评估的风险越高。");
+      const flag = function (value) { return hasData && value !== null ? value ? "是" : "否" : "未知"; };
+      qualityFields(panel, [["代理", flag(data.proxy)], ["VPN", flag(data.vpn)], ["机房 / 托管", flag(data.hosting)], ["类型", hasData ? qualityType(data.type) : "未知"], ["服务商", hasData ? data.provider : "未知"]]);
+      if (source.status === "not_configured") paragraph(panel, "ys-route-empty", "配置 Proxycheck API Key 后开始查询风险数据。");
+    }
+    if (key === "native") {
+      const flag = function (value) { return hasData && value !== null ? value ? "是" : "否" : "未知"; };
+      const score = hasData ? data.score : null;
+      paragraph(panel, "ys-quality-native-score", "IPPure 风险评分：" + (score === null ? "未知" : score + "/100"));
+      qualityFields(panel, [["住宅属性", flag(data.residential)], ["广播标志", flag(data.broadcast)], ["采集出口 IP", hasData && data.ip ? data.ip : "未知"]]);
+      paragraph(panel, "ys-route-meta", "来源：IPPure · 节点本机直连采集；住宅属性与广播标志分别显示该来源的判断。");
+      if (score !== null) paragraph(panel, "ys-route-meta", "数值越高表示 IPPure 评估的风险越高，与 Proxycheck 分数分别展示。");
+      const reasons = { queued: "已安排本机检测，等待节点采集服务领取。", running: "节点正在查询自己的出口 IP，请稍后刷新。",
+        awaiting_agent: "节点尚未接入 IPPure 采集，请先升级该节点的采集服务；无需额外 API Key。",
+        not_supported: "节点尚未接入 IPPure 采集，请先升级该节点的采集服务；无需额外 API Key。",
+        ip_mismatch: "采集出口与节点登记 IP 不一致，本次结果未采用；请检查节点的直连出口及公网 IP。" };
+      if (!source.message && reasons[source.status]) paragraph(panel, "ys-route-empty", reasons[source.status]);
+    }
+    if (source.message) paragraph(panel, ["error", "not_configured", "not_supported", "awaiting_agent", "ip_mismatch"].includes(source.status) ? "ys-route-empty" : "ys-route-meta", source.message);
+    if (key === "blacklist" && !source.message) paragraph(panel, "ys-route-empty", "尚未接入可靠的黑名单查询源，当前结果未知。");
+    if (key === "native" && source.status === "unknown" && !source.message) paragraph(panel, "ys-route-empty", "尚无节点本机采集结果，住宅与广播属性未知。");
+    if (source.checked_at) paragraph(panel, "ys-quality-source-time", "本次查询：" + qualityTime(source.checked_at));
+    if (source.last_success_at) paragraph(panel, "ys-quality-source-time", "上次成功：" + qualityTime(source.last_success_at));
+    return panel;
+  }
+  function qualityControls(uuid, toolbar) {
+    const root = element("div", "ys-quality-controls"), actions = element("div", "ys-route-actions");
+    const run = element("button", "ys-route-button ys-quality-run", qualityBusy(uuid) ? "IP 检测中…" : uuid ? "立即检测 IP" : "检测全部 IP");
+    run.type = "button"; run.disabled = qualityBusy(uuid) || state.qualityCanRun !== true || state.qualityUnavailable;
+    run.addEventListener("click", function () { requestQualityRun(uuid); }); actions.appendChild(run);
+    if (!toolbar) { const refresh = element("button", "ys-route-button ys-route-button-secondary ys-quality-refresh", "刷新结果"); refresh.type = "button";
+      refresh.addEventListener("click", function () { refreshQuality(true); }); actions.appendChild(refresh); }
+    root.appendChild(actions); paragraph(root, "ys-route-schedule", "IP 自动检测：每小时北京时间整点");
+    if (!toolbar && state.qualitySchedule) paragraph(root, "ys-route-meta", "下次：" + qualityTime(state.qualitySchedule.next_run_at));
+    const message = state.qualityMessages.get(uuid || "all"); if (message) { const status = element("p", "ys-route-task-state", message); status.setAttribute("role", "status"); root.appendChild(status); }
+    if (state.qualityUnavailable) paragraph(root, "ys-route-warning", "IP 质量服务暂不可用，保留上次结果。");
+    else if (state.qualityCanRun === false && !toolbar) paragraph(root, "ys-route-meta", "登录面板管理员账号后可手动检测及配置数据源。");
+    return root;
+  }
+  function qualityConfiguration() {
+    const section = element("details", "ys-quality-config"); section.dataset.ysRouteExpansion = "quality-config";
+    section.appendChild(element("summary", "", "Proxycheck 数据源 · " + (state.qualityConfigured ? "已配置" : "未配置")));
+    paragraph(section, "ys-route-note", "API Key 仅保存在主控后台，保存后不会回显。留空保留现有配置。");
+    const form = element("form", "ys-quality-config-form"), label = element("label", "", "Proxycheck API Key"), input = element("input", "ys-quality-key");
+    input.type = "password"; input.id = "ys-quality-api-key"; input.name = "proxycheck_api_key"; input.autocomplete = "new-password"; input.maxLength = 256;
+    input.setAttribute("autocomplete", "new-password"); input.setAttribute("spellcheck", "false"); label.setAttribute("for", input.id); form.appendChild(label); form.appendChild(input);
+    const actions = element("div", "ys-route-actions"), save = element("button", "ys-route-button ys-quality-save", state.qualitySaving ? "保存中…" : "保存密钥"); save.type = "submit"; save.disabled = state.qualitySaving;
+    actions.appendChild(save); if (state.qualityConfigured) { const clear = element("button", "ys-route-button ys-route-button-secondary ys-quality-clear", "移除密钥"); clear.type = "button"; clear.disabled = state.qualitySaving;
+      clear.addEventListener("click", function () { input.value = ""; saveQualityConfig(null); }); actions.appendChild(clear); }
+    form.appendChild(actions); form.addEventListener("submit", function (event) { event.preventDefault(); const key = (input.value || "").trim(); input.value = ""; saveQualityConfig(key); }); section.appendChild(form);
+    const link = element("a", "ys-quality-registration", state.qualityConfigured ? "管理 Proxycheck API Key" : "免费注册 Proxycheck API Key"); link.href = state.qualityConfigured ? "https://proxycheck.io/dashboard/" : "https://proxycheck.io/pricing/#signup"; link.target = "_blank"; link.rel = "noopener noreferrer"; section.appendChild(link);
+    return section;
+  }
+  function qualityComponent(uuid) {
+    const root = element("div", "ys-route-root ys-route-modal-content ys-quality-content"); root.dataset.ysRouteRoot = uuid; root.dataset.ysRouteMode = "modal";
+    root.appendChild(qualityControls(uuid, false));
+    const node = state.quality.get(uuid);
+    if (!node) paragraph(root, "ys-route-empty", state.qualityFetching ? "正在读取 IP 质量结果…" : "尚无检测结果，服务将自动检查节点的公网 IP。");
+    else {
+      const statuses = { queued: "已排队，等待检测", running: "正在查询 IP 数据源…", completed: "检测完成", partial: "部分数据源未完成", error: "检测未完成", no_address: "未发现可检测的公网 IP" };
+      paragraph(root, "ys-quality-node-status", statuses[node.status] || "检测状态未知");
+      node.addresses.forEach(function (address) { const block = element("section", "ys-quality-address");
+        const heading = element("h3", "ys-quality-address-title", "IPv" + address.version + " · " + address.ip); block.appendChild(heading);
+        const grid = element("div", "ys-quality-grid"); ["geo", "network", "risk", "blacklist", "native"].forEach(function (key) { grid.appendChild(qualitySourcePanel(key, address.sources[key])); }); block.appendChild(grid); root.appendChild(block); });
+      if (node.history.length) { const history = element("details", "ys-quality-history"); history.dataset.ysRouteExpansion = "quality-history"; history.appendChild(element("summary", "", "最近变化记录 · " + node.history.length + " 条"));
+        const list = element("ol"); node.history.forEach(function (entry) { list.appendChild(element("li", "", qualityTime(entry.checked_at) + (entry.ip ? " · " + entry.ip : "") + " · " + (entry.message || "数据发生变化"))); }); history.appendChild(list); root.appendChild(history); }
+    }
+    if (state.qualityCanRun === true) root.appendChild(qualityConfiguration());
+    paragraph(root, "ys-route-note", "基础信息与 Proxycheck 由主控查询，IPPure 由各节点直连采集自己的出口 IP，分别保留来源和查询时间。风险标签不能直接证明流媒体、ChatGPT 或 Claude 的实际可用性。");
+    return root;
+  }
+  function qualitySignature(uuid) {
+    return "quality|" + JSON.stringify([state.quality.get(uuid), state.qualityConfigured, state.qualityCanRun, state.qualitySchedule, state.qualityUnavailable,
+      state.qualityFetching && !state.quality.has(uuid), qualityBusy(uuid), state.qualitySaving, state.qualityMessages.get(uuid), Math.floor(Date.now() / 60000)]);
+  }
+  function detailsButton(uuid, quality) {
+    const button = element("button", "ys-route-details-button" + (quality ? " ys-quality-entry" : ""), quality ? "IP 质量" : "查看线路");
+    button.type = "button"; button.setAttribute("aria-haspopup", "dialog");
+    button.addEventListener("click", function (event) { event.preventDefault(); event.stopPropagation(); openRouteDialog(uuid, button, quality ? "quality" : "routes"); });
+    return button;
+  }
+  function compactComponent(uuid, report, mode) {
+    const root = element("div", "ys-route-root " + (mode === "table" ? "ys-route-inline" : "ys-route-compact"));
+    root.dataset.ysRouteRoot = uuid; root.dataset.ysRouteMode = mode;
+    root.addEventListener("click", function (event) { event.stopPropagation(); });
+    if (mode === "table") { root.appendChild(detailsButton(uuid)); root.appendChild(detailsButton(uuid, true)); return root; }
+    const header = element("div", "ys-route-mini-header");
+    header.appendChild(element("strong", "ys-route-mini-title", "线路")); header.appendChild(detailsButton(uuid)); root.appendChild(header);
+    DIRECTIONS.forEach(function (direction) {
+      const row = element("div", "ys-route-mini-direction"), paths = report[direction.key] && report[direction.key].paths;
+      row.appendChild(element("span", "ys-route-mini-label ys-route-mini-" + direction.key, direction.title));
+      const values = element("div", "ys-route-mini-values");
+      if (!paths) values.appendChild(element("span", "ys-route-mini-empty", "未检测"));
+      else paths.forEach(function (path) {
+        const line = element("div", "ys-route-mini-path");
+        if (direction.key === "returnRoute") line.appendChild(element("span", "ys-route-mini-carrier", path.carrier));
+        const value = element("span", "ys-route-mini-value", pathSummary(path)); value.title = pathSummary(path); line.appendChild(value); values.appendChild(line);
+      });
+      row.appendChild(values); root.appendChild(row);
+    });
+    const quality = element("div", "ys-quality-mini"); quality.appendChild(element("span", "ys-route-mini-empty", qualitySummary(uuid)));
+    quality.appendChild(detailsButton(uuid, true)); root.appendChild(quality);
+    return root;
+  }
+  function component(uuid, report, detailed, mode) {
+    mode = mode || (detailed ? "detail" : "card");
+    if (!detailed) return compactComponent(uuid, report, mode);
+    const root = element("div", "ys-route-root " + (mode === "modal" ? "ys-route-modal-content" : "ys-route-detail"));
+    root.dataset.ysRouteRoot = uuid; root.dataset.ysRouteMode = mode;
     // Theme cards may navigate on click; route controls and expandable tables stay interactive.
     root.addEventListener("click", function (event) { event.stopPropagation(); });
-    if (detailed) root.appendChild(element("h2", "ys-route-section-title", "线路检测"));
+    if (mode !== "modal") { const heading = element("div", "ys-route-detail-heading"); heading.appendChild(element("h2", "ys-route-section-title", "线路检测")); heading.appendChild(detailsButton(uuid, true)); root.appendChild(heading); }
     root.appendChild(controls(uuid, detailed, false));
     const directions = element("div", "ys-route-directions");
     DIRECTIONS.forEach(function (direction) { directions.appendChild(directionPanel(direction, report[direction.key], detailed)); }); root.appendChild(directions);
@@ -214,65 +405,151 @@
     }
     return root;
   }
+  function routeSignature(uuid, report, mode) {
+    return JSON.stringify(report) + "|" + mode + "|" + Math.floor(Date.now() / 60000) + "|" +
+      JSON.stringify([scopeJobs(uuid), state.canRun, state.statusUnavailable, isBusy(uuid), taskMessage(uuid), state.schedule, state.pollExpired, qualitySummary(uuid)]);
+  }
+  function closeRouteDialog(restoreFocus) {
+    const modal = state.modal; if (!modal) return;
+    state.modal = null;
+    if (modal.element.open && typeof modal.element.close === "function") modal.element.close();
+    modal.element.remove(); document.body.classList.remove("ys-route-modal-lock");
+    if (restoreFocus) {
+      const root = Array.from(document.querySelectorAll(ROOT_SELECTOR)).find(function (item) { return item.dataset.ysRouteRoot === modal.uuid && ["card", "table"].includes(item.dataset.ysRouteMode); });
+      const target = modal.opener && modal.opener.isConnected ? modal.opener : root && root.querySelector(modal.tab === "quality" ? ".ys-quality-entry" : ".ys-route-details-button");
+      if (target && typeof target.focus === "function") target.focus({ preventScroll: true });
+    }
+  }
+  function updateRouteDialog() {
+    const modal = state.modal; if (!modal) return;
+    const node = state.nodes.get(modal.uuid); if (!node) { closeRouteDialog(false); return; }
+    const report = parseRemark(node.remark), signature = modal.tab === "quality" ? qualitySignature(modal.uuid) : routeSignature(modal.uuid, report, "modal");
+    if (modal.signature === signature) return;
+    // A background refresh must not remove a partially entered secret.
+    const draft = modal.body.querySelector(".ys-quality-key"); if (draft && draft.value) return;
+    const previous = modal.body.querySelector(ROOT_SELECTOR), scrollTop = modal.body.scrollTop || 0;
+    const expanded = previous ? Array.from(previous.querySelectorAll("details[open]")).map(function (details) { return details.dataset.ysRouteExpansion; }) : [];
+    const active = document.activeElement, focusedDetails = active && typeof active.closest === "function" ? active.closest("details") : null;
+    const focusedButton = previous && active && previous.contains(active) ? Array.from(previous.querySelectorAll("button")).indexOf(active) : -1;
+    const focusedKey = previous && active && previous.contains(active) && active.classList.contains("ys-quality-key");
+    const root = modal.tab === "quality" ? qualityComponent(modal.uuid) : component(modal.uuid, report, true, "modal");
+    root.id = "ys-route-tabpanel"; root.setAttribute("role", "tabpanel"); root.setAttribute("aria-labelledby", "ys-route-tab-" + modal.tab);
+    root.querySelectorAll("details").forEach(function (details) { details.open = expanded.includes(details.dataset.ysRouteExpansion); });
+    modal.body.replaceChildren(root); modal.body.scrollTop = scrollTop; modal.signature = signature;
+    if (focusedKey && root.querySelector(".ys-quality-key")) root.querySelector(".ys-quality-key").focus({ preventScroll: true });
+    else if (focusedDetails) {
+      const details = Array.from(root.querySelectorAll("details")).find(function (item) { return item.dataset.ysRouteExpansion === focusedDetails.dataset.ysRouteExpansion; });
+      if (details && details.querySelector("summary")) details.querySelector("summary").focus({ preventScroll: true });
+    } else if (focusedButton >= 0 && root.querySelectorAll("button")[focusedButton]) root.querySelectorAll("button")[focusedButton].focus({ preventScroll: true });
+  }
+  function switchDialogTab(tab, focus) {
+    const modal = state.modal; if (!modal) return;
+    modal.tab = tab; modal.signature = "";
+    modal.tabs.querySelectorAll("button").forEach(function (button) { const selected = button.dataset.ysTab === tab;
+      button.setAttribute("aria-selected", String(selected)); button.tabIndex = selected ? 0 : -1;
+      if (selected && focus) button.focus({ preventScroll: true }); });
+    modal.body.replaceChildren(); modal.body.scrollTop = 0; updateRouteDialog();
+    if (tab === "quality") refreshQuality(true);
+  }
+  function openRouteDialog(uuid, opener, tab) {
+    const node = state.nodes.get(uuid); if (!node) return;
+    closeRouteDialog(false);
+    const dialog = element("dialog", "ys-route-root ys-route-modal"); dialog.dataset.ysRouteModal = uuid;
+    dialog.setAttribute("aria-labelledby", "ys-route-modal-title");
+    const header = element("div", "ys-route-modal-header"), titles = element("div");
+    const title = element("h2", "ys-route-modal-title", (node.name || "服务器") + " · 网络详情"); title.id = "ys-route-modal-title";
+    titles.appendChild(title); paragraph(titles, "ys-route-meta", "线路实测 · IP 信息与信誉数据"); header.appendChild(titles);
+    const close = element("button", "ys-route-button ys-route-modal-close", "关闭"); close.type = "button"; close.setAttribute("aria-label", "关闭网络详情");
+    close.addEventListener("click", function () { closeRouteDialog(true); }); header.appendChild(close); dialog.appendChild(header);
+    const tabs = element("div", "ys-route-tabs"); tabs.setAttribute("role", "tablist"); tabs.setAttribute("aria-label", "网络详情类别");
+    [["routes", "线路"], ["quality", "IP 质量"]].forEach(function (entry) { const button = element("button", "ys-route-tab", entry[1]);
+      button.type = "button"; button.id = "ys-route-tab-" + entry[0]; button.dataset.ysTab = entry[0]; button.setAttribute("role", "tab"); button.setAttribute("aria-controls", "ys-route-tabpanel");
+      button.addEventListener("click", function () { switchDialogTab(entry[0], false); });
+      button.addEventListener("keydown", function (event) { if (["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) { event.preventDefault(); switchDialogTab(event.key === "Home" ? "routes" : event.key === "End" ? "quality" : entry[0] === "routes" ? "quality" : "routes", true); } }); tabs.appendChild(button); }); dialog.appendChild(tabs);
+    const body = element("div", "ys-route-modal-body"); dialog.appendChild(body);
+    dialog.addEventListener("cancel", function (event) { event.preventDefault(); closeRouteDialog(true); });
+    dialog.addEventListener("close", function () { if (state.modal && state.modal.element === dialog) closeRouteDialog(true); });
+    dialog.addEventListener("click", function (event) { if (event.target === dialog) closeRouteDialog(true); });
+    document.body.appendChild(dialog); state.modal = { uuid: uuid, element: dialog, body: body, tabs: tabs, tab: tab || "routes", opener: opener, signature: "" };
+    switchDialogTab(tab || "routes", false); document.body.classList.add("ys-route-modal-lock");
+    if (typeof dialog.showModal === "function") dialog.showModal();
+    else { dialog.setAttribute("open", ""); dialog.setAttribute("role", "dialog"); dialog.setAttribute("aria-modal", "true"); }
+    if (typeof close.focus === "function") close.focus({ preventScroll: true });
+  }
   function instanceID(href) {
     try { const url = new URL(href, location.href); if (url.origin !== location.origin) return null;
       const match = /^\/instance\/([^/]+)\/?$/.exec(url.pathname); return match ? decodeURIComponent(match[1]) : null;
     } catch (_) { return null; }
   }
   function cardHost(anchor, uuid) {
-    const card = document.getElementById(uuid);
-    if (card && card.classList.contains("km-node-card") && card.contains(anchor) && card.firstElementChild) return { host: card.firstElementChild, placement: "after-header" };
+    const cell = anchor.closest("td, [role='cell'], [role='gridcell']");
+    const table = cell && cell.closest("table, [role='table'], [role='grid']");
+    if (cell && table) return { host: cell, placement: "append", mode: "table",
+      list: table.closest(".km-node-table, .km-node-table-wrapper, .node-table-container") || table };
+    const card = anchor.closest(".km-node-card, article, [data-slot='card'], [data-card], .server-card, .node-card");
+    if (card && card.firstElementChild) return { host: card.classList.contains("km-node-card") ? card.firstElementChild : card,
+      placement: card.classList.contains("km-node-card") ? "after-header" : "append", mode: "card",
+      list: card.closest(".km-node-list") || card.parentElement };
     const explicit = document.getElementById(uuid) || document.querySelector('[data-uuid="' + CSS.escape(uuid) + '"]');
-    if (explicit && explicit.contains(anchor) && explicit !== document.body) return { host: explicit, placement: "append" };
-    const semantic = anchor.closest("article, [data-slot='card'], [data-card], .server-card, .node-card");
-    if (semantic && semantic !== document.body) return { host: semantic, placement: "append" };
-    return { host: anchor, placement: "after" };
+    if (explicit && explicit.contains(anchor) && explicit !== document.body && !explicit.matches("table, thead, tbody, tfoot, tr"))
+      return { host: explicit, placement: "append", mode: "card", list: explicit.closest(".km-node-list") || explicit.parentElement };
+    return { host: anchor, placement: "after", mode: "table", list: null };
   }
-  function installAt(host, uuid, detailed, placement) {
+  function installAt(host, uuid, detailed, placement, mode) {
     const node = state.nodes.get(uuid); if (!node) return;
-    const report = parseRemark(node.remark), signature = JSON.stringify(report) + "|" + detailed + "|" + Math.floor(Date.now() / 60000) + "|" +
-      JSON.stringify([scopeJobs(uuid), state.canRun, state.statusUnavailable, isBusy(uuid), taskMessage(uuid), state.schedule, state.pollExpired]);
-    const existing = Array.from(document.querySelectorAll(ROOT_SELECTOR)).find(function (root) { return root.dataset.ysRouteRoot === uuid && root.dataset.ysRouteMode === (detailed ? "detail" : "card"); });
-    if (existing && existing.dataset.ysRouteSignature === signature && existing.isConnected) return;
+    mode = mode || (detailed ? "detail" : "card");
+    const report = parseRemark(node.remark), signature = routeSignature(uuid, report, mode);
+    const existing = Array.from(document.querySelectorAll(ROOT_SELECTOR)).find(function (root) { return root.dataset.ysRouteRoot === uuid && root.dataset.ysRouteMode === mode; });
+    const correctHost = existing && (placement === "after" ? existing.parentElement === host.parentElement && host.nextElementSibling === existing : existing.parentElement === host);
+    if (existing && existing.dataset.ysRouteSignature === signature && existing.isConnected && correctHost) return existing;
     const expanded = existing ? Array.from(existing.querySelectorAll("details[open]")).map(function (details) { return details.dataset.ysRouteExpansion; }) : [];
-    const root = component(uuid, report, detailed); root.dataset.ysRouteSignature = signature;
+    const root = component(uuid, report, detailed, mode); root.dataset.ysRouteSignature = signature;
     root.querySelectorAll("details").forEach(function (details) { details.open = expanded.includes(details.dataset.ysRouteExpansion); });
-    if (existing) existing.replaceWith(root);
+    if (existing && correctHost) existing.replaceWith(root);
     else if (placement === "after") host.insertAdjacentElement("afterend", root);
     else if (placement === "after-header") host.insertBefore(root, host.children[1] || null);
     else host.appendChild(root);
+    if (existing && !correctHost) existing.remove();
+    return root;
   }
   function installToolbar(firstMount) {
     const toolbar = document.querySelector("[data-ys-route-toolbar]");
-    if (!firstMount) { if (toolbar) toolbar.remove(); return; }
-    const signature = JSON.stringify([state.jobs, state.canRun, state.statusUnavailable, isBusy(null), taskMessage(null), state.schedule, state.pollExpired]);
-    if (toolbar && toolbar.dataset.signature === signature) return;
+    if (!firstMount || firstMount === document.body || firstMount.matches("td, th, tr, thead, tbody, tfoot")) { if (toolbar) toolbar.remove(); return; }
+    const signature = JSON.stringify([state.jobs, state.canRun, state.statusUnavailable, isBusy(null), taskMessage(null), state.schedule, state.pollExpired,
+      qualityBusy(null), state.qualityCanRun, state.qualityUnavailable, state.qualityMessages.get("all")]);
+    if (toolbar && toolbar.dataset.signature === signature) {
+      if (toolbar.nextElementSibling !== firstMount) firstMount.insertAdjacentElement("beforebegin", toolbar);
+      return;
+    }
     const next = element("section", "ys-route-root ys-route-toolbar"); next.dataset.ysRouteToolbar = "true"; next.dataset.signature = signature;
-    next.setAttribute("aria-label", "线路检测管理"); next.appendChild(element("strong", "ys-route-section-title", "线路检测")); next.appendChild(controls(null, false, true));
-    if (toolbar) toolbar.replaceWith(next); else firstMount.insertAdjacentElement("beforebegin", next);
+    next.setAttribute("aria-label", "网络检测管理"); next.appendChild(element("strong", "ys-route-section-title", "线路检测")); next.appendChild(controls(null, false, true)); next.appendChild(qualityControls(null, true));
+    if (toolbar) toolbar.remove(); firstMount.insertAdjacentElement("beforebegin", next);
   }
   function render() {
     state.timer = 0;
-    if (location.pathname !== state.path) { state.path = location.pathname; document.querySelectorAll(OWN_SELECTOR).forEach(function (root) { root.remove(); }); }
+    if (location.pathname !== state.path) { closeRouteDialog(false); state.path = location.pathname; document.querySelectorAll(OWN_SELECTOR).forEach(function (root) { root.remove(); }); }
     const detail = instanceID(location.href);
-    document.querySelectorAll(ROOT_SELECTOR).forEach(function (root) { if (!state.nodes.has(root.dataset.ysRouteRoot) || (detail ? root.dataset.ysRouteMode !== "detail" || root.dataset.ysRouteRoot !== detail : root.dataset.ysRouteMode !== "card")) root.remove(); });
+    document.querySelectorAll(ROOT_SELECTOR).forEach(function (root) {
+      if (root.dataset.ysRouteMode === "modal") return;
+      if (!state.nodes.has(root.dataset.ysRouteRoot) || (detail ? root.dataset.ysRouteMode !== "detail" || root.dataset.ysRouteRoot !== detail : !["card", "table"].includes(root.dataset.ysRouteMode))) root.remove();
+    });
+    updateRouteDialog();
     if (detail) {
       installToolbar(null); const header = document.querySelector(".km-instance-header");
       if (header) installAt(header, detail, true, "append");
       else { const heading = document.querySelector("main h1, h1"); if (heading && !heading.closest(OWN_SELECTOR)) installAt(heading, detail, true, "after"); }
       return;
     }
-    const installed = new Set(); let firstMount = null;
+    const installed = new Set(), mounted = new Set(); let firstMount = null;
     document.querySelectorAll("a[href*='/instance/']").forEach(function (anchor) {
       const uuid = instanceID(anchor.href); if (!uuid || installed.has(uuid) || anchor.closest(OWN_SELECTOR) || !state.nodes.has(uuid)) return;
-      installed.add(uuid); const mount = cardHost(anchor, uuid);
-      if (!firstMount) firstMount = document.getElementById(uuid) || anchor.closest("article, [data-slot='card'], [data-card], .server-card, .node-card") || anchor;
-      installAt(mount.host, uuid, false, mount.placement);
+      if (anchor.closest('[hidden], [aria-hidden="true"]') || (typeof anchor.getClientRects === "function" && !anchor.getClientRects().length)) return;
+      const mount = cardHost(anchor, uuid);
+      if (!mount.host || !mount.host.isConnected) return;
+      installed.add(uuid); if (!firstMount && mount.list) firstMount = mount.list;
+      const root = installAt(mount.host, uuid, false, mount.placement, mount.mode); if (root) mounted.add(root);
     });
-    const nodeList = firstMount && firstMount.closest(".km-node-list");
-    if (nodeList) firstMount = nodeList;
-    else if (firstMount && firstMount.parentElement && !firstMount.parentElement.matches("body, main") &&
-        (firstMount.classList.contains("km-node-card") || firstMount.parentElement.children.length > 1)) firstMount = firstMount.parentElement;
+    document.querySelectorAll(ROOT_SELECTOR).forEach(function (root) { if (["card", "table"].includes(root.dataset.ysRouteMode) && !mounted.has(root)) root.remove(); });
     installToolbar(firstMount);
   }
   function schedule() { if (!state.timer) state.timer = window.setTimeout(render, 100); }
@@ -295,7 +572,7 @@
       const result = await requestJSON("/api/rpc2", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: "yunshao-route-display", method: "common:getNodes", params: {} }) });
       const envelope = result.body;
       if (!result.response.ok || !envelope || envelope.error || !envelope.result || typeof envelope.result !== "object" || Array.isArray(envelope.result)) return;
-      const next = new Map(); Object.entries(envelope.result).forEach(function (entry) { const uuid = entry[0], node = entry[1]; if (node && typeof node === "object" && uuid.length <= 128) next.set(uuid, { remark: text(node.public_remark, MAX_REMARK) }); });
+      const next = new Map(); Object.entries(envelope.result).forEach(function (entry) { const uuid = entry[0], node = entry[1]; if (node && typeof node === "object" && uuid.length <= 128) next.set(uuid, { name: text(node.name, 160), remark: text(node.public_remark, MAX_REMARK) }); });
       // Retain only public route metadata, never unrelated agent fields from the RPC response.
       state.nodes = next; schedule();
     } catch (_) { /* An unreachable panel must not disturb the theme. */ }
@@ -323,6 +600,7 @@
       state.statusUnavailable = false; if (typeof body.can_run === "boolean") state.canRun = body.can_run;
       const previous = new Map(state.jobs.map(function (job) { return [job.id, job.status]; }));
       state.jobs = normalizeJobs(body.jobs); state.schedule = body.schedule && typeof body.schedule === "object" ? { next_run_at: text(body.schedule.next_run_at, 64) } : null;
+      state.workers = body.workers && typeof body.workers === "object" && !Array.isArray(body.workers) ? body.workers : null;
       if (state.jobs.some(function (job) { return !ACTIVE.has(job.status) && ACTIVE.has(previous.get(job.id)); })) { state.messages.clear(); refresh(true); }
     } catch (_) { state.statusUnavailable = true; }
     finally { state.statusFetching = false; schedule(); arrangePoll(); }
@@ -345,13 +623,66 @@
     } catch (_) { state.messages.set(scope, "连接检测服务失败，请检查网络后重试。"); }
     finally { state.submitting.delete(scope); schedule(); arrangePoll(); }
   }
-  function start() {
-    new MutationObserver(function (records) { if (records.some(function (record) { return !ownMutation(record); })) schedule(); }).observe(document.body, { childList: true, subtree: true });
-    window.addEventListener("popstate", function () { schedule(); refreshStatus(true); });
-    document.addEventListener("visibilitychange", function () { if (!document.hidden) { schedule(); refresh(false); refreshStatus(false); } });
-    window.setInterval(function () { if (!document.hidden) { schedule(); refresh(false); refreshStatus(false); } }, 60000);
-    refresh(true); refreshStatus(true); schedule();
+  function arrangeQualityPoll() {
+    if (state.qualityPoll) return;
+    if (!qualityNeedsPoll()) { state.qualityPollUntil = 0; return; }
+    if (!state.qualityPollUntil) state.qualityPollUntil = Date.now() + 600000;
+    if (Date.now() >= state.qualityPollUntil) return;
+    state.qualityPoll = window.setTimeout(function () { state.qualityPoll = 0; if (document.hidden) { arrangeQualityPoll(); return; } refreshQuality(true); }, 3000);
   }
-  window.YunShaoRoutes = Object.freeze({ refresh: function () { refresh(true); refreshStatus(true); }, render: schedule, parseRemark: parseRemark });
+  async function refreshQuality(force) {
+    if (state.qualityFetching || (!force && Date.now() - state.qualityAt < 55000)) return;
+    state.qualityFetching = true; state.qualityAt = Date.now();
+    try {
+      const result = await requestJSON("/api/yunshao/routes/ip-quality"), body = result.body;
+      if (!result.response.ok || !body || body.status !== "success" || !body.nodes || typeof body.nodes !== "object" || Array.isArray(body.nodes)) {
+        state.qualityUnavailable = true; if ([401, 403].includes(result.response.status)) state.qualityCanRun = false; return;
+      }
+      const next = new Map(); Object.entries(body.nodes).slice(0, 10000).forEach(function (entry) {
+        const uuid = entry[0], value = normalizeQuality(entry[1], uuid); if (uuid.length <= 128 && value) next.set(uuid, value);
+      }); state.quality = next; state.qualityUnavailable = false; state.qualityCanRun = body.can_run === true;
+      state.qualityConfigured = Boolean(body.configured && body.configured.proxycheck === true);
+      state.qualitySchedule = body.schedule && typeof body.schedule === "object" ? { next_run_at: text(body.schedule.next_run_at, 64) } : null;
+    } catch (_) { state.qualityUnavailable = true; }
+    finally { state.qualityFetching = false; schedule(); arrangeQualityPoll(); }
+  }
+  async function requestQualityRun(uuid) {
+    const scope = uuid || "all"; if (qualityBusy(uuid)) return;
+    state.qualitySubmitting.add(scope); state.qualityMessages.delete(scope); schedule();
+    try {
+      const result = await requestJSON("/api/yunshao/routes/ip-quality/run", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(uuid ? { uuid: uuid } : { all: true }) });
+      if ([401, 403].includes(result.response.status)) { state.qualityCanRun = false; state.qualityMessages.set(scope, "请先登录面板管理员账号，再检测 IP。"); }
+      else if (!result.response.ok || !result.body || result.body.status !== "success") state.qualityMessages.set(scope, "暂时无法启动 IP 检测，请稍后重试。");
+      else {
+        const nativeQueued = Number.isInteger(result.body.native_queued) && result.body.native_queued > 0;
+        state.qualityMessages.set(scope, result.body.queued === 0 ? nativeQueued ? "节点本机检测已排队，主控查询结果已保留。" : "近期已有检测任务，请刷新结果查看。" :
+          nativeQueued ? "IP 检测已排队，主控查询与节点本机采集分别执行。" : "IP 检测已排队，正在查询数据源。");
+        state.qualityPollUntil = Date.now() + 600000; refreshQuality(true);
+      }
+    } catch (_) { state.qualityMessages.set(scope, "连接 IP 检测服务失败，请检查网络后重试。"); }
+    finally { state.qualitySubmitting.delete(scope); schedule(); arrangeQualityPoll(); }
+  }
+  async function saveQualityConfig(key) {
+    if (state.qualitySaving || state.qualityCanRun !== true) return;
+    const scope = state.modal ? state.modal.uuid : "all"; state.qualitySaving = true; state.qualityMessages.delete(scope); schedule();
+    try {
+      const result = await requestJSON("/api/yunshao/routes/ip-quality/config", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(key === null ? { clear: true } : { proxycheck_api_key: key }) });
+      if ([401, 403].includes(result.response.status)) { state.qualityCanRun = false; state.qualityMessages.set(scope, "请先登录面板管理员账号，再配置数据源。"); }
+      else if (!result.response.ok || !result.body || result.body.status !== "success") state.qualityMessages.set(scope, "配置未保存，请检查密钥格式后重试。");
+      else { state.qualityMessages.set(scope, key === null ? "密钥已移除，风险数据将显示未配置。" : key ? "密钥已保存。可立即检测 IP 验证连接。" : "已保留现有密钥配置。"); refreshQuality(true); }
+    } catch (_) { state.qualityMessages.set(scope, "保存配置失败，请检查网络后重试。"); }
+    finally { key = null; state.qualitySaving = false; schedule(); }
+  }
+  function start() {
+    new MutationObserver(function (records) { if (records.some(function (record) {
+      if (record.type === "attributes" && record.target instanceof Element && !record.target.matches("a[href*='/instance/']") && !record.target.querySelector("a[href*='/instance/']")) return false;
+      return !ownMutation(record);
+    })) schedule(); }).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["class", "hidden", "style", "aria-hidden"] });
+    window.addEventListener("popstate", function () { schedule(); refreshStatus(true); refreshQuality(true); });
+    document.addEventListener("visibilitychange", function () { if (!document.hidden) { schedule(); refresh(false); refreshStatus(false); refreshQuality(false); } });
+    window.setInterval(function () { if (!document.hidden) { schedule(); refresh(false); refreshStatus(false); refreshQuality(false); } }, 60000);
+    refresh(true); refreshStatus(true); refreshQuality(true); schedule();
+  }
+  window.YunShaoRoutes = Object.freeze({ refresh: function () { refresh(true); refreshStatus(true); refreshQuality(true); }, render: schedule, parseRemark: parseRemark });
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start, { once: true }); else start();
 })();

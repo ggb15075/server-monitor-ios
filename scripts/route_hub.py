@@ -32,6 +32,7 @@ import uuid
 
 import detect_routes as routes
 from route_jobs import RouteJobs, JobError
+from ip_quality import IPQuality, QualityConfig, QualityError, NativeJobError, public_addresses
 
 
 RETURN_DIRECTION = "VPS → 中国大陆（回程）"
@@ -316,9 +317,9 @@ class KomariRPC:
         response = json_object(data)
         if (status_code != 200 or not isinstance(response, dict) or "error" in response
                 or response.get("jsonrpc") != "2.0" or response.get("id") != request_id
-                or ("result" not in response and method != "admin:editClient")):
+                or ("result" not in response and method not in {"admin:editClient", "admin:editSettings"})):
             raise HubError("The panel RPC was rejected.")
-        # Komari 1.6.2 omits its nil result on a successful partial client edit.
+        # Komari 1.6.2 omits its nil result on successful client/settings edits.
         # Read methods must still return an explicit result, never a guessed one.
         return response.get("result")
 
@@ -433,7 +434,8 @@ class RouteHub:
     def __init__(self, rpc: Any, *, database: TokenDatabase | None = None,
                  nexttrace: str = "nexttrace", source: str = "国内面板",
                  cache: CheckedCache | None = None, clock: Any = utc_now,
-                 collector: Any = None, jobs: RouteJobs | None = None):
+                 collector: Any = None, jobs: RouteJobs | None = None,
+                 quality: IPQuality | None = None):
         self.rpc = rpc
         self.database = database
         self.nexttrace = nexttrace
@@ -445,6 +447,104 @@ class RouteHub:
         self.stop = threading.Event()
         self.forward_failures = 0
         self.jobs = jobs or RouteJobs()
+        self.quality = quality
+
+    def quality_access(self, headers: Any, *, administrator: bool = False) -> dict[str, Any]:
+        if self.quality is None:
+            raise HubError("IP quality service is unavailable.")
+        if administrator and not isinstance(self.rpc.caller("admin:listClients", headers), list):
+            raise Unauthorized("Administrator access is required.")
+        visible = self.rpc.caller("common:getNodes", headers)
+        if not isinstance(visible, dict):
+            raise Unauthorized("Panel access is required.")
+        return visible
+
+    def quality_status(self, headers: Any, identifier: str | None) -> dict[str, Any]:
+        visible = self.quality_access(headers)
+        if identifier is not None and (not NODE_ID.fullmatch(identifier) or identifier not in visible):
+            raise Unauthorized("The node is not visible.")
+        can_run = False
+        try:
+            can_run = isinstance(self.rpc.caller("admin:listClients", headers), list)
+        except Unauthorized:
+            pass
+        result = self.quality.status(set(visible), self.clock(), identifier)
+        if not can_run:
+            # Komari may expose the node while masking one or both IP fields.
+            # The hub's own administrator RPC must not undo that redaction.
+            for key, item in result["nodes"].items():
+                allowed = set(public_addresses(visible[key])) if isinstance(visible[key], dict) else set()
+                item["addresses"] = [address for address in item["addresses"] if address.get("ip") in allowed]
+                item["history"] = [event for event in item.get("history", []) if event.get("ip") in allowed]
+                if not item["addresses"]:
+                    item.update(status="no_address", checked_at=None, last_success_at=None,
+                                history=[], message="面板未向当前访问者公开可查询的公网地址。")
+        result["can_run"] = can_run
+        return result
+
+    def quality_run(self, body: Any, headers: Any) -> dict[str, Any]:
+        visible = self.quality_access(headers, administrator=True)
+        if (not isinstance(body, dict) or set(body) - {"uuid", "all"}
+                or ("uuid" in body) == ("all" in body)
+                or ("all" in body and body["all"] is not True)):
+            raise InvalidReport("Choose a node or all nodes.")
+        nodes = self.rpc.nodes()
+        nodes = {key: value for key, value in nodes.items() if key in visible}
+        if "uuid" in body:
+            identifier = body["uuid"]
+            if not isinstance(identifier, str) or not NODE_ID.fullmatch(identifier) or identifier not in nodes:
+                raise InvalidReport("Unknown node.")
+            nodes = {identifier: nodes[identifier]}
+        return {"status": "success", **self.quality.enqueue_request(nodes, self.clock(), manual=True)}
+
+    def quality_config(self, headers: Any, body: Any = None) -> dict[str, Any]:
+        self.quality_access(headers, administrator=True)
+        if body is not None:
+            try:
+                changed = self.quality.config.update(body)
+            except QualityError as error:
+                raise InvalidReport("Invalid provider configuration.") from error
+            if changed:
+                # A newly configured key takes effect without a service restart.
+                self.quality.enqueue(self.rpc.nodes(), self.clock(), scheduled=True)
+        return {"status": "success", "configured": self.quality.config.configured()}
+
+    def quality_loop(self) -> None:
+        if self.quality is not None:
+            self.quality.loop(self.rpc.nodes, self.clock, self.stop)
+
+    def quality_native_poll(self, body: Any) -> dict[str, Any]:
+        if not isinstance(body, dict) or set(body) != {"token"}:
+            raise InvalidReport("Expected an agent identity.")
+        if self.quality is None:
+            raise HubError("IP quality service is unavailable.")
+        with self.write_lock:
+            nodes = self.rpc.nodes()
+            identifier = self.authenticate(body["token"], nodes)
+            node = nodes.get(identifier)
+            if not isinstance(node, dict):
+                raise Unauthorized("The node no longer exists.")
+            job = self.quality.native_poll(identifier, node, self.clock())
+        return {"status": "success", "job": job}
+
+    def quality_native_report(self, body: Any) -> dict[str, Any]:
+        if not isinstance(body, dict) or set(body) != {"token", "job_id", "report"}:
+            raise InvalidReport("Expected an agent identity, task and report.")
+        if self.quality is None:
+            raise HubError("IP quality service is unavailable.")
+        with self.write_lock:
+            nodes = self.rpc.nodes()
+            identifier = self.authenticate(body["token"], nodes)
+            node = nodes.get(identifier)
+            if not isinstance(node, dict):
+                raise Unauthorized("The node no longer exists.")
+            try:
+                self.quality.native_receive(identifier, node, body["job_id"], body["report"], self.clock())
+            except NativeJobError as error:
+                raise JobError("Node IP quality task is no longer valid.") from error
+            except QualityError as error:
+                raise InvalidReport("Invalid node IP quality report.") from error
+        return {"status": "success"}
 
     def authenticate(self, token: Any, nodes: dict[str, dict[str, Any]] | None = None) -> str:
         token = valid_token(token)
@@ -700,10 +800,11 @@ class RouteHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         if self.path == "/health":
-            self.respond(200, {"status": "ok", "version": "1.3.0"})
+            self.respond(200, {"status": "ok", "version": "1.5.0"})
             return
         parts = urlsplit(self.path)
-        if parts.path != ROUTE_PATH + "/status":
+        quality_path = ROUTE_PATH + "/ip-quality"
+        if parts.path not in {ROUTE_PATH + "/status", quality_path, quality_path + "/config"}:
             self.respond(404, {"status": "error", "message": "Unknown endpoint."})
             return
         try:
@@ -713,12 +814,20 @@ class RouteHandler(BaseHTTPRequestHandler):
             identifier = params.get("uuid", [None])[0]
             if identifier is not None and (not isinstance(identifier, str) or len(identifier) > 128):
                 raise InvalidReport("Invalid node.")
-            self.respond(200, self.server.hub.status(self.headers, identifier))
+            if parts.path == quality_path + "/config":
+                if params:
+                    raise InvalidReport("Invalid configuration request.")
+                result = self.server.hub.quality_config(self.headers)
+            elif parts.path == quality_path:
+                result = self.server.hub.quality_status(self.headers, identifier)
+            else:
+                result = self.server.hub.status(self.headers, identifier)
+            self.respond(200, result)
         except Unauthorized:
             self.respond(401, {"status": "error", "message": "请登录面板后查看检测状态。"})
         except (InvalidReport, ValueError):
             self.respond(400, {"status": "error", "message": "无效状态查询。"})
-        except (HubError, OSError, sqlite3.Error):
+        except (HubError, QualityError, OSError, sqlite3.Error):
             self.respond(502, {"status": "error", "message": "暂时无法读取检测状态。"})
 
     def same_origin(self) -> bool:
@@ -737,11 +846,13 @@ class RouteHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         if self.path not in {ROUTE_PATH, AGENT_PATH, ROUTE_PATH + "/poll",
-                             ROUTE_PATH + "/run", ROUTE_PATH + "/job-result"}:
+                             ROUTE_PATH + "/run", ROUTE_PATH + "/job-result",
+                             ROUTE_PATH + "/ip-quality/run", ROUTE_PATH + "/ip-quality/config",
+                             ROUTE_PATH + "/ip-quality/poll", ROUTE_PATH + "/ip-quality/report"}:
             self.respond(404, {"status": "error", "message": "Unknown endpoint."})
             return
         limit = MAX_AGENT_BODY if self.path == AGENT_PATH else MAX_REPORT_BODY if self.path == ROUTE_PATH else 8192
-        if self.path == ROUTE_PATH + "/run" and not self.same_origin():
+        if self.path in {ROUTE_PATH + "/run", ROUTE_PATH + "/ip-quality/run", ROUTE_PATH + "/ip-quality/config"} and not self.same_origin():
             self.respond(403, {"status": "error", "message": "请从面板内发起检测。"})
             return
         if self.headers.get("Transfer-Encoding") or len(self.headers.get_all("Content-Length", [])) != 1:
@@ -773,6 +884,14 @@ class RouteHandler(BaseHTTPRequestHandler):
             elif self.path == ROUTE_PATH + "/job-result":
                 self.server.hub.job_result(json_object(raw))
                 self.respond(200, {"status": "success"})
+            elif self.path == ROUTE_PATH + "/ip-quality/run":
+                self.respond(202, self.server.hub.quality_run(json_object(raw), self.headers))
+            elif self.path == ROUTE_PATH + "/ip-quality/config":
+                self.respond(200, self.server.hub.quality_config(self.headers, json_object(raw)))
+            elif self.path == ROUTE_PATH + "/ip-quality/poll":
+                self.respond(200, self.server.hub.quality_native_poll(json_object(raw)))
+            elif self.path == ROUTE_PATH + "/ip-quality/report":
+                self.respond(200, self.server.hub.quality_native_report(json_object(raw)))
             else:
                 jobs = self.server.hub.manual(json_object(raw), self.headers)
                 self.respond(202, {"status": "success", "jobs": jobs})
@@ -782,7 +901,7 @@ class RouteHandler(BaseHTTPRequestHandler):
             self.respond(409, {"status": "error", "message": "任务已失效，请重新检测。"})
         except InvalidReport:
             self.respond(400, {"status": "error", "message": "Invalid route report or JSON body."})
-        except (HubError, OSError, ValueError, TypeError, sqlite3.Error):
+        except (HubError, QualityError, OSError, ValueError, TypeError, sqlite3.Error):
             self.respond(502, {"status": "error", "message": "The route update could not be completed."})
 
 
@@ -795,6 +914,8 @@ def main() -> int:
     parser.add_argument("--source", default="国内面板", help="Actual location/name of this forward measurement source")
     parser.add_argument("--cache", type=Path, default=Path("/var/lib/yunshao-route-hub/checked.json"))
     parser.add_argument("--jobs", type=Path, default=Path("/var/lib/yunshao-route-hub/jobs.db"))
+    parser.add_argument("--ip-quality-db", type=Path, default=Path("/var/lib/yunshao-route-hub/ip-quality.db"))
+    parser.add_argument("--ip-quality-config", type=Path, default=Path("/var/lib/yunshao-route-hub/ip-quality-config.json"))
     parser.add_argument("--port", type=int, default=25776)
     parser.add_argument("--once", action="store_true", help="Measure forward paths once and exit; respects the daily cache")
     parser.add_argument("--force", action="store_true", help="With --once, remeasure even if the daily cache is current")
@@ -807,15 +928,17 @@ def main() -> int:
         rpc = KomariRPC(arguments.endpoint, arguments.credentials)
         hub = RouteHub(rpc, database=TokenDatabase(arguments.database) if arguments.database else None,
                        nexttrace=arguments.nexttrace, source=arguments.source, cache=CheckedCache(arguments.cache),
-                       jobs=RouteJobs(arguments.jobs))
+                       jobs=RouteJobs(arguments.jobs),
+                       quality=IPQuality(arguments.ip_quality_db, QualityConfig(arguments.ip_quality_config)) if not arguments.once else None)
         if arguments.once:
             hub.collect_forward(force=arguments.force)
             return 1 if hub.forward_failures else 0
         server = RouteHTTPServer(("127.0.0.1", arguments.port), hub)
-    except (HubError, OSError, ValueError):
+    except (HubError, QualityError, OSError, ValueError):
         print("Cannot initialize the route hub. Check local paths and permissions.", file=sys.stderr)
         return 1
-    for name, target in (("route-scheduler", hub.scheduler_loop), ("forward-routes", hub.jobs_loop)):
+    for name, target in (("route-scheduler", hub.scheduler_loop), ("forward-routes", hub.jobs_loop),
+                         ("ip-quality", hub.quality_loop)):
         threading.Thread(target=target, daemon=True, name=name).start()
     try:
         server.serve_forever(poll_interval=0.5)

@@ -8,11 +8,27 @@ struct ServerMonitorApp: App {
 
     var body: some Scene {
         WindowGroup {
-            DashboardView()
+            Group {
+                if ProcessInfo.processInfo.arguments.contains("--demo-node-detail") {
+                    NavigationStack {
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 16) {
+                                MessageBanner(text: "演示模式 · 以下为示例节点的网络详情。", symbol: "sparkles", color: MonitorStyle.violet)
+                                if let node = store.nodes.first { NodeNetworkView(node: node) }
+                            }.padding(16).frame(maxWidth: 680).frame(maxWidth: .infinity)
+                        }
+                        .background(MonitorStyle.background)
+                        .navigationTitle("网络详情 · 演示")
+                        .navigationBarTitleDisplayMode(.inline)
+                    }
+                } else {
+                    DashboardView()
+                }
+            }
                 .environmentObject(store)
                 .tint(MonitorStyle.mint)
                 .onAppear {
-                    if ProcessInfo.processInfo.arguments.contains("--demo") { store.useDemo() }
+                    if ProcessInfo.processInfo.arguments.contains("--demo") || ProcessInfo.processInfo.arguments.contains("--demo-node-detail") { store.useDemo() }
                     store.setActive(scenePhase == .active)
                 }
                 .onChange(of: scenePhase) { phase in

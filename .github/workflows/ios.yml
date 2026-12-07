@@ -20,7 +20,7 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
-      - name: Test route report collector
+      - name: Test route and IP quality collectors
         run: python3 -m unittest discover -s scripts/tests -v
       - name: Prepare Xcode project
         run: |
@@ -40,6 +40,10 @@ jobs:
           xcrun simctl launch "$DEVICE_ID" com.ggb15075.servermonitor --demo
           sleep 3
           xcrun simctl io "$DEVICE_ID" screenshot build/Dashboard.png
+          xcrun simctl terminate "$DEVICE_ID" com.ggb15075.servermonitor
+          xcrun simctl launch "$DEVICE_ID" com.ggb15075.servermonitor --demo-node-detail
+          sleep 3
+          xcrun simctl io "$DEVICE_ID" screenshot build/NetworkDiagnostics.png
       - name: Build device application
         run: |
           set -euo pipefail
@@ -57,15 +61,26 @@ jobs:
           codesign --verify --deep --strict "$APP"
           /usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$APP/Info.plist"
           test "$(/usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$APP/Info.plist")" = '16.0'
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP/Info.plist"
+          {
+            printf 'Commit: %s\n' "$GITHUB_SHA"
+            printf 'Version: %s\n' "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist")"
+            printf 'Build: %s\n' "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP/Info.plist")"
+            printf 'Minimum iOS: %s\n' "$(/usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$APP/Info.plist")"
+            xcodebuild -version
+          } > build/BUILD-INFO.txt
           (cd build/package && zip -qry ../YunShao-iOS16-TrollStore.ipa Payload)
-          shasum -a 256 build/YunShao-iOS16-TrollStore.ipa > build/SHA256SUMS.txt
+          (cd build && shasum -a 256 YunShao-iOS16-TrollStore.ipa > SHA256SUMS.txt)
       - uses: actions/upload-artifact@v4
         with:
           name: YunShao-iOS16-TrollStore
           path: |
             build/YunShao-iOS16-TrollStore.ipa
             build/SHA256SUMS.txt
+            build/BUILD-INFO.txt
             build/Dashboard.png
+            build/NetworkDiagnostics.png
           if-no-files-found: error
           retention-days: 30
       - uses: actions/upload-artifact@v4

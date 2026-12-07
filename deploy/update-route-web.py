@@ -36,7 +36,7 @@ def main():
     source = args.source_dir.resolve()
     if os.geteuid() != 0:
         parser.error('Run as root on the existing VPS panel.')
-    required = ['scripts/route_hub.py', 'scripts/route_jobs.py', 'scripts/detect_routes.py',
+    required = ['scripts/route_hub.py', 'scripts/route_jobs.py', 'scripts/ip_quality.py', 'scripts/native_quality.py', 'scripts/collect_ip_quality.py', 'scripts/detect_routes.py',
                 'scripts/route_worker.py', 'scripts/enroll_agent.py', 'assets/routes.js',
                 'assets/routes.css', 'deploy/route-hub.caddy', 'deploy/yunshao-route-hub.service',
                 'deploy/upgrade-route-worker.sh']
@@ -46,7 +46,7 @@ def main():
     caddy = Path('/etc/caddy/Caddyfile')
     if not credentials.is_file() or not caddy.is_file() or not Path('/opt/yunshao-route/nexttrace').is_file():
         parser.error('The existing YunShao panel and NextTrace are required.')
-    for filename in ['route_hub.py', 'route_jobs.py', 'detect_routes.py', 'route_worker.py']:
+    for filename in ['route_hub.py', 'route_jobs.py', 'ip_quality.py', 'native_quality.py', 'collect_ip_quality.py', 'detect_routes.py', 'route_worker.py']:
         compile((source/'scripts'/filename).read_text(encoding='utf8'), filename, 'exec')
     run('bash', '-n', str(source/'deploy/upgrade-route-worker.sh'))
     backup = Path('/var/backups/yunshao-routes') / datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ-web-v130')
@@ -59,16 +59,18 @@ def main():
             dest.parent.mkdir(parents=True, exist_ok=True)
             if path.is_dir(): shutil.copytree(path, dest)
             else: shutil.copy2(path, dest)
-    sys.path.insert(0, '/opt/yunshao-route-hub')
-    import route_hub as old_hub
-    rpc = old_hub.KomariRPC('http://127.0.0.1:25774', credentials)
+    # Use the reviewed helpers above, including their RPC compatibility fixes,
+    # before replacing the installed hub or updating panel settings.
+    sys.path.insert(0, str(source/'scripts'))
+    import route_hub as source_hub
+    rpc = source_hub.KomariRPC('http://127.0.0.1:25774', credentials)
     write(backup/'nodes-before.json', json.dumps(rpc.nodes(), ensure_ascii=False))
     with sqlite3.connect('file:/var/lib/yunshao-monitor/data/komari.db?mode=ro', uri=True) as db:
         row = db.execute("SELECT value FROM configs WHERE key='custom_body'").fetchone()
     custom = json.loads(row[0]) if row else ''
     if not isinstance(custom, str): raise ValueError('Invalid existing custom_body')
     write(backup/'custom-body-before.json', json.dumps(custom, ensure_ascii=False))
-    for name in ['route_hub.py', 'route_jobs.py', 'detect_routes.py']:
+    for name in ['route_hub.py', 'route_jobs.py', 'ip_quality.py', 'native_quality.py', 'detect_routes.py']:
         write(Path('/opt/yunshao-route-hub')/name, (source/'scripts'/name).read_bytes(), 0o700)
     web = Path('/srv/yunshao-web/yunshao-routes')
     web.mkdir(parents=True, exist_ok=True, mode=0o755)
@@ -77,11 +79,11 @@ def main():
     # Public assets contain code and pinned checksums only, never registration
     # keys or the hub's administrator identity.
     worker_script = (source/'deploy/upgrade-route-worker.sh').read_text(encoding='utf8')
-    worker_script = worker_script.replace('__YUNSHAO_ASSET_BASE__', '/yunshao-routes/worker-v130')
+    worker_script = worker_script.replace('__YUNSHAO_ASSET_BASE__', '/yunshao-routes/worker-v150')
     write(web/'upgrade-route-worker.sh', worker_script, 0o644)
-    bundle = web/'worker-v130'
+    bundle = web/'worker-v150'
     bundle.mkdir(exist_ok=True, mode=0o755)
-    for name in ['detect_routes.py', 'route_worker.py', 'enroll_agent.py']:
+    for name in ['detect_routes.py', 'route_worker.py', 'enroll_agent.py', 'collect_ip_quality.py']:
         write(bundle/name, (source/'scripts'/name).read_bytes(), 0o644)
     old = caddy.read_text(encoding='utf8')
     if 'handle /api/yunshao/routes {' in old:
@@ -102,10 +104,10 @@ def main():
     run('systemctl', 'daemon-reload')
     run('systemctl', 'restart', 'yunshao-route-hub.service')
     run('systemctl', 'reload', 'caddy')
-    fragment = ('<!-- yunshao-route-ui-v130 -->\n'
-                '<link rel="stylesheet" href="/yunshao-routes/routes.css?v=1.3.0">\n'
-                '<script defer src="/yunshao-routes/routes.js?v=1.3.0"></script>\n'
-                '<!-- /yunshao-route-ui-v130 -->')
+    fragment = ('<!-- yunshao-route-ui-v150 -->\n'
+                '<link rel="stylesheet" href="/yunshao-routes/routes.css?v=1.5.0">\n'
+                '<script defer src="/yunshao-routes/routes.js?v=1.5.0"></script>\n'
+                '<!-- /yunshao-route-ui-v150 -->')
     custom = re.sub(r'<!-- yunshao-route-ui-v\d+ -->.*?<!-- /yunshao-route-ui-v\d+ -->',
                     '', custom, flags=re.S).rstrip() + '\n' + fragment
     rpc.call('admin:editSettings', {'custom_body': custom})

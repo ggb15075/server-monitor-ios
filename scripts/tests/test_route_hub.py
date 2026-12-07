@@ -420,15 +420,21 @@ class LocalRPCTransportTests(unittest.TestCase):
                 with self.assertRaises(hub_module.HubError):
                     hub_module.KomariRPC(endpoint, Path("unused.json"))
 
-    def test_omitted_nil_result_is_accepted_only_for_successful_client_edit(self):
+    def test_omitted_nil_result_is_accepted_only_for_successful_known_void_edits(self):
         class PanelHandler(BaseHTTPRequestHandler):
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 response = {"jsonrpc": "2.0", "id": body["id"]}
-                if body.get("params", {}).get("public_remark") == "reject":
+                params = body.get("params", {})
+                response_case = params.get("response_case")
+                if params.get("public_remark") == "reject" or response_case == "error":
                     response["error"] = {"code": -1, "message": "rejected"}
+                elif response_case == "wrong_id":
+                    response["id"] = "not-the-request-id"
+                elif response_case == "wrong_version":
+                    response["jsonrpc"] = "1.0"
                 payload = json.dumps(response).encode()
-                self.send_response(200)
+                self.send_response(503 if response_case == "http_error" else 200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(payload)))
                 self.end_headers()
@@ -447,10 +453,20 @@ class LocalRPCTransportTests(unittest.TestCase):
                 credentials.chmod(0o600)
                 rpc = hub_module.KomariRPC("http://127.0.0.1:" + str(server.server_port), credentials)
                 self.assertIsNone(rpc.edit_remark(NODE, "accepted"))
+                self.assertIsNone(rpc.call("admin:editSettings", {"custom_body": "accepted"}))
                 with self.assertRaises(hub_module.HubError):
                     rpc.nodes()
                 with self.assertRaises(hub_module.HubError):
                     rpc.edit_remark(NODE, "reject")
+                for method in ("admin:listClients", "admin:unknownEdit"):
+                    with self.subTest(method=method):
+                        with self.assertRaises(hub_module.HubError):
+                            rpc.call(method)
+                for method in ("admin:editClient", "admin:editSettings"):
+                    for response_case in ("error", "wrong_id", "wrong_version", "http_error"):
+                        with self.subTest(method=method, response_case=response_case):
+                            with self.assertRaises(hub_module.HubError):
+                                rpc.call(method, {"response_case": response_case})
         finally:
             server.shutdown()
             server.server_close()

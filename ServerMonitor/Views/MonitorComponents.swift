@@ -381,11 +381,45 @@ struct RouteDirectionPanel: View {
                 Text(path.reachedTarget ? "已到达目标" : "未确认到达目标 · 已显示可见网段")
                     .font(.system(size: 10)).foregroundColor(path.reachedTarget ? .secondary : .orange)
                 if !path.evidence.isEmpty {
-                    Text(path.evidence.joined(separator: " → "))
+                    Text(path.asnSummary)
                         .font(.system(size: 10, design: .monospaced))
                         .foregroundColor(.secondary).textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
                 }
+                if let error = path.error, !error.isEmpty {
+                    Text(error).font(.system(size: 10)).foregroundColor(.orange)
+                }
+                DisclosureGroup("逐跳路由 · \(path.hops.count) 条响应") {
+                    if path.hops.isEmpty {
+                        Text("此历史报告尚未保存逐跳数据，重新检测后可查看。")
+                            .font(.system(size: 10)).foregroundColor(.secondary).padding(.top, 6)
+                    } else {
+                        LazyVStack(alignment: .leading, spacing: 9) {
+                            ForEach(Array(path.hops.enumerated()), id: \.offset) { _, hop in
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                        Text("\(hop.ttl)").foregroundColor(.secondary).frame(width: 20, alignment: .leading)
+                                        Text(hop.ip.isEmpty ? "*" : hop.ip).textSelection(.enabled)
+                                        Spacer(minLength: 0)
+                                        Text(hop.rttMilliseconds.map { $0.formatted(.number.precision(.fractionLength(0...2))) + " ms" } ?? (hop.success ? "—" : "超时"))
+                                            .foregroundColor(.secondary)
+                                    }.font(.system(size: 10, design: .monospaced))
+                                    if let asn = hop.asn {
+                                        Text([asn, hop.organization].compactMap { $0 }.joined(separator: " · "))
+                                            .font(.system(size: 10)).foregroundColor(.secondary).textSelection(.enabled)
+                                    }
+                                    if let location = hop.location, !location.isEmpty {
+                                        Text(location).font(.system(size: 9)).foregroundColor(.secondary)
+                                    }
+                                    if let hostname = hop.hostname, !hostname.isEmpty {
+                                        Text(hostname).font(.system(size: 9)).foregroundColor(.secondary).textSelection(.enabled)
+                                    }
+                                }
+                                if hop != path.hops.last { Divider().opacity(0.4) }
+                            }
+                        }.padding(.top, 8)
+                    }
+                }.font(.system(size: 10))
             } else if !path.reachedTarget {
                 Text("未确认到达目标").font(.system(size: 9)).foregroundColor(.orange)
             }
