@@ -14,8 +14,9 @@ command -v python3 >/dev/null
 command -v curl >/dev/null
 command -v systemctl >/dev/null
 test -f "$TASK_SOURCE/scripts/detect_routes.py"
-python3 -m unittest discover -s "$TASK_SOURCE/scripts/tests" -v
-install -d -m 700 "$TASK_ROOT" "$TASK_ROOT/results"
+test -f "$TASK_SOURCE/scripts/route_worker.py"
+python3 -m py_compile "$TASK_SOURCE/scripts/detect_routes.py" "$TASK_SOURCE/scripts/route_worker.py"
+install -d -m 700 "$TASK_ROOT" "$TASK_ROOT/results" "$TASK_ROOT/state"
 TASK_DOWNLOAD=$(mktemp "$TASK_ROOT/.nexttrace.XXXXXX")
 trap 'rm -f "$TASK_DOWNLOAD"' EXIT HUP INT TERM
 curl --fail --location --silent --show-error --connect-timeout 15 --max-time 120 \
@@ -25,6 +26,7 @@ curl --fail --location --silent --show-error --connect-timeout 15 --max-time 120
 printf '%s  %s\n' "$TASK_DIGEST" "$TASK_DOWNLOAD" | sha256sum --check
 install -m 700 "$TASK_DOWNLOAD" "$TASK_ROOT/nexttrace"
 install -m 700 "$TASK_SOURCE/scripts/detect_routes.py" "$TASK_ROOT/detect_routes.py"
+install -m 700 "$TASK_SOURCE/scripts/route_worker.py" "$TASK_ROOT/route_worker.py"
 # Preserve an explicitly prepared prefix on subsequent updates.
 if [ ! -f "$TASK_ROOT/remark-prefix.txt" ]; then
   : > "$TASK_ROOT/remark-prefix.txt"
@@ -48,22 +50,36 @@ ProtectHome=true
 ProtectSystem=strict
 ReadWritePaths=/opt/yunshao-route/results
 SERVICE
-cat > /etc/systemd/system/yunshao-route.timer <<'TIMER'
+cat > /etc/systemd/system/yunshao-route-worker.service <<'WORKER'
 [Unit]
-Description=YunShao daily route refresh
+Description=YunShao panel-managed NextTrace route worker
+After=network-online.target yunshao-agent.service
+Wants=network-online.target
 
-[Timer]
-# 04:30 in Asia/Shanghai, with up to 15 minutes of jitter.
-OnCalendar=*-*-* 20:30:00 UTC
-RandomizedDelaySec=15m
-Persistent=true
-Unit=yunshao-route.service
+[Service]
+Type=simple
+UMask=0077
+WorkingDirectory=/opt/yunshao-route
+ExecStart=/usr/bin/python3 /opt/yunshao-route/route_worker.py --nexttrace /opt/yunshao-route/nexttrace --agent-config /opt/yunshao-agent/config.json --state-dir /opt/yunshao-route/state
+Restart=on-failure
+RestartSec=15
+TimeoutStopSec=15
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/opt/yunshao-route/state
 
 [Install]
-WantedBy=timers.target
-TIMER
+WantedBy=multi-user.target
+WORKER
+# The panel owns the Beijing 08:00 daily schedule and manual queue.
+# Disable the old node-local 04:30 timer so it cannot run a second schedule.
+systemctl disable --now yunshao-route.timer 2>/dev/null || true
+systemctl stop yunshao-route.service 2>/dev/null || true
 systemctl daemon-reload
-systemctl enable --now yunshao-route.timer
-systemctl start --no-block yunshao-route.service
+systemctl enable yunshao-route-worker.service
+systemctl restart yunshao-route-worker.service
 echo YUNSHAO_ROUTE_INSTALLED
-echo 'First detection started. Inspect journalctl -u yunshao-route.service or the Komari public remark.'
+echo 'Panel-managed worker started. Daily 08:00 Beijing and manual jobs are dispatched by the panel.'
+echo 'Inspect journalctl -u yunshao-route-worker.service or request a manual route check in the panel.'

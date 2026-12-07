@@ -1,9 +1,12 @@
 import importlib.util
+import hashlib
 import json
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 MODULE_PATH = Path(__file__).resolve().parents[1] / "enroll_agent.py"
@@ -119,24 +122,61 @@ class EnrollmentHelperTests(unittest.TestCase):
         self.assertIn(enroll.curl_config_escape(encoded_body), options["input"])
         self.assertNotIn("node-token", " ".join(calls[0][0]))
 
-    def test_panel_reachability_prefers_ipv6_and_falls_back_to_default_family(self):
+    def test_panel_reachability_prefers_ipv6_and_accepts_only_2xx(self):
         calls = []
 
         def ipv6_available(command, **kwargs):
             calls.append(command)
-            return subprocess.CompletedProcess(command, 0 if len(calls) == 1 else 1, "", "")
+            return subprocess.CompletedProcess(command, 0, "204", "")
 
         self.assertEqual(enroll.choose_family("https://monitor.example", runner=ipv6_available), "--ipv6")
         self.assertIn("--ipv6", calls[0])
+        self.assertNotIn("--ipv4", calls[0])
         calls.clear()
 
-        def ipv6_unavailable(command, **kwargs):
+        def ipv6_fails_ipv4_works(command, **kwargs):
             calls.append(command)
-            return subprocess.CompletedProcess(command, 1 if len(calls) == 1 else 0, "", "")
+            if "--ipv6" in command:
+                return subprocess.CompletedProcess(command, 7, "000", "connect failed")
+            return subprocess.CompletedProcess(command, 0, "200", "")
 
-        self.assertEqual(enroll.choose_family("https://monitor.example", runner=ipv6_unavailable), "")
+        self.assertEqual(enroll.choose_family("https://monitor.example", runner=ipv6_fails_ipv4_works), "--ipv4")
         self.assertIn("--ipv6", calls[0])
-        self.assertNotIn("--ipv6", calls[1])
+        self.assertIn("--ipv4", calls[1])
+
+    def test_non_2xx_responses_fail_for_both_address_families(self):
+        for status in ("301", "401", "500"):
+            with self.subTest(status=status):
+                calls = []
+
+                def rejected(command, **kwargs):
+                    calls.append(command)
+                    return subprocess.CompletedProcess(command, 0, status, "")
+
+                with self.assertRaisesRegex(ValueError, "cannot reach the panel"):
+                    enroll.choose_family("https://monitor.example", runner=rejected)
+                self.assertEqual(len(calls), 2)
+                self.assertIn("--ipv6", calls[0])
+                self.assertIn("--ipv4", calls[1])
+
+    def test_dual_stack_failure_has_safe_diagnostic_without_curl_stderr(self):
+        calls = []
+        sentinel = "proxy-password-must-not-leak"
+
+        def unreachable(command, **kwargs):
+            calls.append(command)
+            code = 6 if "--ipv6" in command else 7
+            return subprocess.CompletedProcess(command, code, "000", sentinel)
+
+        with self.assertRaises(ValueError) as error:
+            enroll.choose_family("https://monitor.example", runner=unreachable)
+        diagnostic = str(error.exception)
+        self.assertIn("IPv6", diagnostic)
+        self.assertIn("IPv4", diagnostic)
+        self.assertIn("DNS resolution failed", diagnostic)
+        self.assertIn("connection failed", diagnostic)
+        self.assertNotIn(sentinel, diagnostic)
+        self.assertEqual(len(calls), 2)
 
     def test_request_json_rejects_redirects_http_errors_and_malformed_json(self):
         for output, code in (
@@ -157,6 +197,59 @@ class EnrollmentHelperTests(unittest.TestCase):
         for digest in (*enroll.AGENT_HASHES.values(), *enroll.NEXTTRACE_HASHES.values()):
             with self.subTest(digest=digest):
                 self.assertRegex(digest, r"^[0-9a-f]{64}$")
+
+    def test_existing_node_without_prefix_installs_worker_without_reenrollment_or_metadata_edit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            task_root = Path(directory)
+            agent_root = task_root / "agent"
+            route_root = task_root / "route"
+            unit_root = task_root / "units"
+            source = task_root / "source"
+            for folder in (agent_root, unit_root, source):
+                folder.mkdir()
+            config = {"endpoint": "https://monitor.example", "token": "saved-node-token"}
+            config_path = agent_root / "config.json"
+            original = json.dumps(config).encode()
+            config_path.write_bytes(original)
+            (source / "detect_routes.py").write_text("# collector\n")
+            (source / "route_worker.py").write_text("# worker\n")
+            operations = []
+            requests = []
+            def systemctl(*args, **kwargs):
+                operations.append(args)
+                return subprocess.CompletedProcess(args, 0, "active" if args[0] == "is-active" else "", "")
+            def download(url, destination, expected):
+                destination.write_bytes(b"verified-binary")
+            def request(endpoint, path, body=None, **kwargs):
+                requests.append((path, body))
+                return {"id": "yunshao-install", "result": {"status": "success"}}
+            with patch.object(enroll, "AGENT_ROOT", agent_root), patch.object(enroll, "ROUTE_ROOT", route_root), \
+                    patch.object(enroll, "UNIT_ROOT", unit_root), patch.object(enroll, "run_systemctl", systemctl), \
+                    patch.object(enroll, "download_checked", download), patch.object(enroll, "request_json", request), \
+                    patch.object(enroll, "choose_family", return_value="--ipv4"), \
+                    patch.object(enroll.platform, "machine", return_value="x86_64"):
+                self.assertEqual(enroll.install("https://monitor.example", "", "", "", source), 0)
+            self.assertEqual(config_path.read_bytes(), original)
+            self.assertEqual(requests, [("/api/clients/v2/rpc", {"jsonrpc": "2.0", "id": "yunshao-install",
+                "token": "saved-node-token", "method": "agent.basicInfo", "params": {"info": {}}})])
+            self.assertEqual((route_root / "route_worker.py").read_bytes(), (source / "route_worker.py").read_bytes())
+            self.assertTrue((route_root / "state").is_dir())
+            self.assertFalse((route_root / "remark-prefix.txt").exists())
+            self.assertFalse((unit_root / "yunshao-route.timer").exists())
+            self.assertIn(("disable", "--now", "yunshao-route.timer"), operations)
+            self.assertIn(("restart", "yunshao-route-worker.service"), operations)
+            self.assertNotIn(("start", "--no-block", "yunshao-route.service"), operations)
+
+    def test_public_bootstrap_pins_the_exact_three_installed_helpers(self):
+        root = MODULE_PATH.parents[1]
+        bootstrap = (root / "deploy/install.sh").read_text(encoding="utf-8")
+        for variable, name in (("TASK_ENROLL_SHA256", "enroll_agent.py"),
+                               ("TASK_ROUTES_SHA256", "detect_routes.py"),
+                               ("TASK_WORKER_SHA256", "route_worker.py")):
+            expected = re.search(variable + r"='([0-9a-f]{64})'", bootstrap)
+            self.assertIsNotNone(expected, variable)
+            actual = hashlib.sha256((root / "scripts" / name).read_bytes()).hexdigest()
+            self.assertEqual(expected.group(1), actual, name)
 
 
 if __name__ == "__main__":

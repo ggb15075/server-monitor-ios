@@ -146,7 +146,7 @@ class HubHTTPTests(unittest.TestCase):
         item = report(); item["paths"][0]["target"] = "1.1.1.1"; invalid.append(item)
         item = report(); item["paths"][0]["evidence"] = ["CN2 GIA AS4809"]; invalid.append(item)
         item = report(); item["paths"][0]["evidence"] = ["AS4294967296"]; invalid.append(item)
-        item = report(); item["paths"][0]["evidence"] = [f"AS{x}" for x in range(1, 34)]; invalid.append(item)
+        item = report(); item["paths"][0]["evidence"] = [f"AS{x}" for x in range(1, 92)]; invalid.append(item)
         item = report(); item["paths"][0]["reached_target"] = "true"; invalid.append(item)
         item = report(); item["paths"][0]["source"] = "<script>"; invalid.append(item)
         item = report(); item["paths"] *= 4; invalid.append(item)

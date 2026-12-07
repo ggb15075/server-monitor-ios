@@ -205,12 +205,12 @@ class RouteDetectionTests(unittest.TestCase):
         self.assertEqual({line["asn"]: (line["carrier"], line["name"], line["level"])
                           for line in lines}, expected)
 
-    def test_evidence_deduplicates_without_sorting_or_guessing_from_names(self):
+    def test_evidence_keeps_nonadjacent_repeated_asn_and_does_not_guess_from_names(self):
         parsed = routes.parse_trace(result(hop("8.8.8.8", "AS36678"),
                                            hop("1.1.1.1", "4809"),
                                            hop("9.9.9.9", "36678")), "电信", "202.96.134.133")
-        self.assertEqual(parsed["evidence"], ["AS36678", "AS4809"])
-        self.assertEqual(parsed["label"], "AS36678 · 中国电信 · CTGNet / CTG + AS4809 · 中国电信 · CN2（GT / GIA）")
+        self.assertEqual(parsed["evidence"], ["AS36678", "AS4809", "AS36678"])
+        self.assertEqual(parsed["label"], "AS36678 · 中国电信 · CTGNet / CTG + AS4809 · 中国电信 · CN2（GT / GIA） + AS36678 · 中国电信 · CTGNet / CTG")
         self.assertEqual(routes.observed_lines(["CN2 GIA", "China Telecom", "AS4809 premium", "AS12345"]), [])
 
     def saved_report(self, *, forward=False):
@@ -300,7 +300,62 @@ class RouteDetectionTests(unittest.TestCase):
 
     def test_remark_size_limit_is_enforced_before_upload(self):
         with self.assertRaises(ValueError):
-            routes.replace_measurement("备" * 22000, self.saved_report())
+            routes.replace_measurement("备" * 88000, self.saved_report())
+
+    def test_complete_hops_preserve_rtt_nanoseconds_metadata_and_timeouts(self):
+        first = hop("129.250.1.1", "2914")
+        first.update({"TTL": 1, "RTT": 15560000, "Hostname": "router.ntt.net"})
+        first["Geo"].update({"country": "美国", "prov": "加利福尼亚", "city": "圣何塞",
+                             "owner": "NTT", "domain": "ntt.net"})
+        private = hop("10.0.0.1", "4809")
+        last = hop("219.141.140.10", "4134")
+        last.update({"TTL": 4, "RTT": 158000000})
+        raw = json.dumps({"Hops": [[first, dict(first)], [private],
+                                   [{"Success": False, "TTL": 3}], [last]]})
+        parsed = routes.parse_trace(raw, "电信", "219.141.140.10")
+        self.assertEqual(len(parsed["hops"]), 5)
+        self.assertEqual(parsed["hops"][0]["rtt_ms"], 15.56)
+        self.assertEqual(parsed["hops"][0]["organization"], "NTT")
+        self.assertEqual(parsed["hops"][0]["location"], "美国 加利福尼亚 圣何塞")
+        self.assertEqual(parsed["hops"][0]["hostname"], "router.ntt.net")
+        self.assertEqual(parsed["hops"][2]["ip"], "10.0.0.1")
+        self.assertIsNone(parsed["hops"][2]["asn"])
+        self.assertFalse(parsed["hops"][3]["success"])
+        self.assertEqual(parsed["hops"][3]["ttl"], 3)
+        self.assertEqual(parsed["evidence"], ["AS2914", "AS4134"])
+        self.assertTrue(parsed["reached_target"])
+
+    def test_mismatched_geo_and_nonfinite_rtt_are_not_used(self):
+        sample = hop("8.8.8.8", "4809", geo_ip="1.1.1.1")
+        sample["Geo"].update({"owner": "fake", "country": "fake"})
+        sample["RTT"] = float("inf")
+        parsed = routes.parse_trace(result(sample), "电信", "219.141.140.10")
+        measured = parsed["hops"][0]
+        self.assertTrue(measured["success"])
+        self.assertIsNone(measured["asn"])
+        self.assertIsNone(measured["rtt_ms"])
+        self.assertEqual(measured["organization"], "")
+        self.assertEqual(measured["location"], "")
+
+    def test_collect_report_has_fixed_beijing_targets_and_upload_job_id(self):
+        commands = []
+        def capture(command, **kwargs):
+            commands.append(command)
+            return subprocess.CompletedProcess(command, 0, result(hop(command[-1], "4134")), "")
+        report = routes.collect_report("/nexttrace", runner=capture)
+        self.assertEqual([command[-1] for command in commands],
+                         ["219.141.140.10", "202.106.195.68", "221.179.155.161"])
+        self.assertEqual(report["schema"], 1)
+        self.assertTrue(all(path["reached_target"] for path in report["paths"]))
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "agent.json"
+            config.write_text(json.dumps({"endpoint": "https://monitor.example.test", "token": "node-secret"}))
+            submitted = []
+            def upload(command, **kwargs):
+                submitted.append(json.loads(kwargs["input"]))
+                return subprocess.CompletedProcess(command, 0, '{"status":"success"}\n200', "")
+            self.assertTrue(routes.upload_report(report, config, runner=upload, job_id="test-job"))
+            self.assertEqual(submitted[0]["job_id"], "test-job")
 
     def test_reversed_incomplete_or_duplicate_managed_markers_are_not_a_successful_update(self):
         for forward in (False, True):

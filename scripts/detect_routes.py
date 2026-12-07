@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from html import escape
 import ipaddress
 import json
+import math
 from pathlib import Path
 import re
 import subprocess
@@ -23,14 +24,16 @@ from urllib.parse import urlsplit, urlunsplit
 
 
 TARGETS = (
-    ("telecom", "电信", "202.96.134.133"),
-    ("unicom", "联通", "210.21.196.6"),
-    ("mobile", "移动", "211.136.192.6"),
+    ("telecom", "电信", "219.141.140.10"),
+    ("unicom", "联通", "202.106.195.68"),
+    ("mobile", "移动", "221.179.155.161"),
 )
 
 # Names describe the ASN's network family. In particular, AS4809 by itself
 # cannot distinguish a commercial CN2 GT service from CN2 GIA.
 ROUTE_CATALOG = {
+    "AS2914": {"carrier": "NTT", "name": "NTT", "level": "上游"},
+    "AS3356": {"carrier": "Lumen / Level3", "name": "Level3", "level": "上游"},
     "AS58807": {"carrier": "中国移动", "name": "CMIN2 / CMI2", "level": "精品"},
     "AS58453": {"carrier": "中国移动", "name": "CMI", "level": "普通"},
     "AS4809": {"carrier": "中国电信", "name": "CN2（GT / GIA）", "level": "精品"},
@@ -57,12 +60,12 @@ def observed_lines(evidence: Any) -> list[dict[str, str]]:
     if not isinstance(evidence, (list, tuple)):
         return []
     lines = []
-    seen: set[str] = set()
+    previous = None
     for value in evidence:
         asn = normalized_asn(value)
-        if asn in ROUTE_CATALOG and asn not in seen:
-            seen.add(asn)
+        if asn in ROUTE_CATALOG and previous != asn:
             lines.append({"asn": asn, **ROUTE_CATALOG[asn]})
+        previous = asn
     return lines
 
 
@@ -84,57 +87,104 @@ def parse_trace(stdout: str, carrier: str, target: str) -> dict[str, Any]:
         "evidence": [],
         "target": target,
         "reached_target": False,
+        "hops": [],
     }
     try:
         target_ip = ipaddress.ip_address(target)
         result = json.loads(stdout)
     except (ValueError, TypeError):
+        path["error"] = "NextTrace 未返回完整有效的 JSON 报告"
         return path
     if target_ip.version != 4 or not isinstance(result, dict):
         return path
     hops = result.get("Hops")
     if not isinstance(hops, list):
+        path["error"] = "NextTrace 报告缺少逐跳数据"
         return path
-    seen: set[str] = set()
-    for probes in hops[:64]:
+    for index, probes in enumerate(hops[:30], start=1):
         if not isinstance(probes, list):
             continue
-        for probe in probes[:16]:
-            if not isinstance(probe, dict) or probe.get("Success") is not True:
+        # Preserve query samples, including timeouts and multiple responders.
+        samples = []
+        for probe in probes[:3]:
+            if not isinstance(probe, dict):
                 continue
+            ttl = probe.get("TTL", index)
+            if isinstance(ttl, bool) or not isinstance(ttl, int) or not 1 <= ttl <= 64:
+                ttl = index
+            measured = {"ttl": ttl, "ip": None, "asn": None,
+                        "organization": "", "location": "", "hostname": "",
+                        "rtt_ms": None, "success": False}
             address = probe.get("Address")
-            if not isinstance(address, dict):
+            if not isinstance(address, dict) or probe.get("Success") is not True:
+                samples.append(measured)
                 continue
             try:
                 hop_ip = ipaddress.ip_address(address.get("IP", ""))
             except (ValueError, TypeError):
+                samples.append(measured)
                 continue
             if hop_ip.version != 4:
+                samples.append(measured)
                 continue
+            measured["ip"] = str(hop_ip)
+            measured["success"] = True
+            measured["hostname"] = metadata_text(probe.get("Hostname"))
+            rtt = probe.get("RTT")
+            # Go's time.Duration JSON encoding is nanoseconds, not milliseconds.
+            if (isinstance(rtt, (int, float)) and not isinstance(rtt, bool)
+                    and 0 <= rtt <= 150_000_000_000 and math.isfinite(rtt)):
+                measured["rtt_ms"] = round(rtt / 1_000_000, 3)
             if hop_ip == target_ip:
                 path["reached_target"] = True
             # ASN annotations on RFC1918 or other non-public hops are not proof.
             if not hop_ip.is_global:
+                samples.append(measured)
                 continue
             geo = probe.get("Geo")
             if not isinstance(geo, dict):
+                samples.append(measured)
                 continue
             # Reject a provider response explicitly annotated for a different IP.
             geo_ip = geo.get("ip")
             if geo_ip:
                 try:
                     if ipaddress.ip_address(geo_ip) != hop_ip:
+                        samples.append(measured)
                         continue
                 except (ValueError, TypeError):
+                    samples.append(measured)
                     continue
             asn = normalized_asn(geo.get("asnumber"))
-            if asn and asn not in seen:
-                seen.add(asn)
+            measured["asn"] = asn
+            measured["organization"] = next((metadata_text(geo.get(key)) for key in
+                ("owner", "isp", "whois") if metadata_text(geo.get(key))), "")
+            measured["location"] = " ".join(dict.fromkeys(metadata_text(geo.get(key))
+                for key in ("country", "prov", "city", "district") if metadata_text(geo.get(key))))[:120]
+            if not measured["hostname"]:
+                measured["hostname"] = metadata_text(geo.get("domain"))
+            samples.append(measured)
+        if not samples:
+            samples = [{"ttl": index, "ip": None, "asn": None,
+                        "organization": "", "location": "", "hostname": "",
+                        "rtt_ms": None, "success": False}]
+        for measured in samples[:3]:
+            path["hops"].append(measured)
+            asn = measured["asn"]
+            # Only adjacent repetitions collapse; A→B→A remains a visible route.
+            if asn and (not path["evidence"] or path["evidence"][-1] != asn):
                 path["evidence"].append(asn)
     # An ordinary domestic tail must remain visible alongside premium transit;
     # neither the target carrier nor a priority list is a reason to hide it.
     path["label"] = route_label(path["evidence"])
     return path
+
+
+def metadata_text(value: Any, limit: int = 120) -> str:
+    if not isinstance(value, str):
+        return ""
+    return " ".join("".join(character for character in value
+                             if ord(character) >= 32 and ord(character) != 127).split())[:limit]
 
 
 def trace_command(binary: str, target: str) -> list[str]:
@@ -171,6 +221,31 @@ def collect_target(binary: str, carrier: str, target: str, timeout: float = 150,
         stdout = ""
         stderr = f"Cannot run NextTrace: {error}\n"
     return parse_trace(stdout, carrier, target), stdout, stderr
+
+
+def collect_report(binary: str, timeout: float = 150, output_root: Path | None = None,
+                   runner: Any = subprocess.run) -> dict[str, Any]:
+    """Measure the fixed local targets; no remote command/target is accepted."""
+    started = datetime.now(timezone.utc)
+    output_dir = None
+    if output_root:
+        output_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        output_dir = output_root / started.strftime("%Y%m%dT%H%M%S.%fZ")
+        output_dir.mkdir(mode=0o700)
+    paths = []
+    for identifier, carrier, target in TARGETS:
+        path, raw, diagnostics = collect_target(binary, carrier, target, timeout, runner)
+        path["source"] = "VPS 本机 · 北京三网目标"
+        paths.append(path)
+        if output_dir:
+            write_private(output_dir / f"{identifier}.json", raw)
+            write_private(output_dir / f"{identifier}.stderr.txt", diagnostics)
+    report = {"schema": 1,
+              "checked_at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+              "direction": "VPS → 中国大陆（回程）", "ip_version": "IPv4", "paths": paths}
+    if output_dir:
+        write_private(output_dir / "report.json", json.dumps(report, ensure_ascii=False, separators=(",", ":")) + "\n")
+    return report
 
 
 def write_private(path: Path, content: str) -> None:
@@ -250,6 +325,8 @@ def render_measurement(report: dict[str, Any] | None, title: str) -> str:
         if isinstance(evidence, list):
             asns = [asn for value in evidence[:64] if (asn := normalized_asn(value))]
         lines.extend(["", "可见 ASN：" + (" → ".join(asns) if asns else "未获得有效 ASN"), ""])
+        if path.get("error"):
+            lines.extend(["检测提示：" + markdown_text(path["error"]), ""])
     lines.extend(["级别表示该 ASN 对应的网络类别；AS4809 归为 CN2，GT / GIA 尚未区分。", ""])
     return "\n".join(lines)
 
@@ -298,8 +375,8 @@ def extract_measurement(remark: str, forward: bool = False) -> dict[str, Any] | 
 
 def replace_measurement(remark: str, report: dict[str, Any], forward: bool = False) -> str:
     """Replace this direction only; never reinterpret the other as its reverse."""
-    if not isinstance(remark, str) or len(remark.encode("utf-8")) > 65536:
-        raise ValueError("The existing public remark is invalid or exceeds 64 KiB.")
+    if not isinstance(remark, str) or len(remark.encode("utf-8")) > 262144:
+        raise ValueError("The existing public remark is invalid or exceeds 256 KiB.")
     start, end = display_markers(forward)
     opening, closing = route_markers(forward)
     block = render_route_block(report, forward)
@@ -334,13 +411,14 @@ def replace_measurement(remark: str, report: dict[str, Any], forward: bool = Fal
             updated += "\n\n" + placeholder
         else:
             updated = updated.replace(block, placeholder + "\n\n" + block, 1)
-    if len(updated.encode("utf-8")) > 65536:
-        raise ValueError("The combined public remark exceeds 64 KiB.")
+    if len(updated.encode("utf-8")) > 262144:
+        raise ValueError("The combined public remark exceeds 256 KiB.")
     return updated
 
 
 def upload_report(report: dict[str, Any], config_path: Path, prefix: str = "",
-                  runner: Any = subprocess.run) -> bool:
+                  runner: Any = subprocess.run, job_id: str | None = None,
+                  status_out: list[int] | None = None) -> bool:
     """Submit to the panel's single writer; no direct basicInfo overwrite fallback.
 
     prefix remains an accepted argument for existing service invocations. The
@@ -348,7 +426,10 @@ def upload_report(report: dict[str, Any], config_path: Path, prefix: str = "",
     intentionally not sent or used as the source of saved remarks.
     """
     endpoint, token = agent_endpoint_and_token(config_path)
-    body = json.dumps({"token": token, "report": report},
+    payload = {"token": token, "report": report}
+    if job_id is not None:
+        payload["job_id"] = job_id
+    body = json.dumps(payload,
                       ensure_ascii=False, separators=(",", ":"))
     command = ["curl", "--silent", "--show-error", "--request", "POST",
                "--header", "Content-Type: application/json", "--data-binary", "@-",
@@ -362,6 +443,10 @@ def upload_report(report: dict[str, Any], config_path: Path, prefix: str = "",
                                text=True, encoding="utf-8", errors="replace", timeout=40, check=False)
             output = text_output(completed.stdout)
             response_text, separator, status = output.rpartition("\n")
+            if separator and status.isdigit() and status_out is not None:
+                status_out.append(int(status))
+            if separator and status in ("400", "409"):
+                return False
             if completed.returncode or not separator or not status.isdigit() or not 200 <= int(status) < 300:
                 continue
             response = json.loads(response_text)
@@ -382,6 +467,7 @@ def main() -> int:
                         help="Submit to the panel route hub with this node's existing Agent endpoint/token")
     parser.add_argument("--remark-prefix-file", type=Path,
                         help="Legacy service compatibility; current public remarks are preserved by the route hub")
+    parser.add_argument("--job-id", help="Panel-issued task ID for an already claimed route job")
     arguments = parser.parse_args()
     if not 1 <= arguments.timeout <= 150:
         parser.error("--timeout must be between 1 and 150 seconds")
@@ -404,38 +490,13 @@ def main() -> int:
         except ValueError as error:
             parser.error(str(error))
 
-    started = datetime.now(timezone.utc)
-    output_dir: Path | None = None
-    if arguments.output_dir:
-        root = arguments.output_dir.expanduser().resolve()
-        root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        output_dir = root / started.strftime("%Y%m%dT%H%M%S.%fZ")
-        output_dir.mkdir(mode=0o700)
-
-    paths = []
-    for identifier, carrier, target in TARGETS:
-        path, raw, diagnostics = collect_target(binary, carrier, target, arguments.timeout)
-        paths.append(path)
-        if diagnostics:
-            print(f"[{carrier}] {diagnostics.rstrip()}", file=sys.stderr)
-        if output_dir:
-            write_private(output_dir / f"{identifier}.json", raw)
-            write_private(output_dir / f"{identifier}.stderr.txt", diagnostics)
-    report = {
-        "schema": 1,
-        "checked_at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
-        "direction": "VPS → 中国大陆（回程）",
-        "ip_version": "IPv4",
-        "paths": paths,
-    }
+    report = collect_report(binary, arguments.timeout,
+                            arguments.output_dir.expanduser().resolve() if arguments.output_dir else None)
     document = json.dumps(report, ensure_ascii=False, separators=(",", ":"))
-    if output_dir:
-        write_private(output_dir / "report.json", document + "\n")
-        print(f"Raw measurements saved in {output_dir}", file=sys.stderr)
     print(document)
     if arguments.agent_config:
         try:
-            uploaded = upload_report(report, arguments.agent_config, prefix)
+            uploaded = upload_report(report, arguments.agent_config, prefix, job_id=arguments.job_id)
         except ValueError:
             uploaded = False
         if not uploaded:

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Install a node-scoped Komari Agent and YunShao route timer on Linux.
+"""Install a node-scoped Komari Agent and panel-managed route worker on Linux.
 
 The shell bootstrap passes secrets in its environment, not this program's
 arguments. The auto-discovery key is used once and is never written to disk.
@@ -62,7 +62,7 @@ Wants=network-online.target
 Type=oneshot
 UMask=0077
 WorkingDirectory=/opt/yunshao-route
-ExecStart=/usr/bin/python3 /opt/yunshao-route/detect_routes.py --nexttrace /opt/yunshao-route/nexttrace --agent-config /opt/yunshao-agent/config.json --remark-prefix-file /opt/yunshao-route/remark-prefix.txt --output-dir /opt/yunshao-route/results
+ExecStart=/usr/bin/python3 /opt/yunshao-route/detect_routes.py --nexttrace /opt/yunshao-route/nexttrace --agent-config /opt/yunshao-agent/config.json --output-dir /opt/yunshao-route/results
 TimeoutStartSec=600
 NoNewPrivileges=true
 PrivateTmp=true
@@ -70,17 +70,27 @@ ProtectHome=true
 ProtectSystem=strict
 ReadWritePaths=/opt/yunshao-route/results
 """
-ROUTE_TIMER = """[Unit]
-Description=YunShao daily route refresh
+ROUTE_WORKER_UNIT = """[Unit]
+Description=YunShao panel-managed NextTrace route worker
+After=network-online.target yunshao-agent.service
+Wants=network-online.target
 
-[Timer]
-OnCalendar=*-*-* 20:30:00 UTC
-RandomizedDelaySec=15m
-Persistent=true
-Unit=yunshao-route.service
+[Service]
+Type=simple
+UMask=0077
+WorkingDirectory=/opt/yunshao-route
+ExecStart=/usr/bin/python3 /opt/yunshao-route/route_worker.py --nexttrace /opt/yunshao-route/nexttrace --agent-config /opt/yunshao-agent/config.json --state-dir /opt/yunshao-route/state
+Restart=on-failure
+RestartSec=15
+TimeoutStopSec=15
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/opt/yunshao-route/state
 
 [Install]
-WantedBy=timers.target
+WantedBy=multi-user.target
 """
 
 
@@ -108,7 +118,8 @@ def validate_secret(value: str, label: str, min_length: int = 1) -> str:
     return value
 
 
-def read_existing_config(path: Path, endpoint: str) -> dict[str, Any] | None:
+def read_existing_config(path: Path, endpoint: str,
+                         fallback_endpoint: str = "") -> dict[str, Any] | None:
     if path.parent.is_symlink() or (path.parent.exists() and not path.parent.is_dir()):
         raise ValueError("Refusing to read the agent config through an unexpected parent path.")
     if path.is_symlink():
@@ -125,7 +136,7 @@ def read_existing_config(path: Path, endpoint: str) -> dict[str, Any] | None:
         validate_secret(config["token"], "node token")
     except (OSError, ValueError, TypeError, KeyError) as error:
         raise ValueError("Existing agent config is invalid; it was left unchanged.") from error
-    if saved_endpoint != endpoint:
+    if saved_endpoint not in (endpoint, fallback_endpoint):
         raise ValueError("Existing agent belongs to another endpoint; no changes were made.")
     return config
 
@@ -206,20 +217,67 @@ def request_json(endpoint: str, path: str, body: dict[str, Any] | None = None,
 
 
 def choose_family(endpoint: str, runner: Any = subprocess.run) -> str:
-    for family in ("--ipv6", ""):
-        command = ["curl", "--silent", "--show-error", "--fail", "--output", "/dev/null",
+    failures = []
+    curl_reasons = {
+        5: "proxy DNS resolution failed",
+        6: "DNS resolution failed or no address exists for this IP version",
+        7: "connection failed; check this IP version's route, panel port and firewall",
+        28: "connection or response timed out",
+        35: "TLS handshake failed",
+        51: "TLS certificate or hostname verification failed",
+        52: "the server returned an empty response",
+        56: "the connection was interrupted while receiving data",
+        58: "the local TLS certificate could not be used",
+        60: "TLS certificate verification failed; check the certificate chain and system clock",
+        77: "the local CA certificate bundle could not be read",
+    }
+    for family in ("--ipv6", "--ipv4"):
+        label = "IPv6" if family == "--ipv6" else "IPv4"
+        command = ["curl", "--silent", "--show-error", "--output", "/dev/null",
                    "--connect-timeout", "5", "--max-time", "10", "--max-redirs", "0",
-                   "--proto", "=http,https"]
-        if family:
-            command.append(family)
-        command.append(endpoint + "/ping")
+                   "--proto", "=http,https", "--write-out", "%{http_code}",
+                   family, endpoint + "/ping"]
         try:
-            response = runner(command, capture_output=True, text=True, timeout=12, check=False)
-            if response.returncode == 0:
+            response = runner(command, capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", timeout=12, check=False)
+            raw_status = response.stdout.strip()
+            status = raw_status if len(raw_status) == 3 and raw_status.isascii() and raw_status.isdigit() else "n/a"
+            if response.returncode == 0 and status != "n/a" and 200 <= int(status) < 300:
                 return family
-        except (OSError, subprocess.TimeoutExpired):
-            pass
-    raise ValueError("The VPS cannot reach the panel. Check DNS, IPv4/IPv6 and HTTPS before installing.")
+            if response.returncode:
+                reason = curl_reasons.get(response.returncode, "curl could not complete the request")
+            elif status == "n/a" or status == "000":
+                reason = "no valid HTTP status was received"
+            elif 300 <= int(status) < 400:
+                reason = "the panel redirected /ping; use the final panel homepage URL"
+            else:
+                reason = "the panel rejected /ping or returned an HTTP error"
+            failures.append(f"{label}: curl exit={response.returncode}, HTTP={status}; {reason}")
+        except subprocess.TimeoutExpired:
+            failures.append(f"{label}: curl exit=n/a, HTTP=n/a; the reachability check exceeded 12 seconds")
+        except OSError:
+            failures.append(f"{label}: curl exit=n/a, HTTP=n/a; curl could not be started or its result could not be read")
+    # Never include raw curl stderr: it can expose proxy URLs or other local details.
+    raise ValueError("The VPS cannot reach the panel. " + " | ".join(failures) +
+                     ". Check DNS, IPv4/IPv6 and HTTPS before installing.")
+
+
+def choose_endpoint(endpoint: str, fallback_endpoint: str = "") -> tuple[str, str]:
+    """Choose a reachable entry point before making any registration request."""
+    try:
+        return endpoint, choose_family(endpoint)
+    except ValueError as primary_error:
+        if not fallback_endpoint or fallback_endpoint == endpoint:
+            raise
+        # Only the harmless GET preflight may fall back. Registration itself is
+        # non-idempotent and must never be retried against another entry point.
+        try:
+            family = choose_family(fallback_endpoint)
+        except ValueError as fallback_error:
+            raise ValueError("Neither panel entry point is reachable. Primary: " +
+                             str(primary_error) + " Fallback: " + str(fallback_error)) from None
+        print("The primary panel entry point is unreachable; using the fallback for this new installation.")
+        return fallback_endpoint, family
 
 
 def run_systemctl(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -287,21 +345,22 @@ def preflight_file(path: Path) -> None:
         raise ValueError(f"Refusing an unexpected file path at {path}.")
 
 
-def check_install(endpoint: str) -> int:
-    config = read_existing_config(AGENT_ROOT / "config.json", endpoint)
+def check_install(endpoint: str, fallback_endpoint: str = "") -> int:
+    config = read_existing_config(AGENT_ROOT / "config.json", endpoint, fallback_endpoint)
     if config is None:
         print("No YunShao agent config is installed.")
         return 1
     agent = run_systemctl("is-active", "yunshao-agent.service", check=False).stdout.strip()
-    timer = run_systemctl("is-active", "yunshao-route.timer", check=False).stdout.strip()
+    worker = run_systemctl("is-active", "yunshao-route-worker.service", check=False).stdout.strip()
     print("Existing config belongs to the requested endpoint; node token is present.")
-    print(f"Agent: {agent or 'unknown'}; route timer: {timer or 'unknown'}.")
-    return 0 if agent == "active" else 1
+    print(f"Agent: {agent or 'unknown'}; route worker: {worker or 'unknown'}.")
+    return 0 if agent == "active" and worker == "active" else 1
 
 
-def install(endpoint: str, key: str, token: str, name: str, source_dir: Path) -> int:
+def install(endpoint: str, key: str, token: str, name: str, source_dir: Path,
+            fallback_endpoint: str = "") -> int:
     config_path = AGENT_ROOT / "config.json"
-    existing = read_existing_config(config_path, endpoint)
+    existing = read_existing_config(config_path, endpoint, fallback_endpoint)
     # Only a successful fresh registration proves that the server-side remark
     # starts empty. A manually supplied token can belong to an existing node.
     new_node = existing is None and not token
@@ -316,6 +375,7 @@ def install(endpoint: str, key: str, token: str, name: str, source_dir: Path) ->
             raise ValueError("An unrecognized agent directory already exists without a valid config.")
     validate_existing_unit("yunshao-agent.service", "ExecStart=/opt/yunshao-agent/komari-agent --config /opt/yunshao-agent/config.json")
     validate_existing_unit("yunshao-route.service", "ExecStart=/usr/bin/python3 /opt/yunshao-route/detect_routes.py")
+    validate_existing_unit("yunshao-route-worker.service", "ExecStart=/usr/bin/python3 /opt/yunshao-route/route_worker.py")
     other_agent_unit = run_systemctl("show", "komari-agent.service", "--property=FragmentPath",
                                      "--value", check=False).stdout.strip()
     if other_agent_unit:
@@ -327,21 +387,29 @@ def install(endpoint: str, key: str, token: str, name: str, source_dir: Path) ->
         raise ValueError("Refusing a symlinked route timer unit.")
     if timer_path.exists() and "Unit=yunshao-route.service" not in timer_path.read_text(encoding="utf-8"):
         raise ValueError("An unrelated route timer already exists; it was left unchanged.")
-    for directory in (AGENT_ROOT, ROUTE_ROOT, ROUTE_ROOT / "results"):
+    for directory in (AGENT_ROOT, ROUTE_ROOT, ROUTE_ROOT / "results", ROUTE_ROOT / "state"):
         preflight_directory(directory)
     for path in (AGENT_ROOT / ".yunshao-install", AGENT_ROOT / "komari-agent",
                  ROUTE_ROOT / "nexttrace", ROUTE_ROOT / "detect_routes.py",
+                 ROUTE_ROOT / "route_worker.py",
                  ROUTE_ROOT / "remark-prefix.txt", UNIT_ROOT / "yunshao-agent.service",
-                 UNIT_ROOT / "yunshao-route.service"):
+                 UNIT_ROOT / "yunshao-route.service", UNIT_ROOT / "yunshao-route-worker.service"):
         preflight_file(path)
     machine = platform.machine().lower()
     arch = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}.get(machine)
     if arch is None:
         raise ValueError("This installer supports Linux amd64 and arm64 only.")
     collector = source_dir / "detect_routes.py"
-    if not collector.is_file():
+    worker = source_dir / "route_worker.py"
+    if not collector.is_file() or not worker.is_file():
         raise ValueError("The installer source bundle is incomplete.")
-    family = choose_family(endpoint)
+    if existing is not None:
+        # A saved identity remains bound to its original entry point. Do not
+        # migrate it or register again when another candidate is reachable.
+        endpoint = normalize_endpoint(existing["endpoint"], allow_http=True)
+        family = choose_family(endpoint)
+    else:
+        endpoint, family = choose_endpoint(endpoint, fallback_endpoint)
     # Complete downloads before creating a new node. Config is persisted as soon
     # as registration succeeds, so later local failures cannot cause duplicates.
     with tempfile.TemporaryDirectory(prefix="yunshao-download-") as temporary:
@@ -379,45 +447,40 @@ def install(endpoint: str, key: str, token: str, name: str, source_dir: Path) ->
         atomic_write(AGENT_ROOT / "komari-agent", agent_binary.read_bytes(), 0o700)
         safe_directory(ROUTE_ROOT)
         safe_directory(ROUTE_ROOT / "results")
+        safe_directory(ROUTE_ROOT / "state")
         atomic_write(ROUTE_ROOT / "nexttrace", trace_binary.read_bytes(), 0o700)
         atomic_write(ROUTE_ROOT / "detect_routes.py", collector.read_bytes(), 0o700)
+        atomic_write(ROUTE_ROOT / "route_worker.py", worker.read_bytes(), 0o700)
         prefix_path = ROUTE_ROOT / "remark-prefix.txt"
-        route_ready = prefix_path.exists()
-        if not route_ready and not new_node:
-            # A legacy/manual node may have public remarks we cannot read using
-            # its node token. Never erase them by guessing an empty prefix.
-            print("Existing node without a saved remark prefix: metrics will run; route upload is paused.")
-            print("Save other public remarks in /opt/yunshao-route/remark-prefix.txt, then enable the route timer.")
-        elif not route_ready:
+        if not prefix_path.exists() and new_node:
             atomic_write(prefix_path, "", 0o600)
-            route_ready = True
         if prefix_path.exists():
             if prefix_path.is_symlink():
                 raise ValueError("Refusing a symlink for the route remark prefix.")
             prefix_path.chmod(0o600)
         atomic_write(UNIT_ROOT / "yunshao-agent.service", AGENT_UNIT, 0o644)
         atomic_write(UNIT_ROOT / "yunshao-route.service", ROUTE_UNIT, 0o644)
-        atomic_write(timer_path, ROUTE_TIMER, 0o644)
+        atomic_write(UNIT_ROOT / "yunshao-route-worker.service", ROUTE_WORKER_UNIT, 0o644)
+        run_systemctl("disable", "--now", "yunshao-route.timer", check=False)
+        run_systemctl("stop", "yunshao-route.service", check=False)
         run_systemctl("daemon-reload")
         run_systemctl("enable", "--now", "yunshao-agent.service")
         run_systemctl("restart", "yunshao-agent.service")
         run_systemctl("is-active", "yunshao-agent.service")
-        if route_ready:
-            run_systemctl("enable", "--now", "yunshao-route.timer")
-            run_systemctl("start", "--no-block", "yunshao-route.service")
-        else:
-            run_systemctl("disable", "--now", "yunshao-route.timer")
-            run_systemctl("stop", "yunshao-route.service")
+        run_systemctl("enable", "yunshao-route-worker.service")
+        run_systemctl("restart", "yunshao-route-worker.service")
+        run_systemctl("is-active", "yunshao-route-worker.service")
     print("YUNSHAO_VPS_INSTALLED")
     print("Refresh the existing panel in YunShao. Metrics appear after the first agent report.")
-    if route_ready:
-        print("First route detection is running; daily refresh: 04:30-04:45 Asia/Shanghai.")
+    print("Route worker is ready; the panel dispatches manual checks and daily 08:00 Asia/Shanghai checks.")
     return 0
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--endpoint", required=True)
+    parser.add_argument("--fallback-endpoint", default="",
+                        help="Optional HTTPS panel entry point for a new host if the primary is unreachable")
     parser.add_argument("--name", default="")
     parser.add_argument("--allow-http", action="store_true")
     parser.add_argument("--check", action="store_true", help="Read config/service status without modifying or contacting the panel")
@@ -427,13 +490,15 @@ def main() -> int:
     token = os.environ.pop("YUNSHAO_INSTALL_NODE_TOKEN", "")
     try:
         endpoint = normalize_endpoint(arguments.endpoint, arguments.allow_http)
+        fallback_endpoint = (normalize_endpoint(arguments.fallback_endpoint)
+                             if arguments.fallback_endpoint else "")
         if platform.system() != "Linux" or os.geteuid() != 0:
             raise ValueError("Run this installer as root on Linux with systemd.")
         if not shutil.which("systemctl"):
             raise ValueError("This installer needs systemd.")
         if arguments.check:
-            return check_install(endpoint)
-        return install(endpoint, key, token, arguments.name, arguments.source_dir)
+            return check_install(endpoint, fallback_endpoint)
+        return install(endpoint, key, token, arguments.name, arguments.source_dir, fallback_endpoint)
     except (ValueError, OSError, subprocess.TimeoutExpired) as error:
         print("Install stopped: " + str(error), file=sys.stderr)
         return 1

@@ -16,6 +16,7 @@ from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -25,22 +26,24 @@ import sys
 import threading
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, parse_qs
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 import uuid
 
 import detect_routes as routes
+from route_jobs import RouteJobs, JobError
 
 
 RETURN_DIRECTION = "VPS → 中国大陆（回程）"
 FORWARD_DIRECTION = "中国大陆 → VPS（去程）"
 ROUTE_PATH = "/api/yunshao/routes"
 AGENT_PATH = "/api/clients/v2/rpc"
-MAX_REPORT_BODY = 32768
+MAX_REPORT_BODY = 256 * 1024
 MAX_AGENT_BODY = 2 * 1024 * 1024
-MAX_RPC_BODY = 4 * 1024 * 1024
-MAX_REMARK_BYTES = 65536
+MAX_RPC_BODY = 16 * 1024 * 1024
+MAX_REMARK_BYTES = 256 * 1024
 TARGETS = {carrier: target for _, carrier, target in routes.TARGETS}
+LEGACY_TARGETS = {"电信": "202.96.134.133", "联通": "210.21.196.6", "移动": "211.136.192.6"}
 NODE_ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
 
 
@@ -84,6 +87,52 @@ def plain_source(value: Any) -> str:
     return value.strip()
 
 
+def hop_text(value: Any) -> str:
+    if not isinstance(value, str) or len(value) > 120 or any(ord(c) < 32 or ord(c) == 127 for c in value):
+        raise InvalidReport("Invalid hop metadata.")
+    return value
+
+
+def normalize_hops(value: Any) -> list[dict[str, Any]]:
+    if not isinstance(value, list) or len(value) > 90:
+        raise InvalidReport("Invalid hop list.")
+    result = []
+    previous_ttl = 0
+    for hop in value:
+        if not isinstance(hop, dict) or set(hop) - {"ttl", "ip", "asn", "organization", "location", "hostname", "rtt_ms", "success"}:
+            raise InvalidReport("Invalid hop object.")
+        ttl = hop.get("ttl")
+        if type(ttl) is not int or not 1 <= ttl <= 64 or ttl < previous_ttl:
+            raise InvalidReport("Invalid hop order.")
+        previous_ttl = ttl
+        if type(hop.get("success")) is not bool:
+            raise InvalidReport("Invalid hop response.")
+        ip = hop.get("ip")
+        address = None
+        if ip is not None:
+            try:
+                address = ipaddress.ip_address(ip)
+            except (ValueError, TypeError) as error:
+                raise InvalidReport("Invalid hop address.") from error
+            if address.version != 4 or str(address) != ip:
+                raise InvalidReport("Invalid hop address.")
+        asn = hop.get("asn")
+        if asn is not None and (not isinstance(asn, str) or routes.normalized_asn(asn) != asn):
+            raise InvalidReport("Invalid hop ASN.")
+        # Private/responding hops remain visible but do not establish ASN evidence.
+        if not hop["success"] or address is None or not address.is_global:
+            asn = None
+        rtt = hop.get("rtt_ms")
+        if rtt is not None and (type(rtt) not in (int, float) or not math.isfinite(rtt) or not 0 <= rtt <= 600000):
+            raise InvalidReport("Invalid hop latency.")
+        result.append({"ttl": ttl, "ip": ip, "asn": asn,
+                       "organization": hop_text(hop.get("organization", "")),
+                       "location": hop_text(hop.get("location", "")),
+                       "hostname": hop_text(hop.get("hostname", "")),
+                       "rtt_ms": rtt, "success": hop["success"]})
+    return result
+
+
 def normalize_return_report(value: Any, now: datetime | None = None) -> dict[str, Any]:
     """Keep a small explicit schema and derive display names from ASN evidence."""
     if not isinstance(value, dict) or set(value) - {
@@ -103,29 +152,41 @@ def normalize_return_report(value: Any, now: datetime | None = None) -> dict[str
     carriers = set()
     for path in paths:
         if not isinstance(path, dict) or set(path) - {
-                "carrier", "target", "label", "evidence", "reached_target", "source"}:
+                "carrier", "target", "label", "evidence", "reached_target", "source", "hops", "error"}:
             raise InvalidReport("Invalid path object.")
         carrier = path.get("carrier")
         if not isinstance(carrier, str) or carrier not in TARGETS or carrier in carriers:
             raise InvalidReport("Invalid or duplicate carrier.")
-        if path.get("target") != TARGETS[carrier] or type(path.get("reached_target")) is not bool:
+        if path.get("target") not in {TARGETS[carrier], LEGACY_TARGETS[carrier]} or type(path.get("reached_target")) is not bool:
             raise InvalidReport("Invalid path destination or reachability.")
         carriers.add(carrier)
         evidence = path.get("evidence")
-        if not isinstance(evidence, list) or len(evidence) > 32:
+        if not isinstance(evidence, list) or len(evidence) > 90:
             raise InvalidReport("Invalid ASN evidence.")
         canonical = []
         for asn in evidence:
             if (not isinstance(asn, str) or not re.fullmatch(r"AS[1-9][0-9]{0,9}", asn)
-                    or routes.normalized_asn(asn) != asn or asn in canonical):
+                    or routes.normalized_asn(asn) != asn):
                 raise InvalidReport("Invalid ASN evidence.")
-            canonical.append(asn)
+            if not canonical or canonical[-1] != asn:
+                canonical.append(asn)
+        hops = normalize_hops(path["hops"]) if "hops" in path else None
+        if hops is not None:
+            canonical = []
+            for hop in hops:
+                if hop["asn"] and (not canonical or canonical[-1] != hop["asn"]):
+                    canonical.append(hop["asn"])
         # The uploaded label is never trusted, including old client names.
-        item = {"carrier": carrier, "target": TARGETS[carrier],
+        item = {"carrier": carrier, "target": path["target"],
                 "label": routes.route_label(canonical), "evidence": canonical,
                 "reached_target": path["reached_target"]}
         if "source" in path:
             item["source"] = plain_source(path["source"])
+        if hops is not None:
+            item["hops"] = hops
+            item["reached_target"] = any(h["success"] and h["ip"] == path["target"] for h in hops)
+        if "error" in path:
+            item["error"] = hop_text(path["error"])
         normalized.append(item)
     return {"schema": 1, "checked_at": iso_time(checked), "direction": RETURN_DIRECTION,
             "ip_version": "IPv4", "paths": normalized}
@@ -276,6 +337,36 @@ class KomariRPC:
     def relay(self, body: bytes) -> tuple[int, bytes]:
         return self.request(AGENT_PATH, body)
 
+    def caller(self, method: str, headers: Any) -> Any:
+        """Ask Komari to authorize the actual caller, never the hub's own key."""
+        if method not in {"common:getNodes", "admin:listClients"}:
+            raise Unauthorized("Unsupported permission check.")
+        request_id = "route-access-" + uuid.uuid4().hex
+        body = json.dumps({"jsonrpc": "2.0", "id": request_id, "method": method, "params": {}}).encode()
+        forwarded = {"Content-Type": "application/json", "Accept": "application/json"}
+        for name in ("Cookie", "Authorization"):
+            value = headers.get(name)
+            if value:
+                if len(value) > 8192 or any(ord(c) < 32 or ord(c) == 127 for c in value):
+                    raise Unauthorized("Invalid caller credentials.")
+                forwarded[name] = value
+        request = Request(self.endpoint + "/api/rpc2", data=body, headers=forwarded, method="POST")
+        try:
+            with self.opener.open(request, timeout=15) as response:
+                data = response.read(MAX_RPC_BODY + 1)
+                if len(data) > MAX_RPC_BODY or response.status != 200:
+                    raise Unauthorized("Panel access was rejected.")
+            envelope = json_object(data)
+            if (not isinstance(envelope, dict) or envelope.get("id") != request_id
+                    or "error" in envelope or "result" not in envelope):
+                raise Unauthorized("Panel access was rejected.")
+            return envelope["result"]
+        except HTTPError as error:
+            error.close()
+            raise Unauthorized("Panel access was rejected.") from error
+        except (OSError, HTTPException, URLError, InvalidReport) as error:
+            raise HubError("Cannot verify panel access.") from error
+
 
 def public_ipv4(value: Any) -> str | None:
     if not isinstance(value, str) or len(value) > 64:
@@ -342,7 +433,7 @@ class RouteHub:
     def __init__(self, rpc: Any, *, database: TokenDatabase | None = None,
                  nexttrace: str = "nexttrace", source: str = "国内面板",
                  cache: CheckedCache | None = None, clock: Any = utc_now,
-                 collector: Any = None):
+                 collector: Any = None, jobs: RouteJobs | None = None):
         self.rpc = rpc
         self.database = database
         self.nexttrace = nexttrace
@@ -353,6 +444,7 @@ class RouteHub:
         self.write_lock = threading.RLock()
         self.stop = threading.Event()
         self.forward_failures = 0
+        self.jobs = jobs or RouteJobs()
 
     def authenticate(self, token: Any, nodes: dict[str, dict[str, Any]] | None = None) -> str:
         token = valid_token(token)
@@ -379,13 +471,122 @@ class RouteHub:
         self.rpc.edit_remark(identifier, merged)
 
     def receive(self, body: Any) -> None:
-        if not isinstance(body, dict) or set(body) != {"token", "report"}:
+        if (not isinstance(body, dict) or not {"token", "report"}.issubset(body)
+                or set(body) - {"token", "report", "job_id"}):
             raise InvalidReport("Expected an agent token and a report.")
         report = normalize_return_report(body["report"], self.clock())
         with self.write_lock:
             nodes = self.rpc.nodes()
             identifier = self.authenticate(body["token"], nodes)
-            self._write_locked(identifier, report, forward=False, nodes=nodes)
+            if "job_id" in body:
+                with self.jobs.completing(body["job_id"], identifier, "return", self.clock(), report=report) as job:
+                    if job["status"] != "succeeded":
+                        self._write_locked(identifier, report, forward=False, nodes=nodes)
+            else:
+                self._write_locked(identifier, report, forward=False, nodes=nodes)
+
+    def poll(self, body: Any) -> dict[str, Any]:
+        if not isinstance(body, dict) or set(body) != {"token"}:
+            raise InvalidReport("Expected an agent identity.")
+        identifier = self.authenticate(body["token"])
+        job = self.jobs.claim("return", self.clock(), identifier)
+        return {"status": "success", "job": {"id": job["id"], "direction": "return"} if job else None}
+
+    def job_result(self, body: Any) -> None:
+        if (not isinstance(body, dict) or set(body) - {"token", "job_id", "error"}
+                or not {"token", "job_id"}.issubset(body)):
+            raise InvalidReport("Expected an agent identity and task.")
+        identifier = self.authenticate(body["token"])
+        # A caller's arbitrary diagnostic text may contain credentials: store a
+        # fixed public explanation rather than reflecting it into logs or the UI.
+        self.jobs.finish(body["job_id"], identifier, "return", self.clock(),
+                         error="采集未完成，请检查节点采集服务后重试。")
+
+    def manual(self, body: Any, headers: Any) -> list[dict[str, Any]]:
+        # This is a read-only administrator RPC with the incoming credentials.
+        # Successful hub-owned RPCs must never grant callers admin permission.
+        allowed = self.rpc.caller("admin:listClients", headers)
+        if not isinstance(allowed, list):
+            raise Unauthorized("Administrator access is required.")
+        if (not isinstance(body, dict) or set(body) - {"uuid", "all", "direction"}
+                or ("uuid" in body) == ("all" in body)
+                or ("all" in body and body["all"] is not True)):
+            raise InvalidReport("Choose a node or all nodes.")
+        direction = body.get("direction", "both")
+        if direction not in {"both", "forward", "return"}:
+            raise InvalidReport("Invalid route direction.")
+        nodes = self.rpc.nodes()
+        if "uuid" in body:
+            identifier = body["uuid"]
+            if not isinstance(identifier, str) or not NODE_ID.fullmatch(identifier) or identifier not in nodes:
+                raise InvalidReport("Unknown node.")
+            nodes = {identifier: nodes[identifier]}
+        directions = ("forward", "return") if direction == "both" else (direction,)
+        return self.jobs.enqueue(nodes, directions, self.clock())
+
+    def status(self, headers: Any, identifier: str | None) -> dict[str, Any]:
+        visible = self.rpc.caller("common:getNodes", headers)
+        if not isinstance(visible, dict):
+            raise Unauthorized("Panel access is required.")
+        if identifier is not None and (not NODE_ID.fullmatch(identifier) or identifier not in visible):
+            raise Unauthorized("The node is not visible.")
+        can_run = False
+        try:
+            can_run = isinstance(self.rpc.caller("admin:listClients", headers), list)
+        except Unauthorized:
+            pass
+        result = self.jobs.status(self.clock(), set(visible), identifier)
+        result.update({"status": "success", "can_run": can_run})
+        return result
+
+    def process_forward_job(self) -> bool:
+        job = self.jobs.claim("forward", self.clock())
+        if job is None:
+            return False
+        identifier = job["uuid"]
+        try:
+            node = self.rpc.nodes().get(identifier)
+            target = public_ipv4(node.get("ipv4")) if isinstance(node, dict) else None
+            if target is None:
+                raise JobError("节点缺少可探测的公网 IPv4。")
+            path, _, _ = self.collector(self.nexttrace, "国内", target, timeout=150)
+            path["source"] = self.source
+            report = {"schema": 1, "checked_at": iso_time(self.clock()),
+                      "direction": FORWARD_DIRECTION, "ip_version": "IPv4", "paths": [path]}
+            with self.write_lock:
+                latest = self.rpc.nodes()
+                current = latest.get(identifier)
+                if not isinstance(current, dict) or public_ipv4(current.get("ipv4")) != target:
+                    raise JobError("节点地址已变更，请重新检测。")
+                with self.jobs.completing(job["id"], identifier, "forward", self.clock(), report=report) as current_job:
+                    if current_job["status"] != "succeeded":
+                        self._write_locked(identifier, report, forward=True, nodes=latest)
+        except JobError as error:
+            self.jobs.finish(job["id"], identifier, "forward", self.clock(), error=str(error))
+        except Exception:
+            self.jobs.finish(job["id"], identifier, "forward", self.clock(),
+                             error="去程采集或保存失败，请重新检测。")
+        return True
+
+    def scheduler_loop(self) -> None:
+        while not self.stop.is_set():
+            try:
+                if self.jobs.daily_due(self.clock()):
+                    self.jobs.daily(self.rpc.nodes(), self.clock())
+            except (HubError, JobError, OSError, sqlite3.Error):
+                print("The route schedule could not be updated; it will be retried.", file=sys.stderr)
+            # At most a few seconds of dispatch delay at 08:00. The Beijing
+            # calendar and run marker are independent of the VPS system timezone.
+            self.stop.wait(5)
+
+    def jobs_loop(self) -> None:
+        while not self.stop.is_set():
+            try:
+                if self.process_forward_job():
+                    continue
+            except (HubError, JobError, OSError, sqlite3.Error):
+                print("A route job could not be processed; it will be retried.", file=sys.stderr)
+            self.stop.wait(2)
 
     def relay_agent(self, raw: bytes) -> tuple[int, bytes]:
         body = json_object(raw)
@@ -499,15 +700,50 @@ class RouteHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         if self.path == "/health":
-            self.respond(200, {"status": "ok"})
-        else:
-            self.respond(404, {"status": "error", "message": "Unknown endpoint."})
-
-    def do_POST(self) -> None:
-        if self.path not in {ROUTE_PATH, AGENT_PATH}:
+            self.respond(200, {"status": "ok", "version": "1.3.0"})
+            return
+        parts = urlsplit(self.path)
+        if parts.path != ROUTE_PATH + "/status":
             self.respond(404, {"status": "error", "message": "Unknown endpoint."})
             return
-        limit = MAX_REPORT_BODY if self.path == ROUTE_PATH else MAX_AGENT_BODY
+        try:
+            params = parse_qs(parts.query, keep_blank_values=True, max_num_fields=2)
+            if set(params) - {"uuid"} or ("uuid" in params and len(params["uuid"]) != 1):
+                raise InvalidReport("Invalid status request.")
+            identifier = params.get("uuid", [None])[0]
+            if identifier is not None and (not isinstance(identifier, str) or len(identifier) > 128):
+                raise InvalidReport("Invalid node.")
+            self.respond(200, self.server.hub.status(self.headers, identifier))
+        except Unauthorized:
+            self.respond(401, {"status": "error", "message": "请登录面板后查看检测状态。"})
+        except (InvalidReport, ValueError):
+            self.respond(400, {"status": "error", "message": "无效状态查询。"})
+        except (HubError, OSError, sqlite3.Error):
+            self.respond(502, {"status": "error", "message": "暂时无法读取检测状态。"})
+
+    def same_origin(self) -> bool:
+        # Native API clients use Bearer and have no ambient browser cookies.
+        # Browser POSTs must originate at this panel; prevent cross-site task
+        # creation using an administrator's existing login session.
+        site = self.headers.get("Sec-Fetch-Site", "")
+        if site and site not in {"same-origin", "none"}:
+            return False
+        origin = self.headers.get("Origin")
+        if origin:
+            parts = urlsplit(origin)
+            return (parts.scheme in {"http", "https"} and parts.netloc == self.headers.get("Host")
+                    and parts.path in {"", "/"} and not parts.query and not parts.fragment)
+        return bool(self.headers.get("Authorization")) or site == "same-origin"
+
+    def do_POST(self) -> None:
+        if self.path not in {ROUTE_PATH, AGENT_PATH, ROUTE_PATH + "/poll",
+                             ROUTE_PATH + "/run", ROUTE_PATH + "/job-result"}:
+            self.respond(404, {"status": "error", "message": "Unknown endpoint."})
+            return
+        limit = MAX_AGENT_BODY if self.path == AGENT_PATH else MAX_REPORT_BODY if self.path == ROUTE_PATH else 8192
+        if self.path == ROUTE_PATH + "/run" and not self.same_origin():
+            self.respond(403, {"status": "error", "message": "请从面板内发起检测。"})
+            return
         if self.headers.get("Transfer-Encoding") or len(self.headers.get_all("Content-Length", [])) != 1:
             self.respond(411, {"status": "error", "message": "A content length is required."})
             return
@@ -529,14 +765,24 @@ class RouteHandler(BaseHTTPRequestHandler):
             if self.path == AGENT_PATH:
                 code, payload = self.server.hub.relay_agent(raw)
                 self.respond(code, payload)
-            else:
+            elif self.path == ROUTE_PATH:
                 self.server.hub.receive(json_object(raw))
                 self.respond(200, {"status": "success"})
+            elif self.path == ROUTE_PATH + "/poll":
+                self.respond(200, self.server.hub.poll(json_object(raw)))
+            elif self.path == ROUTE_PATH + "/job-result":
+                self.server.hub.job_result(json_object(raw))
+                self.respond(200, {"status": "success"})
+            else:
+                jobs = self.server.hub.manual(json_object(raw), self.headers)
+                self.respond(202, {"status": "success", "jobs": jobs})
         except Unauthorized:
-            self.respond(401, {"status": "error", "message": "Invalid agent identity."})
+            self.respond(401, {"status": "error", "message": "需要有效身份；手动检测请使用管理员登录。"})
+        except JobError:
+            self.respond(409, {"status": "error", "message": "任务已失效，请重新检测。"})
         except InvalidReport:
             self.respond(400, {"status": "error", "message": "Invalid route report or JSON body."})
-        except (HubError, OSError, ValueError, TypeError):
+        except (HubError, OSError, ValueError, TypeError, sqlite3.Error):
             self.respond(502, {"status": "error", "message": "The route update could not be completed."})
 
 
@@ -548,6 +794,7 @@ def main() -> int:
     parser.add_argument("--nexttrace", required=True, help="Official NextTrace executable")
     parser.add_argument("--source", default="国内面板", help="Actual location/name of this forward measurement source")
     parser.add_argument("--cache", type=Path, default=Path("/var/lib/yunshao-route-hub/checked.json"))
+    parser.add_argument("--jobs", type=Path, default=Path("/var/lib/yunshao-route-hub/jobs.db"))
     parser.add_argument("--port", type=int, default=25776)
     parser.add_argument("--once", action="store_true", help="Measure forward paths once and exit; respects the daily cache")
     parser.add_argument("--force", action="store_true", help="With --once, remeasure even if the daily cache is current")
@@ -559,7 +806,8 @@ def main() -> int:
     try:
         rpc = KomariRPC(arguments.endpoint, arguments.credentials)
         hub = RouteHub(rpc, database=TokenDatabase(arguments.database) if arguments.database else None,
-                       nexttrace=arguments.nexttrace, source=arguments.source, cache=CheckedCache(arguments.cache))
+                       nexttrace=arguments.nexttrace, source=arguments.source, cache=CheckedCache(arguments.cache),
+                       jobs=RouteJobs(arguments.jobs))
         if arguments.once:
             hub.collect_forward(force=arguments.force)
             return 1 if hub.forward_failures else 0
@@ -567,8 +815,8 @@ def main() -> int:
     except (HubError, OSError, ValueError):
         print("Cannot initialize the route hub. Check local paths and permissions.", file=sys.stderr)
         return 1
-    worker = threading.Thread(target=hub.forward_loop, daemon=True, name="forward-routes")
-    worker.start()
+    for name, target in (("route-scheduler", hub.scheduler_loop), ("forward-routes", hub.jobs_loop)):
+        threading.Thread(target=target, daemon=True, name=name).start()
     try:
         server.serve_forever(poll_interval=0.5)
     except KeyboardInterrupt:

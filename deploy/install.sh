@@ -3,10 +3,11 @@
 set -euo pipefail
 umask 077
 
-TASK_SOURCE_REF='agent-v1.1.0'
+TASK_SOURCE_REF='route-web-v1.3.0'
 TASK_SOURCE_URL="https://raw.githubusercontent.com/ggb15075/server-monitor-ios/${TASK_SOURCE_REF}"
-TASK_ENROLL_SHA256='0a3fafe53fa7ec6c23afc11b1c3e880149029759363527bd7386c7fc7b5ae1cc'
-TASK_ROUTES_SHA256='a66aadf1434a7678599594ce949b64c795e013c1f23037b850cd1ff3995bbc2d'
+TASK_ENROLL_SHA256='0fd00aa7aa7c9d12b6119ac0c3ec680293ef783ae2c003ff1cdf1e189579b5a6'
+TASK_ROUTES_SHA256='32fc6c3542973af818fdd0d9350624fa2f7ad1de02754a3ba5ea4dadac79cba0'
+TASK_WORKER_SHA256='c5071c04734d8a1c2ac42c94967d1f70ddd3882bff7131d86388b4e0e68851fb'
 TASK_ENDPOINT=''
 TASK_NAME=''
 TASK_KEY=''
@@ -71,7 +72,7 @@ fi
 # Process-substitution and standalone downloads use the fixed published version.
 TASK_LOCAL_SOURCE=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." 2>/dev/null && pwd) || TASK_LOCAL_SOURCE=''
 TASK_STAGE=''
-if [ -n "$TASK_LOCAL_SOURCE" ] && [ -f "$TASK_LOCAL_SOURCE/scripts/enroll_agent.py" ] && [ -f "$TASK_LOCAL_SOURCE/scripts/detect_routes.py" ]; then
+if [ -n "$TASK_LOCAL_SOURCE" ] && [ -f "$TASK_LOCAL_SOURCE/scripts/enroll_agent.py" ] && [ -f "$TASK_LOCAL_SOURCE/scripts/detect_routes.py" ] && [ -f "$TASK_LOCAL_SOURCE/scripts/route_worker.py" ]; then
   TASK_SCRIPTS="$TASK_LOCAL_SOURCE/scripts"
 else
   TASK_STAGE=$(mktemp -d /tmp/yunshao-bootstrap.XXXXXX)
@@ -81,8 +82,11 @@ else
     --proto '=https' --proto-redir '=https' "$TASK_SOURCE_URL/scripts/enroll_agent.py" -o "$TASK_SCRIPTS/enroll_agent.py"
   curl --fail --location --silent --show-error --connect-timeout 15 --max-time 60 \
     --proto '=https' --proto-redir '=https' "$TASK_SOURCE_URL/scripts/detect_routes.py" -o "$TASK_SCRIPTS/detect_routes.py"
+  curl --fail --location --silent --show-error --connect-timeout 15 --max-time 60 \
+    --proto '=https' --proto-redir '=https' "$TASK_SOURCE_URL/scripts/route_worker.py" -o "$TASK_SCRIPTS/route_worker.py"
   printf '%s  %s\n' "$TASK_ENROLL_SHA256" "$TASK_SCRIPTS/enroll_agent.py" | sha256sum --check
   printf '%s  %s\n' "$TASK_ROUTES_SHA256" "$TASK_SCRIPTS/detect_routes.py" | sha256sum --check
+  printf '%s  %s\n' "$TASK_WORKER_SHA256" "$TASK_SCRIPTS/route_worker.py" | sha256sum --check
 fi
 
 export YUNSHAO_INSTALL_AD_KEY="$TASK_KEY"

@@ -14,6 +14,7 @@ on:
       - 'deploy/install.sh'
       - 'scripts/enroll_agent.py'
       - 'scripts/detect_routes.py'
+      - 'scripts/route_worker.py'
       - 'scripts/tests/**'
       - '.github/workflows/vps-installer.yml'
   pull_request:
@@ -21,6 +22,7 @@ on:
       - 'deploy/install.sh'
       - 'scripts/enroll_agent.py'
       - 'scripts/detect_routes.py'
+      - 'scripts/route_worker.py'
       - 'scripts/tests/**'
       - '.github/workflows/vps-installer.yml'
 
@@ -76,7 +78,7 @@ jobs:
           if os.environ.get("YUNSHAO_PUBLISHED_INSTALLER", "").lower() == "true":
               published_stage = tempfile.TemporaryDirectory(prefix="yunshao-published-")
               published_script = Path(published_stage.name) / "install.sh"
-              with urllib.request.urlopen("https://raw.githubusercontent.com/ggb15075/server-monitor-ios/agent-v1.0.0/deploy/install.sh", timeout=30) as response:
+              with urllib.request.urlopen("https://raw.githubusercontent.com/ggb15075/server-monitor-ios/route-web-v1.3.0/deploy/install.sh", timeout=30) as response:
                   published_script.write_bytes(response.read())
               assert hashlib.sha256(published_script.read_bytes()).digest() == hashlib.sha256(installer_script.read_bytes()).digest()
               installer_script = published_script
@@ -210,14 +212,21 @@ jobs:
           assert len(tasks) == 3
           assert all(task["default_on"] and uuid in task["clients"] for task in tasks), (
               "Automatically registered node did not inherit default ping tasks")
-          for unit in ("yunshao-agent.service", "yunshao-route.timer"):
+          for unit in ("yunshao-agent.service", "yunshao-route-worker.service"):
               subprocess.run(["systemctl", "is-enabled", "--quiet", unit], check=True)
               subprocess.run(["systemctl", "is-active", "--quiet", unit], check=True)
           route_unit = subprocess.check_output(["systemctl", "cat", "yunshao-route.service"], text=True)
           assert "/opt/yunshao-agent/config.json" in route_unit
           assert "/opt/yunshao-route/detect_routes.py" in route_unit
-          timer_unit = subprocess.check_output(["systemctl", "cat", "yunshao-route.timer"], text=True)
-          assert "20:30:00 UTC" in timer_unit
+          worker_unit = subprocess.check_output(["systemctl", "cat", "yunshao-route-worker.service"], text=True)
+          assert "/opt/yunshao-route/route_worker.py" in worker_unit
+          assert "--state-dir /opt/yunshao-route/state" in worker_unit
+          assert Path("/opt/yunshao-route/route_worker.py").is_file()
+          # This backend intentionally has no route-hub extension. The worker
+          # must keep running through a rejected poll; it must not run a local
+          # timer or arbitrary task. Hub queue behavior is covered by unit tests.
+          assert subprocess.run(["systemctl", "is-active", "--quiet", "yunshao-route.timer"]).returncode != 0
+          assert subprocess.run(["systemctl", "is-enabled", "--quiet", "yunshao-route.timer"]).returncode != 0
 
           # Repeating the one-command install must reuse the same node identity.
           fingerprint = hashlib.sha256(config_bytes).digest()
@@ -239,7 +248,7 @@ jobs:
           wait_online(uuid)
           # A token supplied for a node whose local config is absent can still
           # have saved remarks. Reinstall metrics without erasing that text.
-          for unit in ("yunshao-route.timer", "yunshao-route.service", "yunshao-agent.service"):
+          for unit in ("yunshao-route-worker.service", "yunshao-route.service", "yunshao-agent.service"):
               subprocess.run(["systemctl", "stop", unit], check=True)
           original_token = config["token"]
           print("::add-mask::" + original_token, flush=True)
@@ -254,12 +263,13 @@ jobs:
           assert not prefix_path.exists(), "Existing remark was assumed to be empty"
           assert subprocess.run(["systemctl", "is-active", "--quiet", "yunshao-route.timer"]).returncode != 0
           assert subprocess.run(["systemctl", "is-enabled", "--quiet", "yunshao-route.timer"]).returncode != 0
+          subprocess.run(["systemctl", "is-active", "--quiet", "yunshao-route-worker.service"], check=True)
           wait_online(uuid)
           print("Verified real enrollment, default ping binding, live metrics, private config, "
-                "route timer, idempotent rerun, endpoint mismatch refusal, and saved remark protection.", flush=True)
+                "panel-managed route worker, idempotent rerun, endpoint mismatch refusal, and saved remark protection.", flush=True)
           PY
       - name: Stop temporary services
         if: always()
         run: |
-          sudo systemctl stop yunshao-route.timer yunshao-route.service yunshao-agent.service || true
+          sudo systemctl stop yunshao-route-worker.service yunshao-route.timer yunshao-route.service yunshao-agent.service || true
           docker rm -f yunshao-installer-test >/dev/null 2>&1 || true

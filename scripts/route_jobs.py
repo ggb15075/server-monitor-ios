@@ -1,0 +1,265 @@
+"""Persistent fixed-capability route jobs and a daily Beijing-time schedule.
+
+This database contains node IDs and measurement results, never node credentials.
+All queue transitions use SQLite transactions so repeated clicks and restarts
+cannot create concurrent jobs for the same node and direction.
+"""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
+import sqlite3
+import threading
+import uuid
+
+
+BEIJING = timezone(timedelta(hours=8), "Asia/Shanghai")
+ACTIVE = ("queued", "running")
+
+
+def stamp(now: datetime) -> str:
+    return now.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def schedule(now: datetime) -> dict:
+    local = now.astimezone(BEIJING)
+    upcoming = local.replace(hour=8, minute=0, second=0, microsecond=0)
+    if local >= upcoming:
+        upcoming += timedelta(days=1)
+    return {"timezone": "Asia/Shanghai", "daily_at": "08:00", "enabled": True,
+            "next_run_at": stamp(upcoming)}
+
+
+class JobError(ValueError):
+    pass
+
+
+class RouteJobs:
+    def __init__(self, path: Path | str = ":memory:"):
+        if str(path) != ":memory:":
+            path = Path(path)
+            path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.lock = threading.RLock()
+        self.db = sqlite3.connect(str(path), timeout=10, check_same_thread=False)
+        self.db.row_factory = sqlite3.Row
+        self.db.executescript("""
+            PRAGMA journal_mode=WAL;
+            CREATE TABLE IF NOT EXISTS route_jobs (
+                id TEXT PRIMARY KEY, uuid TEXT NOT NULL, direction TEXT NOT NULL,
+                status TEXT NOT NULL, trigger TEXT NOT NULL, created_at TEXT NOT NULL,
+                started_at TEXT, finished_at TEXT, error TEXT, target TEXT,
+                lease_until TEXT, report TEXT
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS route_active
+                ON route_jobs(uuid, direction) WHERE status IN ('queued', 'running');
+            CREATE INDEX IF NOT EXISTS route_created ON route_jobs(created_at);
+            CREATE TABLE IF NOT EXISTS route_schedule (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS route_workers (uuid TEXT PRIMARY KEY, last_seen TEXT NOT NULL);
+        """)
+        if str(path) != ":memory:":
+            path.chmod(0o600)
+
+    @contextmanager
+    def transaction(self):
+        with self.lock:
+            try:
+                self.db.execute("BEGIN IMMEDIATE")
+                yield self.db
+                self.db.commit()
+            except Exception:
+                self.db.rollback()
+                raise
+
+    @staticmethod
+    def public(row) -> dict:
+        return {key: row[key] for key in ("id", "uuid", "direction", "status", "trigger",
+                "created_at", "started_at", "finished_at", "error")}
+
+    def _expire(self, db, now: datetime) -> None:
+        db.execute("""UPDATE route_jobs SET status='failed', finished_at=?,
+            error='检测超时，请重新检测。', lease_until=NULL
+            WHERE status='running' AND lease_until < ?""", (stamp(now), stamp(now)))
+        db.execute("""UPDATE route_jobs SET status='failed', finished_at=?,
+            error='节点未领取任务，请检查采集服务后重试。'
+            WHERE status='queued' AND created_at < ?""", (stamp(now), stamp(now - timedelta(days=1))))
+        db.execute("DELETE FROM route_jobs WHERE status NOT IN ('queued','running') AND created_at < ?",
+                   (stamp(now - timedelta(days=90)),))
+
+    def _enqueue(self, db, nodes: dict, directions, now: datetime, trigger: str) -> list[dict]:
+        self._expire(db, now)
+        result = []
+        # Hard cap bounds storage and an accidental bulk request.
+        if len(nodes) > 1000:
+            raise JobError("一次最多检测 1000 台服务器。")
+        for identifier, node in nodes.items():
+            for direction in directions:
+                if direction not in {"forward", "return"}:
+                    raise JobError("未知检测方向。")
+                existing = db.execute("SELECT * FROM route_jobs WHERE uuid=? AND direction=? "
+                    "AND status IN ('queued','running')", (identifier, direction)).fetchone()
+                if existing:
+                    result.append(self.public(existing))
+                    continue
+                target = node.get("ipv4") if direction == "forward" else None
+                job_id = str(uuid.uuid4())
+                db.execute("INSERT INTO route_jobs(id,uuid,direction,status,trigger,created_at,target) "
+                    "VALUES(?,?,?,'queued',?,?,?)", (job_id, identifier, direction, trigger, stamp(now), target))
+                row = db.execute("SELECT * FROM route_jobs WHERE id=?", (job_id,)).fetchone()
+                result.append(self.public(row))
+        return result
+
+    def enqueue(self, nodes: dict, directions, now: datetime, trigger: str = "manual") -> list[dict]:
+        with self.transaction() as db:
+            return self._enqueue(db, nodes, directions, now, trigger)
+
+    def daily(self, nodes: dict, now: datetime) -> bool:
+        local = now.astimezone(BEIJING)
+        if local.hour < 8:
+            return False
+        day = local.date().isoformat()
+        with self.transaction() as db:
+            last = db.execute("SELECT value FROM route_schedule WHERE key='last_beijing_day'").fetchone()
+            if last and last[0] >= day:
+                return False
+            self._enqueue(db, nodes, ("forward", "return"), now, "automatic")
+            db.execute("INSERT OR REPLACE INTO route_schedule VALUES('last_beijing_day',?)", (day,))
+            return True
+
+    def daily_due(self, now: datetime) -> bool:
+        local = now.astimezone(BEIJING)
+        if local.hour < 8:
+            return False
+        with self.lock:
+            last = self.db.execute("SELECT value FROM route_schedule WHERE key='last_beijing_day'").fetchone()
+            return last is None or last[0] < local.date().isoformat()
+
+    def claim(self, direction: str, now: datetime, identifier: str | None = None) -> dict | None:
+        with self.transaction() as db:
+            self._expire(db, now)
+            if identifier is not None:
+                db.execute("INSERT OR REPLACE INTO route_workers VALUES(?,?)", (identifier, stamp(now)))
+            query = "SELECT * FROM route_jobs WHERE direction=? AND status='queued'"
+            params = [direction]
+            if identifier is not None:
+                query += " AND uuid=?"
+                params.append(identifier)
+                # Do not assign a second job to a busy worker.
+                running = db.execute("SELECT * FROM route_jobs WHERE uuid=? AND direction=? AND status='running'",
+                                     (identifier, direction)).fetchone()
+                if running:
+                    # A lost claim response must not strand the task. The node
+                    # worker holds a local process lock and polls serially, so
+                    # repeat polling resumes the same capability without
+                    # extending its original lease.
+                    return dict(running)
+            row = db.execute(query + " ORDER BY created_at,id LIMIT 1", params).fetchone()
+            if row is None:
+                return None
+            db.execute("UPDATE route_jobs SET status='running',started_at=?,lease_until=? WHERE id=?",
+                       (stamp(now), stamp(now + timedelta(minutes=15)), row["id"]))
+            return dict(db.execute("SELECT * FROM route_jobs WHERE id=?", (row["id"],)).fetchone())
+
+    def verify(self, job_id: str, identifier: str, direction: str, now: datetime) -> dict:
+        if not isinstance(job_id, str) or len(job_id) > 64:
+            raise JobError("无效检测任务。")
+        with self.transaction() as db:
+            self._expire(db, now)
+            row = db.execute("SELECT * FROM route_jobs WHERE id=? AND uuid=? AND direction=?",
+                             (job_id, identifier, direction)).fetchone()
+            result = dict(row) if row is not None else None
+        if result is None or result["status"] not in {"running", "succeeded"}:
+            raise JobError("任务已失效，请重新检测。")
+        return result
+
+    @contextmanager
+    def completing(self, job_id: str, identifier: str, direction: str, now: datetime,
+                   *, report: dict):
+        """Reserve a live submission across its external remark write.
+
+        Expiration is committed before rejecting an old capability. A valid
+        completion then holds the queue transaction until the remark write and
+        success transition finish, so a concurrent status poll cannot expire
+        the task between those operations. A failed write rolls back completion
+        and leaves the live task retryable.
+        """
+        document = json.dumps(report, ensure_ascii=False, separators=(",", ":"))
+        with self.lock:
+            current = self.verify(job_id, identifier, direction, now)
+            if current["status"] == "succeeded":
+                yield current
+                return
+            with self.transaction() as db:
+                row = db.execute("SELECT * FROM route_jobs WHERE id=? AND uuid=? AND direction=?",
+                                 (job_id, identifier, direction)).fetchone()
+                if (row is None or row["status"] != "running"
+                        or row["lease_until"] is None or row["lease_until"] < stamp(now)):
+                    raise JobError("任务已失效，请重新检测。")
+                yield dict(row)
+                db.execute("UPDATE route_jobs SET status='succeeded',finished_at=?,error=NULL,report=?,"
+                           "lease_until=NULL WHERE id=?", (stamp(now), document, job_id))
+
+    def finish(self, job_id: str, identifier: str, direction: str, now: datetime,
+               *, report: dict | None = None, error: str | None = None) -> None:
+        invalid = False
+        with self.transaction() as db:
+            self._expire(db, now)
+            row = db.execute("SELECT * FROM route_jobs WHERE id=? AND uuid=? AND direction=?",
+                             (job_id, identifier, direction)).fetchone()
+            if row is None or row["status"] != "running":
+                if row is not None and row["status"] == "succeeded" and report is not None:
+                    return
+                invalid = True
+            else:
+                db.execute("UPDATE route_jobs SET status=?,finished_at=?,error=?,report=?,lease_until=NULL WHERE id=?",
+                    ("failed" if error else "succeeded", stamp(now), error,
+                     json.dumps(report, ensure_ascii=False, separators=(",", ":")) if report else None, job_id))
+        if invalid:
+            raise JobError("任务已失效，请重新检测。")
+
+    def status(self, now: datetime, visible: set[str], identifier: str | None = None) -> dict:
+        with self.transaction() as db:
+            self._expire(db, now)
+            identifiers = sorted(visible & {identifier} if identifier is not None else visible)
+            if len(identifiers) > 1000:
+                raise JobError("一次最多查看 1000 台服务器。")
+            # Filter visibility in SQL before limiting. Keep every active task
+            # and the latest state for each node/direction, even with >30 nodes;
+            # recent completed events are an additional, separately bounded list.
+            columns = "id,uuid,direction,status,trigger,created_at,started_at,finished_at,error"
+            required = []
+            recent = []
+            history_limit = 20 if identifier is not None else 60
+            for offset in range(0, len(identifiers), 900):
+                chunk = identifiers[offset:offset + 900]
+                placeholders = ",".join("?" for _ in chunk)
+                required.extend(db.execute(f"""WITH ranked AS (
+                    SELECT {columns},rowid AS sequence,
+                    ROW_NUMBER() OVER (PARTITION BY uuid,direction ORDER BY created_at DESC,rowid DESC) AS position
+                    FROM route_jobs WHERE uuid IN ({placeholders})
+                ) SELECT {columns},sequence FROM ranked
+                  WHERE status IN ('queued','running') OR position=1""", chunk).fetchall())
+                recent.extend(db.execute(f"SELECT {columns},rowid AS sequence FROM route_jobs "
+                    f"WHERE uuid IN ({placeholders}) AND status NOT IN ('queued','running') "
+                    "ORDER BY created_at DESC,rowid DESC LIMIT ?", [*chunk, history_limit]).fetchall())
+            order = lambda row: (row["created_at"], row["sequence"])
+            recent.sort(key=order, reverse=True)
+            unique = {row["id"]: row for row in required}
+            unique.update({row["id"]: row for row in recent[:history_limit]})
+            selected = [self.public(row) for row in sorted(unique.values(), key=order, reverse=True)]
+            worker = db.execute("SELECT last_seen FROM route_workers WHERE uuid=?", (identifier,)).fetchone()
+            workers = {}
+            for offset in range(0, len(identifiers), 900):
+                chunk = identifiers[offset:offset + 900]
+                placeholders = ",".join("?" for _ in chunk)
+                for row in db.execute(f"SELECT uuid,last_seen FROM route_workers WHERE uuid IN ({placeholders})", chunk):
+                    workers[row["uuid"]] = {"last_seen": row["last_seen"]}
+            return {"schedule": schedule(now), "jobs": selected,
+                    "worker_last_seen": worker[0] if worker else None,
+                    "workers": workers}
+
+    def close(self):
+        with self.lock:
+            self.db.close()

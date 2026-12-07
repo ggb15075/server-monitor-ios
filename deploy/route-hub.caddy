@@ -1,6 +1,7 @@
 # Import inside the Komari site, before its fallback `handle` block.
 # Both endpoints stay on the same HTTPS origin as the existing Agent endpoint.
-handle /api/yunshao/routes {
+@yunshao_routes path /api/yunshao/routes /api/yunshao/routes/*
+handle @yunshao_routes {
     request_body {
         max_size 2MB
     }

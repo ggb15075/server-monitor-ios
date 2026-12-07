@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""Upgrade an existing YunShao Komari VPS panel with the route job manager.
+
+Run as root from a reviewed source tree. This script keeps a private backup,
+reuses existing local credentials, and never changes metric-agent settings.
+"""
+from datetime import datetime, timezone
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+
+
+def run(*args):
+    return subprocess.run(args, check=True, capture_output=True, text=True)
+
+
+def write(path, value, mode=0o600):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + '.route-update.tmp')
+    temporary.write_bytes(value if isinstance(value, bytes) else value.encode('utf8'))
+    temporary.chmod(mode)
+    temporary.replace(path)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--source-dir', type=Path, default=Path(__file__).resolve().parents[1])
+    args = parser.parse_args()
+    source = args.source_dir.resolve()
+    if os.geteuid() != 0:
+        parser.error('Run as root on the existing VPS panel.')
+    required = ['scripts/route_hub.py', 'scripts/route_jobs.py', 'scripts/detect_routes.py',
+                'scripts/route_worker.py', 'scripts/enroll_agent.py', 'assets/routes.js',
+                'assets/routes.css', 'deploy/route-hub.caddy', 'deploy/yunshao-route-hub.service',
+                'deploy/upgrade-route-worker.sh']
+    if any(not (source / name).is_file() for name in required):
+        parser.error('The reviewed source tree is incomplete.')
+    credentials = Path('/etc/yunshao-route-hub/credentials.json')
+    caddy = Path('/etc/caddy/Caddyfile')
+    if not credentials.is_file() or not caddy.is_file() or not Path('/opt/yunshao-route/nexttrace').is_file():
+        parser.error('The existing YunShao panel and NextTrace are required.')
+    for filename in ['route_hub.py', 'route_jobs.py', 'detect_routes.py', 'route_worker.py']:
+        compile((source/'scripts'/filename).read_text(encoding='utf8'), filename, 'exec')
+    run('bash', '-n', str(source/'deploy/upgrade-route-worker.sh'))
+    backup = Path('/var/backups/yunshao-routes') / datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ-web-v130')
+    backup.mkdir(parents=True, mode=0o700)
+    snapshots = [caddy, Path('/opt/yunshao-route-hub'), Path('/srv/yunshao-web/yunshao-routes'),
+                 Path('/etc/systemd/system/yunshao-route-hub.service')]
+    for path in snapshots:
+        if path.exists():
+            dest = backup / str(path).lstrip('/')
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if path.is_dir(): shutil.copytree(path, dest)
+            else: shutil.copy2(path, dest)
+    sys.path.insert(0, '/opt/yunshao-route-hub')
+    import route_hub as old_hub
+    rpc = old_hub.KomariRPC('http://127.0.0.1:25774', credentials)
+    write(backup/'nodes-before.json', json.dumps(rpc.nodes(), ensure_ascii=False))
+    with sqlite3.connect('file:/var/lib/yunshao-monitor/data/komari.db?mode=ro', uri=True) as db:
+        row = db.execute("SELECT value FROM configs WHERE key='custom_body'").fetchone()
+    custom = json.loads(row[0]) if row else ''
+    if not isinstance(custom, str): raise ValueError('Invalid existing custom_body')
+    write(backup/'custom-body-before.json', json.dumps(custom, ensure_ascii=False))
+    for name in ['route_hub.py', 'route_jobs.py', 'detect_routes.py']:
+        write(Path('/opt/yunshao-route-hub')/name, (source/'scripts'/name).read_bytes(), 0o700)
+    web = Path('/srv/yunshao-web/yunshao-routes')
+    web.mkdir(parents=True, exist_ok=True, mode=0o755)
+    for name in ['routes.js', 'routes.css']:
+        write(web/name, (source/'assets'/name).read_bytes(), 0o644)
+    # Public assets contain code and pinned checksums only, never registration
+    # keys or the hub's administrator identity.
+    worker_script = (source/'deploy/upgrade-route-worker.sh').read_text(encoding='utf8')
+    worker_script = worker_script.replace('__YUNSHAO_ASSET_BASE__', '/yunshao-routes/worker-v130')
+    write(web/'upgrade-route-worker.sh', worker_script, 0o644)
+    bundle = web/'worker-v130'
+    bundle.mkdir(exist_ok=True, mode=0o755)
+    for name in ['detect_routes.py', 'route_worker.py', 'enroll_agent.py']:
+        write(bundle/name, (source/'scripts'/name).read_bytes(), 0o644)
+    old = caddy.read_text(encoding='utf8')
+    if 'handle /api/yunshao/routes {' in old:
+        updated = old.replace('handle /api/yunshao/routes {',
+            '@yunshao_routes path /api/yunshao/routes /api/yunshao/routes/*\n    handle @yunshao_routes {', 1)
+    elif 'handle @yunshao_routes {' in old:
+        updated = old
+    else:
+        raise ValueError('Unrecognized existing Caddy route-hub configuration')
+    write(caddy, updated, 0o644)
+    try:
+        run('caddy', 'validate', '--config', str(caddy), '--adapter', 'caddyfile')
+    except Exception:
+        shutil.copy2(backup/'etc/caddy/Caddyfile', caddy)
+        raise
+    write(Path('/etc/systemd/system/yunshao-route-hub.service'),
+          (source/'deploy/yunshao-route-hub.service').read_bytes(), 0o644)
+    run('systemctl', 'daemon-reload')
+    run('systemctl', 'restart', 'yunshao-route-hub.service')
+    run('systemctl', 'reload', 'caddy')
+    fragment = ('<!-- yunshao-route-ui-v130 -->\n'
+                '<link rel="stylesheet" href="/yunshao-routes/routes.css?v=1.3.0">\n'
+                '<script defer src="/yunshao-routes/routes.js?v=1.3.0"></script>\n'
+                '<!-- /yunshao-route-ui-v130 -->')
+    custom = re.sub(r'<!-- yunshao-route-ui-v\d+ -->.*?<!-- /yunshao-route-ui-v\d+ -->',
+                    '', custom, flags=re.S).rstrip() + '\n' + fragment
+    rpc.call('admin:editSettings', {'custom_body': custom})
+    # The panel can also be monitored as a node. Updating its worker uses the
+    # same fixed upgrade script and does not restart the metric agent.
+    run('bash', str(source/'deploy/upgrade-route-worker.sh'), '--source-dir', str(source))
+    print('Route web manager installed. Private rollback backup:', backup)
+    print('Schedule: daily 08:00 Asia/Shanghai; manual jobs use the same queue.')
+    print('Other VPS nodes need the one-time route-worker upgrade if not already connected.')
+
+
+if __name__ == '__main__':
+    main()

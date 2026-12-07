@@ -1,6 +1,6 @@
 # 云哨 · Server Monitor for iOS
 
-1.2.0 线路显示：网页与 App 分别展示去程、回程，按实测 ASN 显示线路名称。包含 CN2（GT / GIA）、CTGNet / CTG、CUG、CUII（A 网）、CMIN2 / CMI2、CMI、ChinaNet、China169。去程由国内面板单测点实际发起，回程保留各 VPS 的三网目标检测；详见[去程与回程线路](docs/ROUTES.md)。
+网页线路管理 1.3.0：NextTrace 在实际测点执行，面板统一下发手动任务、每天北京时间 08:00 自动任务，并展示每跳 IP、ASN、机构、地区与延迟。首页支持全体检测，节点卡片和详情支持单台检测与逐跳展开。App 维持 1.2.0，本次先升级网页与路由采集服务。详见[去程与回程线路](docs/ROUTES.md)。
 
 <p align="center"><img src="assets/logo.svg" width="132" alt="云哨图标" /></p>
 

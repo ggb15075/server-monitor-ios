@@ -1,0 +1,40 @@
+name: Verify route web manager
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'scripts/**'
+      - 'assets/routes.*'
+      - 'deploy/**route*'
+      - '.github/workflows/route-web.yml'
+  pull_request:
+    paths:
+      - 'scripts/**'
+      - 'assets/routes.*'
+      - 'deploy/**route*'
+      - '.github/workflows/route-web.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  route-manager:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Test collector, identity, queue, schedule and HTTP contracts
+        run: python3 -m unittest discover -s scripts/tests -v
+      - name: Test route rendering and manual controls
+        run: node --test scripts/tests/routes_web.test.mjs
+      - name: Validate installers and deployment helper
+        run: |
+          bash -n deploy/install.sh
+          sh -n deploy/install-route-detector.sh
+          sh -n deploy/upgrade-route-worker.sh
+          python3 -m py_compile scripts/route_hub.py scripts/route_jobs.py scripts/route_worker.py deploy/update-route-web.py
