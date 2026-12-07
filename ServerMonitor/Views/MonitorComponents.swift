@@ -243,10 +243,6 @@ struct ServerCard: View {
                     }
                 }
             }
-            VStack(spacing: 8) {
-                RouteDirectionPanel(direction: .forward, measurement: node.routeReport?.forward)
-                RouteDirectionPanel(direction: .returnRoute, measurement: node.routeReport?.returnRoute)
-            }
             Divider()
             VStack(spacing: 11) {
                 HStack(spacing: 15) {

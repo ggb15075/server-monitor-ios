@@ -5,7 +5,7 @@ struct NodeNetworkView: View {
     @EnvironmentObject private var store: MonitorStore
     @Environment(\.scenePhase) private var scenePhase
     let node: ServerNode
-    @State private var tab = 1
+    @State private var tab = 0
     @State private var routes: RouteStatusResponse?
     @State private var quality: IPQualityResponse?
     @State private var routeError: String?
