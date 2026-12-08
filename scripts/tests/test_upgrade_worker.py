@@ -91,7 +91,7 @@ class UpgradeWorkerTests(unittest.TestCase):
 
     def test_worker_start_failure_restores_original_files_modes_and_service_states(self):
         with tempfile.TemporaryDirectory() as directory:
-            source, root, units, config = self.fixture(Path(directory))
+            source, root, units, config = self.fixture(Path(directory).resolve())
             original = {path: (path.read_bytes(), stat.S_IMODE(path.stat().st_mode))
                         for path in [*root.glob("*.py"), *units.iterdir(), config, root / "nexttrace"]}
             states = {WORKER: {"enabled": "disabled", "active": True},
@@ -111,7 +111,7 @@ class UpgradeWorkerTests(unittest.TestCase):
 
     def test_rollback_removes_new_collector_when_previous_install_had_none(self):
         with tempfile.TemporaryDirectory() as directory:
-            source, root, units, config = self.fixture(Path(directory), native_exists=False)
+            source, root, units, config = self.fixture(Path(directory).resolve(), native_exists=False)
             systemd = FakeSystemd({WORKER: {"enabled": "enabled", "active": True},
                                   ROUTE: {"enabled": "disabled", "active": False},
                                   TIMER: {"enabled": "disabled", "active": False}}, fail_start=True)
@@ -124,7 +124,7 @@ class UpgradeWorkerTests(unittest.TestCase):
 
     def test_incomplete_bundle_stops_before_any_service_change(self):
         with tempfile.TemporaryDirectory() as directory:
-            source, root, units, config = self.fixture(Path(directory))
+            source, root, units, config = self.fixture(Path(directory).resolve())
             (source / "scripts" / "collect_ip_quality.py").unlink()
             systemd = FakeSystemd({})
             with self.assertRaisesRegex(ValueError, "incomplete"):
@@ -134,7 +134,7 @@ class UpgradeWorkerTests(unittest.TestCase):
 
     def test_success_is_idempotent_and_preserves_agent_identity_and_nexttrace(self):
         with tempfile.TemporaryDirectory() as directory:
-            source, root, units, config = self.fixture(Path(directory))
+            source, root, units, config = self.fixture(Path(directory).resolve())
             systemd = FakeSystemd({WORKER: {"enabled": "enabled", "active": True},
                                   ROUTE: {"enabled": "disabled", "active": False},
                                   TIMER: {"enabled": "enabled", "active": True}})
@@ -158,7 +158,7 @@ class UpgradeWorkerTests(unittest.TestCase):
 
     def test_source_check_validates_complete_vendor_without_service_changes(self):
         with tempfile.TemporaryDirectory() as directory:
-            source, root, units, config = self.fixture(Path(directory))
+            source, root, units, config = self.fixture(Path(directory).resolve())
             systemd = FakeSystemd({})
             self.assertIsNone(upgrade(source, root, units, config, systemd, source_check_only=True))
             self.assertEqual(systemd.calls, [])
@@ -167,7 +167,7 @@ class UpgradeWorkerTests(unittest.TestCase):
 
     def test_changed_vendor_fails_before_stopping_services(self):
         with tempfile.TemporaryDirectory() as directory:
-            source, root, units, config = self.fixture(Path(directory))
+            source, root, units, config = self.fixture(Path(directory).resolve())
             (source / "scripts/vendor/netquality/nexttrace_route.sh").write_text("altered function")
             systemd = FakeSystemd({})
             with self.assertRaisesRegex(ValueError, "NetQuality source bundle is invalid"):
@@ -176,7 +176,7 @@ class UpgradeWorkerTests(unittest.TestCase):
 
     def test_upgrade_failure_restores_existing_nested_vendor_files(self):
         with tempfile.TemporaryDirectory() as directory:
-            source, root, units, config = self.fixture(Path(directory))
+            source, root, units, config = self.fixture(Path(directory).resolve())
             vendor = root / "vendor/netquality"
             vendor.mkdir(parents=True)
             (vendor / "nexttrace_route.sh").write_bytes(b"old reviewed vendor")

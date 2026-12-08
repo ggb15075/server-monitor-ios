@@ -201,7 +201,7 @@ class EnrollmentHelperTests(unittest.TestCase):
 
     def test_existing_node_without_prefix_installs_worker_without_reenrollment_or_metadata_edit(self):
         with tempfile.TemporaryDirectory() as directory:
-            task_root = Path(directory)
+            task_root = Path(directory).resolve()
             agent_root = task_root / "agent"
             route_root = task_root / "route"
             unit_root = task_root / "units"
@@ -249,7 +249,7 @@ class EnrollmentHelperTests(unittest.TestCase):
 
     def test_missing_native_collector_fails_before_network_download_or_any_install_write(self):
         with tempfile.TemporaryDirectory() as directory:
-            task_root = Path(directory)
+            task_root = Path(directory).resolve()
             agent_root, route_root, unit_root, source = (task_root / name for name in ("agent", "route", "units", "source"))
             agent_root.mkdir()
             source.mkdir()
