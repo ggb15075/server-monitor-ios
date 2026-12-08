@@ -205,6 +205,14 @@ class JobHTTPTests(unittest.TestCase):
         except HTTPError as error:
             return error.code, json.load(error)
 
+    def raw_get(self, path, headers=None):
+        req = Request(self.origin + path, headers=headers or {})
+        try:
+            with urlopen(req, timeout=3) as response:
+                return response.status, response.headers, response.read()
+        except HTTPError as error:
+            return error.code, error.headers, error.read()
+
     def test_admin_trigger_worker_claim_and_submit_complete_end_to_end(self):
         code, result = self.request("/run", {"uuid": NODE, "direction": "return"},
                                     {"Authorization": "Bearer admin-test"})
@@ -225,6 +233,53 @@ class JobHTTPTests(unittest.TestCase):
         self.assertEqual(result["schedule"]["daily_at"], "08:00")
         self.assertEqual(result["jobs"][0]["status"], "succeeded")
         self.assertNotIn(TOKEN, json.dumps(result))
+
+    def test_completed_report_has_authenticated_mobile_html_and_json_link(self):
+        code, queued = self.request("/run", {"uuid": NODE, "direction": "return"},
+                                    {"Authorization": "Bearer admin-test"})
+        self.assertEqual(code, 202)
+        job_id = queued["jobs"][0]["id"]
+        self.assertEqual(self.request("/poll", {"token": TOKEN})[1]["job"]["id"], job_id)
+        self.assertEqual(self.request("", {"token": TOKEN, "job_id": job_id, "report": report()})[0], 200)
+        code, status = self.request("/status?uuid=" + NODE, headers={"Cookie": "session_token=viewer-test"})
+        self.assertEqual(code, 200)
+        job = next(item for item in status["jobs"] if item["id"] == job_id)
+        self.assertEqual(job["report_state"], "available")
+        self.assertTrue(job["report_url"].startswith("/api/yunshao/routes/reports/"))
+        self.assertTrue(job["report_data_url"].endswith("/data"))
+        code, headers, body = self.raw_get(job["report_url"], {"Cookie": "session_token=viewer-test"})
+        self.assertEqual(code, 200)
+        self.assertIn("text/html", headers.get("Content-Type", ""))
+        page = body.decode("utf-8")
+        self.assertIn("线路检测报告", page)
+        self.assertIn("AS4809", page)
+        code, headers, body = self.raw_get(job["report_data_url"], {"Cookie": "session_token=viewer-test"})
+        self.assertEqual(code, 200)
+        self.assertIn("application/json", headers.get("Content-Type", ""))
+        data = json.loads(body)
+        self.assertEqual(data["status"], "success")
+        self.assertEqual(data["report"]["job"]["id"], job_id)
+        self.assertNotIn(TOKEN, body.decode("utf-8"))
+        self.assertEqual(self.raw_get(job["report_url"])[0], 401)
+
+    def test_report_link_expires_renews_from_status_and_revoke_returns_gone(self):
+        code, queued = self.request("/run", {"uuid": NODE, "direction": "return"},
+                                    {"Authorization": "Bearer admin-test"})
+        self.assertEqual(code, 202)
+        job_id = queued["jobs"][0]["id"]
+        self.request("/poll", {"token": TOKEN})
+        self.request("", {"token": TOKEN, "job_id": job_id, "report": report()})
+        _, status = self.request("/status?uuid=" + NODE, headers={"Cookie": "session_token=viewer-test"})
+        old_url = next(item for item in status["jobs"] if item["id"] == job_id)["report_url"]
+        self.hub.clock = lambda: NOW + timedelta(days=2)
+        self.assertEqual(self.raw_get(old_url, {"Cookie": "session_token=viewer-test"})[0], 410)
+        _, renewed = self.request("/status?uuid=" + NODE, headers={"Cookie": "session_token=viewer-test"})
+        new_job = next(item for item in renewed["jobs"] if item["id"] == job_id)
+        self.assertNotEqual(new_job["report_url"], old_url)
+        self.assertEqual(self.raw_get(new_job["report_url"], {"Cookie": "session_token=viewer-test"})[0], 200)
+        self.hub.clock = lambda: NOW
+        self.assertEqual(self.request(old_url.removeprefix(hub.ROUTE_PATH) + "/revoke", {}, {"Authorization": "Bearer admin-test"})[0], 200)
+        self.assertEqual(self.raw_get(new_job["report_url"], {"Cookie": "session_token=viewer-test"})[0], 410)
 
     def test_caller_authority_and_cross_site_creation_are_rejected(self):
         self.assertEqual(self.request("/run", {"all": True}, {"Authorization": "Bearer wrong"})[0], 401)

@@ -26,6 +26,10 @@
 .ys-route-button-secondary { border-color: var(--ys-route-border); background: var(--ys-route-surface); font-weight: 500; }
 .ys-route-schedule { color: var(--ys-route-muted); font-size: 11px; }
 .ys-route-task-state { color: inherit; font-size: 12px; }
+.ys-route-reports { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 9px; margin-top: 3px; font-size: 11px; }
+.ys-route-report-link { color: #2563eb; font-weight: 650; text-decoration: underline; text-underline-offset: 2px; }
+.ys-route-report-expiry, .ys-route-report-muted { color: var(--ys-route-muted); font-size: 10px; }
+.ys-route-report-link:focus-visible { outline: 2px solid #3b82f6; outline-offset: 2px; border-radius: 3px; }
 .ys-route-toolbar { display: flex; align-items: flex-start; flex-wrap: wrap; gap: 10px 20px; margin: 12px 0; padding: 12px 14px; border: 1px solid var(--ys-route-border); border-radius: 10px; background: var(--ys-route-surface); }
 .ys-route-toolbar .ys-route-section-title { margin: 3px 0 0 !important; }
 .ys-route-toolbar .ys-route-controls { margin-bottom: 0; flex: 1 1 260px; }

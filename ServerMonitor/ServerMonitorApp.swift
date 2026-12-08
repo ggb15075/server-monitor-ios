@@ -33,6 +33,10 @@ struct ServerMonitorApp: App {
                         .navigationTitle("网络详情 · 演示")
                         .navigationBarTitleDisplayMode(.inline)
                     }
+                } else if ProcessInfo.processInfo.arguments.contains("--demo-route-report") {
+                    NavigationStack {
+                        RouteReportView(job: DemoData.routeReportJob(), nodeName: "HHost.LA.China-Optimized")
+                    }
                 } else {
                     DashboardView()
                 }
@@ -40,7 +44,7 @@ struct ServerMonitorApp: App {
                 .environmentObject(store)
                 .tint(MonitorStyle.mint)
                 .onAppear {
-                    if ProcessInfo.processInfo.arguments.contains("--demo") || ProcessInfo.processInfo.arguments.contains("--demo-node-detail") { store.useDemo() }
+                    if ProcessInfo.processInfo.arguments.contains("--demo") || ProcessInfo.processInfo.arguments.contains("--demo-node-detail") || ProcessInfo.processInfo.arguments.contains("--demo-route-report") { store.useDemo() }
                     store.setActive(scenePhase == .active)
                 }
                 .onChange(of: scenePhase) { phase in

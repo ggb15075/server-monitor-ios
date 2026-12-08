@@ -154,6 +154,15 @@ final class MonitorStore: ObservableObject {
         return result
     }
 
+    func fetchRouteReport(job: RouteJob) async throws -> RouteReportDocument {
+        if isDemo { return RouteReportDocument(html: DemoData.routeReportHTML(direction: job.direction)) }
+        guard let client else { throw MonitorError.invalidResponse }
+        let requestGeneration = generation
+        let result = try await client.routeReport(job)
+        guard requestGeneration == generation else { throw CancellationError() }
+        return result
+    }
+
     func setActive(_ value: Bool) {
         active = value
         if value { startPolling() }

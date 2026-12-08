@@ -86,6 +86,9 @@ sudo python3 deploy/update-route-web.py --source-dir /path/to/server-monitor-ios
 | 接口 | 用途与身份 |
 | --- | --- |
 | GET `/api/yunshao/routes/status?uuid=…` | 当前调用方可见节点的任务、08:00 日程和采集服务接入状态 |
+| GET `/api/yunshao/routes/reports/{report_id}` | 当前调用方可见节点的完整移动端 HTML 报告；报告链接 24 小时有效，过期返回 410 |
+| GET `/api/yunshao/routes/reports/{report_id}/data` | 当前调用方可见节点的完整结构化 JSON 报告；与 HTML 报告使用同一过期和可见性规则 |
+| POST `/api/yunshao/routes/reports/{report_id}/revoke` | 管理员撤销该任务的所有报告链接；必须同源发起，撤销后返回 410 |
 | POST `/api/yunshao/routes/run` | 管理员手动排队；`{uuid,direction:"both"}` 或 `{all:true,direction:"both"}` |
 | POST `/api/yunshao/routes/poll` | 节点使用自己的 token 领取固定回程任务 |
 | POST `/api/yunshao/routes` | 节点上传报告及可选 `job_id`；只更新自己的回程 |
@@ -96,7 +99,7 @@ sudo python3 deploy/update-route-web.py --source-dir /path/to/server-monitor-ios
 
 领取租约 15 分钟，重复领取返回同一任务而不延长租约；新 worker 每 30 秒通过 `/heartbeat` 续自己的运行中任务，阶段与进度受白名单限制，任务硬截止 45 分钟。完成结果先保存在节点私有 pending 文件；上传失败重传结果，不重复探测。已成功提交重交保持幂等，过期结果不能覆盖新任务。离线未领取任务在 24 小时后失败。任务 / 检测事件保留 90 天；网页展示当前双向报告和任务进度，本轮未提供历史报告浏览器。
 
-主控通过单一写入器合并 Komari `public_remark` 中的双向报告，仅修改该字段，保留现有用户备注和另一方向。机器协议继续使用 schema 1 与旧 markers，新增加 `hops`；完整报告限 256 KiB，不在 Markdown 再复制逐跳表。
+主控通过单一写入器合并 Komari `public_remark` 中的双向摘要，仅修改该字段，保留现有用户备注和另一方向。完整报告仍保存在本地主控任务库；任务完成后，状态接口为可见调用方提供不可猜的 `report_url`、JSON `report_data_url` 和 UTC 过期时间。报告读取必须继续通过面板会话或 Bearer 身份，并校验节点可见性；URL 中不放管理员密钥。HTML 报告为无外部资源的移动端页面，原始 worker 文本全部转义，报告默认 24 小时有效；状态刷新会为未撤销的历史报告续发新链接。机器协议继续使用 schema 1 与旧 markers，新增加 `hops`；完整报告限 256 KiB，不在 Markdown 再复制逐跳表。
 
 ## 验证
 

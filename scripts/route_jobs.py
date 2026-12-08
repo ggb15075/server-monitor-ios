@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
+import secrets
 import sqlite3
 import threading
 import uuid
@@ -21,6 +22,15 @@ ACTIVE = ("queued", "running")
 LEASE = timedelta(minutes=15)
 MAX_RUNTIME = timedelta(minutes=45)
 RUNNING_STAGES = {"collecting": 1, "upload_pending": 2}
+REPORT_LINK_TTL = timedelta(hours=24)
+
+
+class ReportNotFound(LookupError):
+    pass
+
+
+class ReportGone(LookupError):
+    pass
 
 
 def stamp(now: datetime) -> str:
@@ -61,11 +71,17 @@ class RouteJobs:
             CREATE INDEX IF NOT EXISTS route_created ON route_jobs(created_at);
             CREATE TABLE IF NOT EXISTS route_schedule (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS route_workers (uuid TEXT PRIMARY KEY, last_seen TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS route_report_links (
+                id TEXT PRIMARY KEY, job_id TEXT NOT NULL, created_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL, revoked_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS route_report_job ON route_report_links(job_id, expires_at);
         """)
         # Additive migration keeps existing jobs and older workers compatible.
         columns = {row[1] for row in self.db.execute("PRAGMA table_info(route_jobs)")}
         for name, definition in (("stage", "TEXT"), ("progress", "INTEGER"),
-                                 ("heartbeat_at", "TEXT"), ("hard_deadline", "TEXT")):
+                                 ("heartbeat_at", "TEXT"), ("hard_deadline", "TEXT"),
+                                 ("report_revoked_at", "TEXT")):
             if name not in columns:
                 self.db.execute(f"ALTER TABLE route_jobs ADD COLUMN {name} {definition}")
         self.db.execute("UPDATE route_jobs SET hard_deadline=strftime('%Y-%m-%dT%H:%M:%SZ',started_at,'+45 minutes') "
@@ -107,6 +123,56 @@ class RouteJobs:
             WHERE status='queued' AND created_at < ?""", (stamp(now), stamp(now - timedelta(days=1))))
         db.execute("DELETE FROM route_jobs WHERE status NOT IN ('queued','running') AND created_at < ?",
                    (stamp(now - timedelta(days=90)),))
+        db.execute("DELETE FROM route_report_links WHERE job_id NOT IN (SELECT id FROM route_jobs)")
+
+    def _report_link(self, db, job_id: str, now: datetime) -> dict:
+        """Issue a node-bound read locator, never an authentication credential.
+
+        A new status read renews an expired locator without rerunning probes.
+        Old locators remain in the database so callers receive 410, while
+        explicit report revocation blocks every locator for the same task.
+        """
+        row = db.execute("SELECT status,report,report_revoked_at FROM route_jobs WHERE id=?", (job_id,)).fetchone()
+        empty = {"report_id": None, "report_url": None, "report_data_url": None,
+                 "report_expires_at": None, "report_state": "unavailable"}
+        if row is None or row["status"] != "succeeded" or not row["report"]:
+            return empty
+        if row["report_revoked_at"]:
+            return {**empty, "report_state": "revoked"}
+        link = db.execute("SELECT * FROM route_report_links WHERE job_id=? AND revoked_at IS NULL "
+                          "AND expires_at>? ORDER BY created_at DESC,id DESC LIMIT 1", (job_id, stamp(now))).fetchone()
+        if link is None:
+            identifier = secrets.token_urlsafe(24)
+            db.execute("INSERT INTO route_report_links(id,job_id,created_at,expires_at) VALUES(?,?,?,?)",
+                       (identifier, job_id, stamp(now), stamp(now + REPORT_LINK_TTL)))
+            link = db.execute("SELECT * FROM route_report_links WHERE id=?", (identifier,)).fetchone()
+        path = "/api/yunshao/routes/reports/" + link["id"]
+        return {"report_id": link["id"], "report_url": path, "report_data_url": path + "/data",
+                "report_expires_at": link["expires_at"], "report_state": "available"}
+
+    def report(self, report_id: str, now: datetime, visible: set[str]) -> dict:
+        with self.transaction() as db:
+            self._expire(db, now)
+            row = db.execute("SELECT j.*,l.id AS report_id,l.expires_at AS report_expires_at,"
+                "l.revoked_at AS link_revoked_at FROM route_report_links l "
+                "JOIN route_jobs j ON j.id=l.job_id WHERE l.id=?", (report_id,)).fetchone()
+            if row is None or row["uuid"] not in visible:
+                raise ReportNotFound()
+            if row["link_revoked_at"] or row["report_revoked_at"] or row["report_expires_at"] <= stamp(now):
+                raise ReportGone()
+            if row["status"] != "succeeded" or not row["report"]:
+                raise ReportNotFound()
+            value = dict(row)
+        return value
+
+    def revoke_report(self, report_id: str, now: datetime, visible: set[str]) -> None:
+        with self.transaction() as db:
+            row = db.execute("SELECT j.id,j.uuid FROM route_report_links l "
+                "JOIN route_jobs j ON j.id=l.job_id WHERE l.id=?", (report_id,)).fetchone()
+            if row is None or row["uuid"] not in visible:
+                raise ReportNotFound()
+            db.execute("UPDATE route_jobs SET report_revoked_at=? WHERE id=?", (stamp(now), row["id"]))
+            db.execute("UPDATE route_report_links SET revoked_at=? WHERE job_id=?", (stamp(now), row["id"]))
 
     def _enqueue(self, db, nodes: dict, directions, now: datetime, trigger: str) -> list[dict]:
         self._expire(db, now)
@@ -309,6 +375,8 @@ class RouteJobs:
             unique = {row["id"]: row for row in required}
             unique.update({row["id"]: row for row in recent[:history_limit]})
             selected = [self.public(row, now) for row in sorted(unique.values(), key=order, reverse=True)]
+            for item in selected:
+                item.update(self._report_link(db, item["id"], now))
             worker = db.execute("SELECT last_seen FROM route_workers WHERE uuid=?", (identifier,)).fetchone()
             workers = {}
             for offset in range(0, len(identifiers), 900):

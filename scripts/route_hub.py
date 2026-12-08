@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 from contextlib import closing
 from datetime import datetime, timezone
+import html
 import hmac
 from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -31,7 +32,7 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 import uuid
 
 import detect_routes as routes
-from route_jobs import RouteJobs, JobError
+from route_jobs import RouteJobs, JobError, ReportGone, ReportNotFound
 from ip_quality import IPQuality, QualityConfig, QualityError, NativeJobError, public_addresses
 
 
@@ -55,6 +56,7 @@ DETAILED_TARGETS = {
 }
 LEGACY_TARGETS = {"电信": "202.96.134.133", "联通": "210.21.196.6", "移动": "211.136.192.6"}
 NODE_ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
+REPORT_ID = re.compile(r"[A-Za-z0-9_-]{24,80}\Z")
 
 
 class HubError(Exception):
@@ -298,6 +300,70 @@ def json_object(data: bytes) -> Any:
                           parse_constant=no_constant)
     except (UnicodeError, ValueError, RecursionError) as error:
         raise InvalidReport("Invalid JSON body.") from error
+
+
+def report_document(row: dict[str, Any], visible_node: dict[str, Any]) -> dict[str, Any]:
+    try:
+        report = json.loads(row["report"])
+    except (TypeError, ValueError, json.JSONDecodeError) as error:
+        raise HubError("Stored route report is invalid.") from error
+    if not isinstance(report, dict):
+        raise HubError("Stored route report is invalid.")
+    node = {"uuid": row["uuid"]}
+    for key in ("name", "title", "hostname", "ipv4", "ipv6"):
+        value = visible_node.get(key)
+        if isinstance(value, str) and value.strip():
+            node[key] = value.strip()[:256]
+    return {"schema": 1, "job": {"id": row["id"], "direction": row["direction"],
+            "status": row["status"], "trigger": row["trigger"], "created_at": row["created_at"],
+            "started_at": row["started_at"], "finished_at": row["finished_at"],
+            "report_id": row["report_id"], "report_expires_at": row["report_expires_at"]},
+            "node": node, "report": report}
+
+
+def report_html(document: dict[str, Any]) -> bytes:
+    """Render a self-contained mobile report; all worker text is escaped."""
+    job = document["job"]
+    node = document["node"]
+    report = document["report"]
+    title = str(node.get("name") or node.get("hostname") or node.get("uuid") or "线路检测报告")
+    subtitle = " · ".join(str(value) for value in (report.get("direction"), report.get("ip_version")) if value)
+    def text(value: Any) -> str:
+        return html.escape(str(value), quote=True)
+    def cell(value: Any) -> str:
+        return "<td>" + ("—" if value is None or value == "" else text(value)) + "</td>"
+    cards = []
+    for path in report.get("paths", []):
+        if not isinstance(path, dict):
+            continue
+        evidence = path.get("evidence") if isinstance(path.get("evidence"), list) else []
+        rows = []
+        hops = path.get("hops") if isinstance(path.get("hops"), list) else []
+        for hop in hops:
+            if not isinstance(hop, dict):
+                continue
+            rows.append("<tr>" + "".join(cell(hop.get(key)) for key in
+                ("ttl", "ip", "hostname", "asn", "organization", "location", "rtt_ms", "success")) + "</tr>")
+        hop_table = ("<div class=scroll><table><thead><tr>" + "".join("<th>" + text(name) + "</th>" for name in
+            ("TTL", "IP", "主机名", "ASN", "机构", "地区", "RTT ms", "成功")) +
+            "</tr></thead><tbody>" + "".join(rows) + "</tbody></table></div>") if rows else "<p class=muted>没有逐跳数据。</p>"
+        cards.append("<section class=card><h2>" + text(path.get("carrier", "目标")) + "</h2>"
+            "<div class=grid><div><b>目标</b><span>" + text(path.get("target")) + "</span></div>"
+            "<div><b>城市</b><span>" + text(path.get("target_city")) + "</span></div>"
+            "<div><b>线路判定</b><span>" + text(path.get("label")) + "</span></div>"
+            "<div><b>到达目标</b><span>" + text("是" if path.get("reached_target") else "否") + "</span></div></div>"
+            "<p><b>证据 ASN：</b>" + text(" → ".join(str(item) for item in evidence) if evidence else "未知") + "</p>"
+            + ("<p><b>错误：</b>" + text(path.get("error")) + "</p>" if path.get("error") else "") + hop_table + "</section>")
+    raw = text(json.dumps(report, ensure_ascii=False, indent=2))
+    html_text = "<!doctype html><html lang=zh-CN><head><meta charset=utf-8>"
+    html_text += "<meta name=viewport content='width=device-width,initial-scale=1,viewport-fit=cover'>"
+    html_text += "<title>" + text(title) + "</title><style>"
+    html_text += ":root{color-scheme:light dark;--bg:#f5f6fa;--card:#fff;--text:#17181c;--muted:#70747d;--accent:#16a579;--line:#e2e4e9}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:15px/1.55 -apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif}main{max-width:720px;margin:0 auto;padding:calc(18px + env(safe-area-inset-top)) 14px calc(28px + env(safe-area-inset-bottom))}.hero{padding:8px 4px 12px}h1{font-size:24px;line-height:1.2;margin:0 0 5px;word-break:break-word}h2{font-size:17px;margin:0 0 12px}.muted{color:var(--muted)}.card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:16px;margin:12px 0;box-shadow:0 2px 12px #00000008}.status{display:inline-flex;padding:4px 9px;border-radius:999px;background:#dff7ee;color:#087851;font-weight:600;margin:8px 0}.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.grid div{background:color-mix(in srgb,var(--bg) 80%,var(--card));border-radius:10px;padding:9px}.grid b,.grid span{display:block}.grid b{font-size:12px;color:var(--muted);font-weight:500}.grid span{margin-top:2px;word-break:break-word}table{border-collapse:collapse;width:100%;font-size:12px;min-width:680px}th,td{text-align:left;border-bottom:1px solid var(--line);padding:7px 8px;vertical-align:top}th{color:var(--muted);font-weight:600;position:sticky;top:0;background:var(--card)}.scroll{overflow-x:auto;border:1px solid var(--line);border-radius:10px}details summary{cursor:pointer;font-weight:600}.raw{white-space:pre-wrap;word-break:break-word;font:12px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace;max-height:420px;overflow:auto;background:#111827;color:#e5e7eb;border-radius:10px;padding:12px}@media(prefers-color-scheme:dark){:root{--bg:#111318;--card:#1b1e24;--text:#f5f7fb;--muted:#a6acb7;--line:#30343d}}@media(max-width:420px){main{padding-left:12px;padding-right:12px}.grid{grid-template-columns:1fr 1fr}.card{padding:14px}}"
+    html_text += "</style></head><body><main><header class=hero><h1>" + text(title) + "</h1><div class=muted>线路检测报告 · " + text(subtitle or "线路检测") + "</div><div class=status>检测完成</div><div class=muted>检测时间：" + text(report.get("checked_at") or job.get("finished_at")) + "<br>报告有效期至：" + text(job.get("report_expires_at")) + "</div></header>"
+    html_text += "<section class=card><h2>任务信息</h2><div class=grid><div><b>任务 ID</b><span>" + text(job.get("id")) + "</span></div><div><b>节点 UUID</b><span>" + text(node.get("uuid")) + "</span></div><div><b>方向</b><span>" + text(report.get("direction")) + "</span></div><div><b>IP 版本</b><span>" + text(report.get("ip_version")) + "</span></div></div></section>"
+    html_text += "".join(cards) or "<section class=card><p>报告没有可展示的路径数据。</p></section>"
+    html_text += "<section class=card><details><summary>查看原始报告 JSON</summary><pre class=raw>" + raw + "</pre></details></section></main></body></html>"
+    return html_text.encode("utf-8")
 
 
 def valid_token(value: Any) -> str:
@@ -742,6 +808,29 @@ class RouteHub:
         result.update({"status": "success", "can_run": can_run})
         return result
 
+    def route_report(self, report_id: str, headers: Any) -> dict[str, Any]:
+        if not isinstance(report_id, str) or not REPORT_ID.fullmatch(report_id):
+            raise ReportNotFound()
+        visible = self.rpc.caller("common:getNodes", headers)
+        if not isinstance(visible, dict):
+            raise Unauthorized("Panel access is required.")
+        row = self.jobs.report(report_id, self.clock(), set(visible))
+        node = visible.get(row["uuid"])
+        if not isinstance(node, dict):
+            raise ReportNotFound()
+        return report_document(row, node)
+
+    def revoke_route_report(self, report_id: str, headers: Any) -> None:
+        if not isinstance(report_id, str) or not REPORT_ID.fullmatch(report_id):
+            raise ReportNotFound()
+        allowed = self.rpc.caller("admin:listClients", headers)
+        if not isinstance(allowed, list):
+            raise Unauthorized("Administrator access is required.")
+        visible = self.rpc.caller("common:getNodes", headers)
+        if not isinstance(visible, dict):
+            raise Unauthorized("Panel access is required.")
+        self.jobs.revoke_report(report_id, self.clock(), set(visible))
+
     def process_forward_job(self) -> bool:
         job = self.jobs.claim("forward", self.clock())
         if job is None:
@@ -901,11 +990,42 @@ class RouteHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def respond_html(self, code: int, data: bytes) -> None:
+        self.send_response(code)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "private, no-store")
+        self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(data)
+
     def do_GET(self) -> None:
         if self.path == "/health":
             self.respond(200, {"status": "ok", "version": "1.5.0"})
             return
         parts = urlsplit(self.path)
+        report_match = re.fullmatch(re.escape(ROUTE_PATH) + r"/reports/([A-Za-z0-9_-]+)(/data)?", parts.path)
+        if report_match:
+            if parts.query:
+                self.respond(400, {"status": "error", "message": "Invalid report request."})
+                return
+            try:
+                document = self.server.hub.route_report(report_match.group(1), self.headers)
+                if report_match.group(2):
+                    self.respond(200, {"status": "success", "report": document})
+                else:
+                    self.respond_html(200, report_html(document))
+            except Unauthorized:
+                self.respond(401, {"status": "error", "message": "请登录面板后查看检测报告。"})
+            except ReportGone:
+                self.respond(410, {"status": "error", "message": "检测报告已过期或已撤销，请刷新状态后重新打开。"})
+            except ReportNotFound:
+                self.respond(404, {"status": "error", "message": "检测报告不存在或当前账号不可见。"})
+            except (HubError, OSError, sqlite3.Error, ValueError, TypeError):
+                self.respond(502, {"status": "error", "message": "暂时无法读取检测报告。"})
+            return
         quality_path = ROUTE_PATH + "/ip-quality"
         if parts.path not in {ROUTE_PATH + "/status", quality_path, quality_path + "/config"}:
             self.respond(404, {"status": "error", "message": "Unknown endpoint."})
@@ -948,14 +1068,17 @@ class RouteHandler(BaseHTTPRequestHandler):
         return bool(self.headers.get("Authorization")) or site == "same-origin"
 
     def do_POST(self) -> None:
-        if self.path not in {ROUTE_PATH, AGENT_PATH, ROUTE_PATH + "/poll",
+        request_path = urlsplit(self.path).path
+        revoke_match = re.fullmatch(re.escape(ROUTE_PATH) + r"/reports/([A-Za-z0-9_-]+)/revoke", request_path)
+        if request_path not in {ROUTE_PATH, AGENT_PATH, ROUTE_PATH + "/poll",
                              ROUTE_PATH + "/run", ROUTE_PATH + "/job-result", ROUTE_PATH + "/heartbeat",
                              ROUTE_PATH + "/ip-quality/run", ROUTE_PATH + "/ip-quality/config",
-                             ROUTE_PATH + "/ip-quality/poll", ROUTE_PATH + "/ip-quality/report"}:
+                             ROUTE_PATH + "/ip-quality/poll", ROUTE_PATH + "/ip-quality/report"} and not revoke_match:
             self.respond(404, {"status": "error", "message": "Unknown endpoint."})
             return
-        limit = MAX_AGENT_BODY if self.path == AGENT_PATH else MAX_REPORT_BODY if self.path == ROUTE_PATH else 8192
-        if self.path in {ROUTE_PATH + "/run", ROUTE_PATH + "/ip-quality/run", ROUTE_PATH + "/ip-quality/config"} and not self.same_origin():
+        limit = MAX_AGENT_BODY if request_path == AGENT_PATH else MAX_REPORT_BODY if request_path == ROUTE_PATH else 8192
+        if (request_path in {ROUTE_PATH + "/run", ROUTE_PATH + "/ip-quality/run", ROUTE_PATH + "/ip-quality/config"}
+                or revoke_match) and not self.same_origin():
             self.respond(403, {"status": "error", "message": "请从面板内发起检测。"})
             return
         if self.headers.get("Transfer-Encoding") or len(self.headers.get_all("Content-Length", [])) != 1:
@@ -976,32 +1099,40 @@ class RouteHandler(BaseHTTPRequestHandler):
             raw = self.rfile.read(length)
             if len(raw) != length:
                 raise InvalidReport("Incomplete request body.")
-            if self.path == AGENT_PATH:
+            if request_path == AGENT_PATH:
                 code, payload = self.server.hub.relay_agent(raw)
                 self.respond(code, payload)
-            elif self.path == ROUTE_PATH:
+            elif request_path == ROUTE_PATH:
                 self.server.hub.receive(json_object(raw))
                 self.respond(200, {"status": "success"})
-            elif self.path == ROUTE_PATH + "/poll":
+            elif request_path == ROUTE_PATH + "/poll":
                 self.respond(200, self.server.hub.poll(json_object(raw)))
-            elif self.path == ROUTE_PATH + "/heartbeat":
+            elif request_path == ROUTE_PATH + "/heartbeat":
                 self.respond(200, self.server.hub.heartbeat(json_object(raw)))
-            elif self.path == ROUTE_PATH + "/job-result":
+            elif request_path == ROUTE_PATH + "/job-result":
                 self.server.hub.job_result(json_object(raw))
                 self.respond(200, {"status": "success"})
-            elif self.path == ROUTE_PATH + "/ip-quality/run":
+            elif request_path == ROUTE_PATH + "/ip-quality/run":
                 self.respond(202, self.server.hub.quality_run(json_object(raw), self.headers))
-            elif self.path == ROUTE_PATH + "/ip-quality/config":
+            elif request_path == ROUTE_PATH + "/ip-quality/config":
                 self.respond(200, self.server.hub.quality_config(self.headers, json_object(raw)))
-            elif self.path == ROUTE_PATH + "/ip-quality/poll":
+            elif request_path == ROUTE_PATH + "/ip-quality/poll":
                 self.respond(200, self.server.hub.quality_native_poll(json_object(raw)))
-            elif self.path == ROUTE_PATH + "/ip-quality/report":
+            elif request_path == ROUTE_PATH + "/ip-quality/report":
                 self.respond(200, self.server.hub.quality_native_report(json_object(raw)))
+            elif revoke_match:
+                body = json_object(raw)
+                if body != {}:
+                    raise InvalidReport("Expected an empty revoke request.")
+                self.server.hub.revoke_route_report(revoke_match.group(1), self.headers)
+                self.respond(200, {"status": "success"})
             else:
                 jobs = self.server.hub.manual(json_object(raw), self.headers)
                 self.respond(202, {"status": "success", "jobs": jobs})
         except Unauthorized:
             self.respond(401, {"status": "error", "message": "需要有效身份；手动检测请使用管理员登录。"})
+        except ReportNotFound:
+            self.respond(404, {"status": "error", "message": "检测报告不存在或当前账号不可见。"})
         except JobError:
             self.respond(409, {"status": "error", "message": "任务已失效，请重新检测。"})
         except InvalidReport:

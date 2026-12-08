@@ -185,6 +185,36 @@
     });
     return Array.from(latest.values());
   }
+  function safeReportURL(value) {
+    if (typeof value !== "string" || value.length < 20 || value.length > 256) return null;
+    try {
+      const url = new URL(value, location.origin);
+      if (url.origin !== location.origin || url.username || url.password || url.search || url.hash) return null;
+      if (!/^\/api\/yunshao\/routes\/reports\/[A-Za-z0-9_-]{24,80}$/.test(url.pathname)) return null;
+      return url.pathname;
+    } catch (_) { return null; }
+  }
+  function reportLinks(uuid) {
+    const jobs = scopeJobs(uuid).filter(function (job) { return job.status === "succeeded"; });
+    if (!jobs.length) return null;
+    const box = element("div", "ys-route-reports");
+    jobs.forEach(function (job) {
+      const expired = job.report_expires_at && Date.parse(job.report_expires_at) <= Date.now();
+      const url = !expired && job.report_state === "available" ? safeReportURL(job.report_url) : null;
+      const label = job.direction === "return" ? "回程报告" : "去程报告";
+      if (url) {
+        const link = element("a", "ys-route-report-link", "查看" + label);
+        link.href = url; link.setAttribute("aria-label", "查看" + label); box.appendChild(link);
+        const expiry = Date.parse(job.report_expires_at || "");
+        if (Number.isFinite(expiry)) box.appendChild(element("span", "ys-route-report-expiry", "有效期至 " + dateFormat.format(new Date(expiry))));
+      } else if (job.report_state === "revoked") {
+        box.appendChild(element("span", "ys-route-report-muted", label + "已撤销"));
+      } else if (expired || job.report_state === "expired") {
+        box.appendChild(element("span", "ys-route-report-muted", label + "已过期 · 刷新结果获取新链接"));
+      }
+    });
+    return box.children.length ? box : null;
+  }
   function isBusy(uuid) { return state.submitting.has("all") || state.submitting.has(uuid || "all") || scopeJobs(uuid).some(function (job) { return ACTIVE.has(job.status); }); }
   function taskMessage(uuid) {
     const message = state.messages.get(uuid || "all");
@@ -230,6 +260,7 @@
     if ((detailed || toolbar) && state.schedule && Number.isFinite(Date.parse(state.schedule.next_run_at || ""))) paragraph(box, "ys-route-meta", "下次：" + dateFormat.format(new Date(state.schedule.next_run_at)) + " 北京时间");
     const message = taskMessage(uuid);
     if (message) { const status = element("p", "ys-route-task-state", message); status.setAttribute("role", "status"); box.appendChild(status); }
+    const reports = reportLinks(uuid); if (reports) box.appendChild(reports);
     if (state.canRun === false && (detailed || toolbar)) paragraph(box, "ys-route-meta", "登录面板管理员账号后可手动检测。");
     if (state.statusUnavailable && (detailed || toolbar)) paragraph(box, "ys-route-warning", "暂时无法连接线路检测服务，仍显示上次结果。");
     return box;
@@ -616,7 +647,11 @@
         stage: ["queued", "collecting", "upload_pending", "completed", "interrupted", "failed", "timed_out"].includes(job.stage) ? job.stage : "",
         progress: Number.isInteger(job.progress) && job.progress >= 0 && job.progress <= 100 ? job.progress : null,
         heartbeat_at: text(job.heartbeat_at, 64), hard_deadline: text(job.hard_deadline, 64),
-        elapsed_seconds: Number.isInteger(job.elapsed_seconds) && job.elapsed_seconds >= 0 ? job.elapsed_seconds : null };
+        elapsed_seconds: Number.isInteger(job.elapsed_seconds) && job.elapsed_seconds >= 0 ? job.elapsed_seconds : null,
+        report_id: typeof job.report_id === "string" && /^[A-Za-z0-9_-]{24,80}$/.test(job.report_id) ? job.report_id : null,
+        report_url: safeReportURL(job.report_url), report_data_url: safeReportURL(job.report_data_url),
+        report_expires_at: text(job.report_expires_at, 64),
+        report_state: ["available", "expired", "revoked", "unavailable"].includes(job.report_state) ? job.report_state : "unavailable" };
     });
   }
   function arrangePoll() {

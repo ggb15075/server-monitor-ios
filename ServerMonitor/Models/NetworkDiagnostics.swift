@@ -23,8 +23,16 @@ struct RouteJob: Decodable, Equatable, Identifiable {
     var heartbeatAt: String? = nil
     var hardDeadline: String? = nil
     var elapsedSeconds: Int? = nil
+    var reportId: String? = nil
+    var reportUrl: String? = nil
+    var reportDataUrl: String? = nil
+    var reportExpiresAt: String? = nil
 
     var isActive: Bool { status == "queued" || status == "running" }
+    var hasReport: Bool { ["succeeded", "completed"].contains(status) && !(reportUrl?.isEmpty ?? true) }
+    func isReportExpired(at date: Date = Date()) -> Bool {
+        KomariDate.parse(reportExpiresAt).map { $0 <= date } ?? false
+    }
     var directionTitle: String { direction == "forward" ? "去程" : direction == "return" ? "回程" : "线路" }
     var statusTitle: String { DiagnosticStatus.title(status) }
     var stageTitle: String? {
@@ -46,6 +54,40 @@ struct RouteJob: Decodable, Equatable, Identifiable {
     var elapsedTitle: String? {
         guard let seconds = elapsedSeconds, seconds >= 0 else { return nil }
         return "已用 \(seconds / 60) 分 \(seconds % 60) 秒"
+    }
+}
+
+struct RouteReportDocument: Equatable {
+    var html: String
+}
+
+/// A report is read through the authenticated panel client, never an arbitrary URL
+/// returned by a node. The key is not given to WebKit, query strings or redirects.
+enum RouteReportLink {
+    static func resolve(_ text: String?, panelURL: URL) -> URL? {
+        guard let text, !text.isEmpty, text.utf8.count <= 2_048,
+              let base = URLComponents(url: panelURL, resolvingAgainstBaseURL: false),
+              let url = URL(string: text, relativeTo: panelURL.appendingPathComponent(""))?.absoluteURL,
+              let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              parts.scheme?.lowercased() == base.scheme?.lowercased(),
+              parts.host?.lowercased() == base.host?.lowercased(),
+              effectivePort(parts) == effectivePort(base),
+              parts.user == nil, parts.password == nil, parts.query == nil, parts.fragment == nil else { return nil }
+        let prefixes = [
+            panelURL.appendingPathComponent("api/yunshao/routes/reports").path + "/",
+            "/api/yunshao/routes/reports/"
+        ]
+        guard let prefix = prefixes.first(where: { parts.path.hasPrefix($0) }) else { return nil }
+        let identifier = String(parts.path.dropFirst(prefix.count))
+        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_")
+        guard (1...200).contains(identifier.utf8.count),
+              identifier.unicodeScalars.allSatisfy({ allowed.contains($0) }),
+              !parts.percentEncodedPath.contains("%") else { return nil }
+        return url
+    }
+
+    private static func effectivePort(_ parts: URLComponents) -> Int? {
+        parts.port ?? (parts.scheme?.lowercased() == "https" ? 443 : parts.scheme?.lowercased() == "http" ? 80 : nil)
     }
 }
 

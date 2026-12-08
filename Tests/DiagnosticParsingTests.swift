@@ -118,6 +118,24 @@ final class DiagnosticParsingTests: XCTestCase {
         XCTAssertFalse(legacy.isActive)
     }
 
+    func testCompletedRouteJobCarriesReportLinkAndExpiry() throws {
+        let job: RouteJob = try plain(#"{"id":"report","uuid":"ali","direction":"return","status":"succeeded","report_id":"rpt_abc-123","report_url":"/api/yunshao/routes/reports/rpt_abc-123","report_data_url":"/api/yunshao/routes/reports/rpt_abc-123/data","report_expires_at":"2026-12-08T16:00:00Z"}"#)
+        XCTAssertTrue(job.hasReport)
+        XCTAssertEqual(job.reportId, "rpt_abc-123")
+        XCTAssertEqual(job.reportUrl, "/api/yunshao/routes/reports/rpt_abc-123")
+        XCTAssertEqual(job.reportDataUrl, "/api/yunshao/routes/reports/rpt_abc-123/data")
+        XCTAssertFalse(job.isReportExpired(at: try date("2026-12-08T15:59:59Z")))
+        XCTAssertTrue(job.isReportExpired(at: try date("2026-12-08T16:00:00Z")))
+    }
+
+    func testReportLinkOnlyAllowsSameOriginReportPath() throws {
+        let panel = try XCTUnwrap(URL(string: "https://panel.example/komari"))
+        XCTAssertNotNil(RouteReportLink.resolve("/komari/api/yunshao/routes/reports/rpt_abc-123", panelURL: panel))
+        XCTAssertNil(RouteReportLink.resolve("https://evil.example/api/yunshao/routes/reports/rpt_abc-123", panelURL: panel))
+        XCTAssertNil(RouteReportLink.resolve("/komari/api/yunshao/routes/reports/rpt_abc-123?token=secret", panelURL: panel))
+        XCTAssertNil(RouteReportLink.resolve("/komari/api/yunshao/routes/other/rpt_abc-123", panelURL: panel))
+    }
+
     func testRouteJobsKeepDirectionStatusAndWorkerTimestampIndependent() throws {
         let response: RouteStatusResponse = try diagnostic(routeResponse)
         XCTAssertTrue(response.canRun)
