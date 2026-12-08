@@ -77,7 +77,7 @@ enum DemoData {
                                          ])
                            ]),
                            returnRoute: RouteMeasurement(checkedAt: now, direction: "VPS → 中国大陆（回程）· 示例", ipVersion: "IPv4", paths: [
-                               RoutePath(carrier: "电信（示例）", label: "", evidence: ["AS4809", "AS4134"], target: "192.0.2.10", reachedTarget: true),
+                               cn2EvidenceMeasurement?.paths.first ?? RoutePath(carrier: "电信（示例）", label: "", evidence: [], target: "192.0.2.10", reachedTarget: false),
                                RoutePath(carrier: "联通（示例）", label: "", evidence: ["AS10099", "AS9929", "AS4837"], target: "198.51.100.10", reachedTarget: true),
                                RoutePath(carrier: "移动（示例）", label: "", evidence: ["AS58807"], target: "203.0.113.10", reachedTarget: true)
                            ]))),

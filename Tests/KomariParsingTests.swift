@@ -257,6 +257,30 @@ final class KomariParsingTests: XCTestCase {
         XCTAssertNil(path.hops.first?.asn)
     }
 
+    func testDashboardSummaryKeepsCN2AnnotationAndObservedBackbonesTogether() throws {
+        var measurement = try XCTUnwrap(DemoData.cn2EvidenceMeasurement)
+        measurement.paths.append(RoutePath(carrier: "电信", label: "", evidence: ["AS4134", "AS4134"], target: "8.8.8.8", reachedTarget: true))
+        measurement.paths.append(RoutePath(carrier: "移动", label: "", evidence: ["AS58807", "AS9808"], target: "1.1.1.1", reachedTarget: true))
+        XCTAssertEqual(measurement.dashboardSummary, "CN2（标注） / 163 / CMIN2")
+        XCTAssertFalse(measurement.dashboardSummary.contains("AS4809"))
+        XCTAssertNil(measurement.paths[0].hops.first?.asn)
+
+        let report = try XCTUnwrap(RouteReportParser.parse(forwardBlock + routeBlock))
+        XCTAssertEqual(report.forward?.dashboardSummary, "CN2 / 163")
+        XCTAssertEqual(report.returnRoute?.dashboardSummary, "163")
+    }
+
+    func testDashboardSummaryDoesNotPromoteLabelsOrAddressInferenceToObservedCN2() {
+        var measurement = RouteMeasurement(checkedAt: Date(), direction: "回程", ipVersion: "IPv6", paths: [
+            RoutePath(carrier: "电信", label: "CN2 GIA", evidence: ["AS54574"], target: "2606:4700::1111", reachedTarget: true)
+        ])
+        XCTAssertEqual(measurement.dashboardSummary, "待确认")
+        measurement.paths[0].cn2Evidence = "address_inferred"
+        XCTAssertEqual(measurement.dashboardSummary, "CN2（推断）")
+        measurement.paths[0].evidence = ["AS4134"]
+        XCTAssertEqual(measurement.dashboardSummary, "CN2（推断） / 163")
+    }
+
     private var forwardBlock: String {
         #"[yunshao-forward-v1]{"schema":1,"checked_at":"2026-11-20T01:00:00Z","direction":"中国大陆 → VPS（去程）","ip_version":"IPv4","paths":[{"carrier":"国内面板","label":"CN2 GIA","evidence":["AS4134","AS4809"],"target":"198.51.100.20","reached_target":true,"source":"上海面板服务器"}]}[/yunshao-forward-v1]"#
     }

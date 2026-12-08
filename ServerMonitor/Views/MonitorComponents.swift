@@ -238,6 +238,7 @@ struct ServerCard: View {
                     if !node.os.isEmpty { Pill(title: node.os, color: .secondary) }
                     if node.ipv4 != nil { Pill(title: "IPv4", color: MonitorStyle.mint) }
                     if node.ipv6 != nil { Pill(title: "IPv6", color: MonitorStyle.mint) }
+                    DashboardRouteBadges(report: node.routeReport)
                     ForEach(Array(node.tags.enumerated()), id: \.offset) { _, tag in
                         Pill(title: tag, color: MonitorStyle.violet)
                     }
@@ -306,7 +307,33 @@ struct ServerCard: View {
     }
 }
 
-/// Shared by the dashboard and details so neither direction disappears into a scrolling badge strip.
+struct DashboardRouteBadges: View {
+    let report: RouteReport?
+
+    var body: some View {
+        if let report {
+            badge(direction: .returnRoute, measurement: report.returnRoute)
+            badge(direction: .forward, measurement: report.forward)
+        } else {
+            Pill(title: "线路未检测")
+        }
+    }
+
+    @ViewBuilder
+    private func badge(direction: RouteDirection, measurement: RouteMeasurement?) -> some View {
+        if let measurement {
+            let stale = measurement.isStale()
+            let annotated = measurement.hasAnnotatedCN2 || measurement.hasInferredCN2
+            Pill(title: "\(direction.title) \(measurement.dashboardSummary)\(stale ? " · 过期" : "")",
+                 color: stale || annotated ? MonitorStyle.orange : (direction == .forward ? MonitorStyle.blue : MonitorStyle.mint))
+                .accessibilityLabel("\(measurement.ipVersionLabel)\(direction.title)线路：\(measurement.dashboardSummary)\(stale ? "，超过48小时，待重测" : "")")
+        } else {
+            Pill(title: "\(direction.title)未检测")
+        }
+    }
+}
+
+/// Full direction evidence for the node details; the dashboard uses compact badges.
 struct RouteDirectionPanel: View {
     let direction: RouteDirection
     let measurement: RouteMeasurement?

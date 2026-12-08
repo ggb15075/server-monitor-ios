@@ -48,6 +48,19 @@ struct RouteMeasurement: Equatable {
         if hasInferredCN2 { return "CN2 地址段推断（待 ASN 确认）" }
         return paths.allSatisfy { !$0.evidence.isEmpty } ? "未观察到 CN2" : "CN2 待确认"
     }
+
+    /// Compact dashboard labels use the same measured evidence as the details.
+    var dashboardSummary: String {
+        var labels: [String] = []
+        if containsCN2 { labels.append("CN2") }
+        else if hasAnnotatedCN2 { labels.append("CN2（标注）") }
+        else if hasInferredCN2 { labels.append("CN2（推断）") }
+        var seen = Set<String>()
+        for backbone in paths.flatMap(\.backbones) where backbone.asn != "AS4809" {
+            if seen.insert(backbone.asn).inserted { labels.append(backbone.shortName) }
+        }
+        return labels.isEmpty ? "待确认" : labels.joined(separator: " / ")
+    }
 }
 
 enum RouteReportParser {
@@ -264,6 +277,20 @@ struct RouteBackbone: Identifiable, Equatable {
     var isPremium: Bool
 
     var tier: String { isPremium ? "精品" : "普通" }
+
+    var shortName: String {
+        switch asn {
+        case "AS58807": return "CMIN2"
+        case "AS58453": return "CMI"
+        case "AS4809": return "CN2"
+        case "AS36678": return "CTG"
+        case "AS4134": return "163"
+        case "AS9929": return "9929"
+        case "AS10099": return "CUG"
+        case "AS4837": return "4837"
+        default: return asn
+        }
+    }
 
     static func normalizedASN(_ text: String) -> String? {
         var number = text.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
