@@ -16,12 +16,14 @@ concurrency:
 
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - name: Test route and IP quality collectors
         run: python3 -m unittest discover -s scripts/tests -v
+      - name: Test web report links and route controls
+        run: node --test scripts/tests/routes_web.test.mjs
       - name: Prepare Xcode project
         run: |
           set -euo pipefail

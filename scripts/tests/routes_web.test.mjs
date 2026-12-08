@@ -384,6 +384,37 @@ test("active route progress and heartbeat are visible while the previous report 
   assert.match(view.body.querySelector(".ys-route-summary").textContent, /AS4134 · 163/);
   assert.equal(view.body.querySelector(".ys-route-button").disabled, true);
 });
+test("completed jobs expose only safe same-origin report links in the details view", async () => {
+  const future = new Date(Date.now() + 60 * 60 * 1000).toISOString();
+  const view = await page({ home: true, jobs: [
+    { id: "report-return", uuid: "node-1", direction: "return", status: "succeeded", created_at: "2026-12-08T07:00:00Z", finished_at: "2026-12-08T07:01:00Z",
+      report_id: "report_token_12345678901234567890", report_url: "/api/yunshao/routes/reports/report_token_12345678901234567890", report_data_url: "/api/yunshao/routes/reports/report_token_12345678901234567890/data", report_expires_at: future, report_state: "available" },
+    { id: "report-forward", uuid: "node-1", direction: "forward", status: "succeeded", created_at: "2026-12-08T07:00:01Z", finished_at: "2026-12-08T07:01:01Z",
+      report_url: "https://evil.example/api/yunshao/routes/reports/report_token_12345678901234567890", report_expires_at: future, report_state: "available" },
+    { id: "legacy", uuid: "node-1", direction: "return", status: "succeeded", created_at: "2026-12-07T07:00:00Z", finished_at: "2026-12-07T07:01:00Z" }
+  ] });
+  view.card.querySelector(".ys-route-details-button").click(); await view.flush();
+  const dialog = view.body.querySelector("dialog"), links = dialog.querySelectorAll(".ys-route-report-link");
+  assert.equal(links.length, 1);
+  assert.equal(links[0].getAttribute("href"), "/api/yunshao/routes/reports/report_token_12345678901234567890");
+  assert.match(links[0].textContent, /回程报告/);
+  assert.doesNotMatch(dialog.textContent, /evil\.example/);
+  assert.doesNotMatch(dialog.textContent, /管理员|token/);
+});
+test("expired and revoked reports remain explicit without rendering an unsafe link", async () => {
+  const past = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+  const view = await page({ home: true, jobs: [
+    { id: "expired", uuid: "node-1", direction: "return", status: "succeeded", created_at: "2026-12-08T07:00:00Z", finished_at: "2026-12-08T07:01:00Z",
+      report_url: "/api/yunshao/routes/reports/report_token_12345678901234567890", report_expires_at: past, report_state: "available" },
+    { id: "revoked", uuid: "node-1", direction: "forward", status: "succeeded", created_at: "2026-12-08T07:00:01Z", finished_at: "2026-12-08T07:01:01Z",
+      report_url: "/api/yunshao/routes/reports/report_token_12345678901234567891", report_expires_at: past, report_state: "revoked" }
+  ] });
+  view.card.querySelector(".ys-route-details-button").click(); await view.flush();
+  const dialog = view.body.querySelector("dialog");
+  assert.equal(dialog.querySelectorAll(".ys-route-report-link").length, 0);
+  assert.match(dialog.textContent, /回程报告已过期 · 刷新结果获取新链接/);
+  assert.match(dialog.textContent, /去程报告已撤销/);
+});
 test("manual click submits once with the session, disables duplicates and refreshes completion", async () => {
   const view = await page(), button = view.body.querySelector(".ys-route-button");
   button.click(); button.click(); await view.flush();
