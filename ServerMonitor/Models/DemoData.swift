@@ -115,20 +115,25 @@ enum DemoData {
 
     static func history(nodeID: String) -> [MetricSample] {
         let now = Date()
-        return (0..<60).map { index in
-            MetricSample(id: "\(nodeID)-\(index)", time: now.addingTimeInterval(Double(index - 59) * 60),
-                         cpuPercent: 12 + sin(Double(index) * 0.45) * 7,
-                         memoryPercent: 30 + sin(Double(index) * 0.1) * 3,
-                         uploadBytesPerSecond: 500_000 + sin(Double(index) * 0.28) * 350_000,
-                         downloadBytesPerSecond: 250_000 + cos(Double(index) * 0.18) * 150_000)
+        return (0..<60).map { (index: Int) -> MetricSample in
+            let sampleIndex = Double(index)
+            let time = now.addingTimeInterval(Double(index - 59) * 60.0)
+            let cpu: Double = 12.0 + sin(sampleIndex * 0.45) * 7.0
+            let memory: Double = 30.0 + sin(sampleIndex * 0.1) * 3.0
+            let upload: Double = 500_000.0 + sin(sampleIndex * 0.28) * 350_000.0
+            let download: Double = 250_000.0 + cos(sampleIndex * 0.18) * 150_000.0
+            return MetricSample(id: "\(nodeID)-\(index)", time: time,
+                                cpuPercent: cpu, memoryPercent: memory,
+                                uploadBytesPerSecond: upload, downloadBytesPerSecond: download)
         }
     }
 
     private static func ping(id: String, name: String, base: Double, loss: Double) -> PingSeries {
         let now = Date()
-        let samples = (0..<36).map { index in
-            PingSample(id: "\(id)-\(index)", time: now.addingTimeInterval(Double(index - 35) * 60),
-                       value: loss > 0 && index == 24 ? -1 : base + sin(Double(index) * 0.6) * 8)
+        let samples = (0..<36).map { (index: Int) -> PingSample in
+            let time = now.addingTimeInterval(Double(index - 35) * 60.0)
+            let value: Double = loss > 0 && index == 24 ? -1.0 : base + sin(Double(index) * 0.6) * 8.0
+            return PingSample(id: "\(id)-\(index)", time: time, value: value)
         }
         return PingSeries(id: id, name: name, kind: "icmp", latestMilliseconds: samples.last?.value,
                           lossPercent: loss, samples: samples)
