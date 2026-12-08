@@ -15,7 +15,10 @@ command -v curl >/dev/null
 command -v systemctl >/dev/null
 test -f "$TASK_SOURCE/scripts/detect_routes.py"
 test -f "$TASK_SOURCE/scripts/route_worker.py"
-python3 -m py_compile "$TASK_SOURCE/scripts/detect_routes.py" "$TASK_SOURCE/scripts/route_worker.py"
+for TASK_HELPER in detect_routes.py route_worker.py collect_ip_quality.py nodequality_report.py netquality_route.py; do
+  test -f "$TASK_SOURCE/scripts/$TASK_HELPER"
+  python3 -m py_compile "$TASK_SOURCE/scripts/$TASK_HELPER"
+done
 install -d -m 700 "$TASK_ROOT" "$TASK_ROOT/results" "$TASK_ROOT/state"
 TASK_DOWNLOAD=$(mktemp "$TASK_ROOT/.nexttrace.XXXXXX")
 trap 'rm -f "$TASK_DOWNLOAD"' EXIT HUP INT TERM
@@ -26,7 +29,13 @@ curl --fail --location --silent --show-error --connect-timeout 15 --max-time 120
 printf '%s  %s\n' "$TASK_DIGEST" "$TASK_DOWNLOAD" | sha256sum --check
 install -m 700 "$TASK_DOWNLOAD" "$TASK_ROOT/nexttrace"
 install -m 700 "$TASK_SOURCE/scripts/detect_routes.py" "$TASK_ROOT/detect_routes.py"
-install -m 700 "$TASK_SOURCE/scripts/route_worker.py" "$TASK_ROOT/route_worker.py"
+for TASK_HELPER in route_worker.py collect_ip_quality.py nodequality_report.py netquality_route.py; do
+  install -m 700 "$TASK_SOURCE/scripts/$TASK_HELPER" "$TASK_ROOT/$TASK_HELPER"
+done
+install -d -m 700 "$TASK_ROOT/vendor/netquality"
+for TASK_HELPER in nexttrace_route.sh LICENSE UPSTREAM.json; do
+  install -m 600 "$TASK_SOURCE/scripts/vendor/netquality/$TASK_HELPER" "$TASK_ROOT/vendor/netquality/$TASK_HELPER"
+done
 # Preserve an explicitly prepared prefix on subsequent updates.
 if [ ! -f "$TASK_ROOT/remark-prefix.txt" ]; then
   : > "$TASK_ROOT/remark-prefix.txt"
@@ -64,10 +73,7 @@ ExecStart=/usr/bin/python3 /opt/yunshao-route/route_worker.py --nexttrace /opt/y
 Restart=on-failure
 RestartSec=15
 TimeoutStopSec=15
-NoNewPrivileges=true
 PrivateTmp=true
-ProtectHome=true
-ProtectSystem=strict
 ReadWritePaths=/opt/yunshao-route/state
 
 [Install]

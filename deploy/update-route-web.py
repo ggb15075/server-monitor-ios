@@ -37,7 +37,7 @@ def main():
     if os.geteuid() != 0:
         parser.error('Run as root on the existing VPS panel.')
     required = ['scripts/route_hub.py', 'scripts/route_jobs.py', 'scripts/ip_quality.py', 'scripts/native_quality.py', 'scripts/collect_ip_quality.py', 'scripts/detect_routes.py',
-                'scripts/route_worker.py', 'scripts/enroll_agent.py', 'scripts/netquality_route.py',
+                'scripts/route_worker.py', 'scripts/nodequality_report.py', 'scripts/enroll_agent.py', 'scripts/netquality_route.py',
                 'scripts/vendor/netquality/nexttrace_route.sh', 'scripts/vendor/netquality/LICENSE',
                 'scripts/vendor/netquality/UPSTREAM.json', 'assets/routes.js',
                 'assets/routes.css', 'deploy/route-hub.caddy', 'deploy/yunshao-route-hub.service',
@@ -46,9 +46,9 @@ def main():
         parser.error('The reviewed source tree is incomplete.')
     # Published versioned assets are immutable. Check every candidate before
     # touching service state, aliases or the web UI.
-    public = Path('/srv/yunshao-web/yunshao-routes/worker-v152')
+    public = Path('/srv/yunshao-web/yunshao-routes/worker-v154')
     public_sources = {name: source / 'scripts' / name for name in (
-        'detect_routes.py', 'route_worker.py', 'enroll_agent.py', 'collect_ip_quality.py',
+        'detect_routes.py', 'route_worker.py', 'enroll_agent.py', 'collect_ip_quality.py', 'nodequality_report.py',
         'netquality_route.py', 'vendor/netquality/nexttrace_route.sh',
         'vendor/netquality/LICENSE', 'vendor/netquality/UPSTREAM.json')}
     public_sources.update({'upgrade.sh': source / 'deploy/upgrade-route-worker.sh',
@@ -56,15 +56,15 @@ def main():
     for relative, origin in public_sources.items():
         target = public / relative
         if target.exists() and target.read_bytes() != origin.read_bytes():
-            raise ValueError('Versioned worker-v152 assets already exist with different bytes; publish a new version.')
+            raise ValueError('Versioned worker-v154 assets already exist with different bytes; publish a new version.')
     credentials = Path('/etc/yunshao-route-hub/credentials.json')
     caddy = Path('/etc/caddy/Caddyfile')
     if not credentials.is_file() or not caddy.is_file() or not Path('/opt/yunshao-route/nexttrace').is_file():
         parser.error('The existing YunShao panel and NextTrace are required.')
-    for filename in ['route_hub.py', 'route_jobs.py', 'ip_quality.py', 'native_quality.py', 'collect_ip_quality.py', 'detect_routes.py', 'route_worker.py', 'netquality_route.py']:
+    for filename in ['route_hub.py', 'route_jobs.py', 'ip_quality.py', 'native_quality.py', 'collect_ip_quality.py', 'nodequality_report.py', 'detect_routes.py', 'route_worker.py', 'netquality_route.py']:
         compile((source/'scripts'/filename).read_text(encoding='utf8'), filename, 'exec')
     run('bash', '-n', str(source/'deploy/upgrade-route-worker.sh'))
-    backup = Path('/var/backups/yunshao-routes') / datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ-web-v152')
+    backup = Path('/var/backups/yunshao-routes') / datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ-web-v154')
     backup.mkdir(parents=True, mode=0o700)
     snapshots = [caddy, Path('/opt/yunshao-route-hub'), Path('/srv/yunshao-web/yunshao-routes'),
                  Path('/etc/systemd/system/yunshao-route-hub.service')]
@@ -96,11 +96,11 @@ def main():
     # Public assets contain code and pinned checksums only, never registration
     # keys or the hub's administrator identity.
     worker_script = (source/'deploy/upgrade-route-worker.sh').read_text(encoding='utf8')
-    worker_script = worker_script.replace('__YUNSHAO_ASSET_BASE__', '/yunshao-routes/worker-v152')
+    worker_script = worker_script.replace('__YUNSHAO_ASSET_BASE__', '/yunshao-routes/worker-v154')
     write(web/'upgrade-route-worker.sh', worker_script, 0o644)
-    bundle = web/'worker-v152'
+    bundle = web/'worker-v154'
     bundle.mkdir(exist_ok=True, mode=0o755)
-    for name in ['detect_routes.py', 'route_worker.py', 'enroll_agent.py', 'collect_ip_quality.py', 'netquality_route.py',
+    for name in ['detect_routes.py', 'route_worker.py', 'enroll_agent.py', 'collect_ip_quality.py', 'nodequality_report.py', 'netquality_route.py',
                  'vendor/netquality/nexttrace_route.sh', 'vendor/netquality/LICENSE', 'vendor/netquality/UPSTREAM.json']:
         write(bundle/name, (source/'scripts'/name).read_bytes(), 0o644)
         for directory in (bundle/name).parents:
@@ -127,10 +127,10 @@ def main():
     run('systemctl', 'daemon-reload')
     run('systemctl', 'restart', 'yunshao-route-hub.service')
     run('systemctl', 'reload', 'caddy')
-    fragment = ('<!-- yunshao-route-ui-v152 -->\n'
-                '<link rel="stylesheet" href="/yunshao-routes/routes.css?v=1.5.2">\n'
-                '<script defer src="/yunshao-routes/routes.js?v=1.5.2"></script>\n'
-                '<!-- /yunshao-route-ui-v152 -->')
+    fragment = ('<!-- yunshao-route-ui-v154 -->\n'
+                '<link rel="stylesheet" href="/yunshao-routes/routes.css?v=1.5.4">\n'
+                '<script defer src="/yunshao-routes/routes.js?v=1.5.4"></script>\n'
+                '<!-- /yunshao-route-ui-v154 -->')
     custom = re.sub(r'<!-- yunshao-route-ui-v\d+ -->.*?<!-- /yunshao-route-ui-v\d+ -->',
                     '', custom, flags=re.S).rstrip() + '\n' + fragment
     rpc.call('admin:editSettings', {'custom_body': custom})

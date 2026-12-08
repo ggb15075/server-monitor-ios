@@ -90,8 +90,10 @@ actor KomariClient {
         try await diagnostic("ip-quality", nodeID: nodeID)
     }
 
-    func runRoutes(nodeID: String) async throws -> RouteRunResponse {
-        try await diagnostic("run", body: ["uuid": nodeID, "direction": "both"])
+    func runRoutes(nodeID: String, includeNodeQuality: Bool = false) async throws -> RouteRunResponse {
+        var body: [String: Any] = ["uuid": nodeID, "direction": "both"]
+        if includeNodeQuality { body["include_nodequality"] = true }
+        return try await diagnostic("run", body: body)
     }
 
     func runIPQuality(nodeID: String) async throws -> IPQualityRunResponse {
@@ -99,18 +101,19 @@ actor KomariClient {
     }
 
     func routeReport(_ job: RouteJob) async throws -> RouteReportDocument {
-        guard let endpoint = RouteReportLink.resolve(job.reportUrl, panelURL: panelURL) else { throw MonitorError.invalidResponse }
+        guard job.hasFullReport,
+              let endpoint = RouteReportLink.resolveData(job.reportDataUrl, reportURL: job.reportUrl, panelURL: panelURL)
+        else { throw MonitorError.invalidResponse }
         var request = URLRequest(url: endpoint)
-        request.setValue("text/html", forHTTPHeaderField: "Accept")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
         if !token.isEmpty { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
         let (data, response) = try await session.data(for: request)
         try Task.checkCancellation()
         guard let response = response as? HTTPURLResponse else { throw MonitorError.invalidResponse }
         if [401, 403].contains(response.statusCode) { throw MonitorError.unauthorized }
         guard response.statusCode == 200 else { throw MonitorError.http(response.statusCode) }
-        guard response.mimeType?.lowercased() == "text/html", data.count <= 2 * 1024 * 1024,
-              let html = String(data: data, encoding: .utf8), !html.isEmpty else { throw MonitorError.invalidResponse }
-        return RouteReportDocument(html: html)
+        guard response.mimeType?.lowercased() == "application/json" else { throw MonitorError.invalidResponse }
+        return try NodeQualityReportRenderer.document(data: data, job: job)
     }
 
     private func diagnostic<T: Decodable>(_ path: String, nodeID: String? = nil,

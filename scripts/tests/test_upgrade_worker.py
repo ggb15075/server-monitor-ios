@@ -74,7 +74,7 @@ class UpgradeWorkerTests(unittest.TestCase):
         config = agent / "config.json"
         config.write_bytes(b'{"token":"unchanged-node-identity"}')
         (root / "nexttrace").write_bytes(b"unchanged-nexttrace")
-        for name in ("detect_routes.py", "route_worker.py", "collect_ip_quality.py"):
+        for name in ("detect_routes.py", "route_worker.py", "collect_ip_quality.py", "nodequality_report.py"):
             (source / "scripts" / name).write_bytes(("# new " + name + "\n").encode())
             if native_exists or name != "collect_ip_quality.py":
                 (root / name).write_bytes(("# old " + name + "\n").encode())

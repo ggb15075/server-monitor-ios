@@ -33,7 +33,7 @@ struct RouteReportView: View {
             }
         }
         .background(MonitorStyle.background)
-        .navigationTitle("线路报告")
+        .navigationTitle("完整检测报告")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .navigationBarLeading) {
@@ -41,7 +41,7 @@ struct RouteReportView: View {
             }
             ToolbarItem(placement: .principal) {
                 VStack(spacing: 1) {
-                    Text("线路报告").font(.headline)
+                    Text("完整检测报告").font(.headline)
                     Text(nodeName).font(.system(size: 9)).foregroundColor(.secondary).lineLimit(1)
                 }
             }
@@ -51,7 +51,7 @@ struct RouteReportView: View {
                     .disabled(loading)
             }
         }
-        .task(id: "\(job.id)-\(job.reportUrl ?? "")") { await load() }
+        .task(id: "\(job.id)-\(job.reportDataUrl ?? "")") { await load() }
         .onChange(of: store.connectionID) { _ in dismiss() }
     }
 
@@ -61,7 +61,7 @@ struct RouteReportView: View {
         let connection = store.connectionID
         defer { loading = false }
         do {
-            guard job.hasReport else { throw MonitorError.http(404) }
+            guard job.hasFullReport else { throw MonitorError.http(404) }
             let current: RouteJob
             if job.isReportExpired() { current = try await refreshedJob() }
             else { current = job }
@@ -98,7 +98,7 @@ struct RouteReportView: View {
 
     private func refreshedJob() async throws -> RouteJob {
         let status = try await store.fetchRouteStatus(nodeID: job.uuid)
-        guard let refreshed = status.jobs.first(where: { $0.id == job.id && $0.hasReport }) else { throw MonitorError.http(410) }
+        guard let refreshed = status.completeReport(nodeID: job.uuid), refreshed.id == job.id else { throw MonitorError.http(410) }
         return refreshed
     }
 }

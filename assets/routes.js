@@ -20,7 +20,7 @@
   const state = { nodes: new Map(), jobs: [], fetchedAt: 0, fetching: false, timer: 0, path: location.pathname,
     statusFetching: false, statusAt: 0, pollTimer: 0, pollUntil: 0, pollExpired: false,
     submitting: new Set(), messages: new Map(), canRun: null, statusUnavailable: false, schedule: null,
-    workers: null, modal: null, quality: new Map(), qualityConfigured: false, qualityCanRun: null,
+    workers: null, nodequalityAvailable: false, modal: null, quality: new Map(), qualityConfigured: false, qualityCanRun: null,
     qualitySchedule: null, qualityAt: 0, qualityFetching: false, qualityUnavailable: false,
     qualitySubmitting: new Set(), qualityMessages: new Map(), qualityPoll: 0, qualityPollUntil: 0, qualitySaving: false };
   const dateFormat = new Intl.DateTimeFormat("zh-CN", { timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit",
@@ -185,23 +185,24 @@
     });
     return Array.from(latest.values());
   }
-  function safeReportURL(value) {
+  function safeReportURL(value, data) {
     if (typeof value !== "string" || value.length < 20 || value.length > 256) return null;
     try {
       const url = new URL(value, location.origin);
       if (url.origin !== location.origin || url.username || url.password || url.search || url.hash) return null;
-      if (!/^\/api\/yunshao\/routes\/reports\/[A-Za-z0-9_-]{24,80}$/.test(url.pathname)) return null;
+      const path = data ? /^\/api\/yunshao\/routes\/reports\/[A-Za-z0-9_-]{24,80}\/data$/ : /^\/api\/yunshao\/routes\/reports\/[A-Za-z0-9_-]{24,80}$/;
+      if (!path.test(url.pathname)) return null;
       return url.pathname;
     } catch (_) { return null; }
   }
   function reportLinks(uuid) {
-    const jobs = scopeJobs(uuid).filter(function (job) { return job.status === "succeeded"; });
-    if (!jobs.length) return null;
+    if (!uuid) return null;
+    const job = state.jobs.find(function (item) { return item.uuid === uuid && item.direction === "nodequality" && item.status === "succeeded"; });
+    if (!job) return null;
     const box = element("div", "ys-route-reports");
-    jobs.forEach(function (job) {
       const expired = job.report_expires_at && Date.parse(job.report_expires_at) <= Date.now();
       const url = !expired && job.report_state === "available" ? safeReportURL(job.report_url) : null;
-      const label = job.direction === "return" ? "回程报告" : "去程报告";
+      const label = "完整检测报告";
       if (url) {
         const link = element("a", "ys-route-report-link", "查看" + label);
         link.href = url; link.setAttribute("aria-label", "查看" + label); box.appendChild(link);
@@ -212,7 +213,6 @@
       } else if (expired || job.report_state === "expired") {
         box.appendChild(element("span", "ys-route-report-muted", label + "已过期 · 刷新结果获取新链接"));
       }
-    });
     return box.children.length ? box : null;
   }
   function isBusy(uuid) { return state.submitting.has("all") || state.submitting.has(uuid || "all") || scopeJobs(uuid).some(function (job) { return ACTIVE.has(job.status); }); }
@@ -239,7 +239,7 @@
   function jobProgress(job) {
     const stages = { queued: "等待领取", collecting: "节点采集中", upload_pending: "等待上传结果", completed: "已完成", interrupted: "执行中断", failed: "检测失败", timed_out: "已超时" };
     if (!job.stage) return "";
-    const pieces = [job.direction === "return" ? "回程" : "去程", stages[job.stage] || "执行中"];
+    const pieces = [job.direction === "nodequality" ? "完整检测报告" : job.direction === "return" ? "回程" : "去程", stages[job.stage] || "执行中"];
     if (job.progress !== null) pieces.push(job.progress + "%");
     if (job.elapsed_seconds !== null) pieces.push("已用 " + Math.floor(job.elapsed_seconds / 60) + " 分 " + job.elapsed_seconds % 60 + " 秒");
     if (Number.isFinite(Date.parse(job.heartbeat_at))) pieces.push("最近心跳 " + dateFormat.format(new Date(job.heartbeat_at)) + " 北京时间");
@@ -642,14 +642,14 @@
   }
   function normalizeJobs(jobs) {
     if (!Array.isArray(jobs)) return [];
-    return jobs.slice(0, 2000).filter(function (job) { return job && typeof job.id === "string" && typeof job.uuid === "string" && ["forward", "return"].includes(job.direction) && ["queued", "running", "succeeded", "failed"].includes(job.status); }).map(function (job) {
+    return jobs.slice(0, 2000).filter(function (job) { return job && typeof job.id === "string" && typeof job.uuid === "string" && ["forward", "return", "nodequality"].includes(job.direction) && ["queued", "running", "succeeded", "failed"].includes(job.status); }).map(function (job) {
       return { id: text(job.id, 128), uuid: text(job.uuid, 128), direction: job.direction, status: job.status, created_at: text(job.created_at, 64), started_at: text(job.started_at, 64), finished_at: text(job.finished_at, 64), error: text(job.error, 512),
         stage: ["queued", "collecting", "upload_pending", "completed", "interrupted", "failed", "timed_out"].includes(job.stage) ? job.stage : "",
         progress: Number.isInteger(job.progress) && job.progress >= 0 && job.progress <= 100 ? job.progress : null,
         heartbeat_at: text(job.heartbeat_at, 64), hard_deadline: text(job.hard_deadline, 64),
         elapsed_seconds: Number.isInteger(job.elapsed_seconds) && job.elapsed_seconds >= 0 ? job.elapsed_seconds : null,
         report_id: typeof job.report_id === "string" && /^[A-Za-z0-9_-]{24,80}$/.test(job.report_id) ? job.report_id : null,
-        report_url: safeReportURL(job.report_url), report_data_url: safeReportURL(job.report_data_url),
+        report_url: safeReportURL(job.report_url), report_data_url: safeReportURL(job.report_data_url, true),
         report_expires_at: text(job.report_expires_at, 64),
         report_state: ["available", "expired", "revoked", "unavailable"].includes(job.report_state) ? job.report_state : "unavailable" };
     });
@@ -668,8 +668,10 @@
       const detail = instanceID(location.href), result = await requestJSON("/api/yunshao/routes/status" + (detail ? "?uuid=" + encodeURIComponent(detail) : "")), body = result.body;
       if (!result.response.ok || !body || !Array.isArray(body.jobs)) { state.statusUnavailable = true; if (result.response.status === 401 || result.response.status === 403) state.canRun = false; return; }
       state.statusUnavailable = false; if (typeof body.can_run === "boolean") state.canRun = body.can_run;
+      state.nodequalityAvailable = body.nodequality_available === true;
       const previous = new Map(state.jobs.map(function (job) { return [job.id, job.status]; }));
-      state.jobs = normalizeJobs(body.jobs); state.schedule = body.schedule && typeof body.schedule === "object" ? { next_run_at: text(body.schedule.next_run_at, 64) } : null;
+      const allJobs = body.jobs.concat(Array.isArray(body.full_reports) ? body.full_reports : [], body.full_report ? [body.full_report] : [], body.full_report_job ? [body.full_report_job] : []);
+      state.jobs = Array.from(new Map(normalizeJobs(allJobs).map(function (job) { return [job.id, job]; })).values()); state.schedule = body.schedule && typeof body.schedule === "object" ? { next_run_at: text(body.schedule.next_run_at, 64) } : null;
       state.workers = body.workers && typeof body.workers === "object" && !Array.isArray(body.workers) ? body.workers : null;
       if (state.jobs.some(function (job) { return !ACTIVE.has(job.status) && ACTIVE.has(previous.get(job.id)); })) { state.messages.clear(); refresh(true); }
     } catch (_) { state.statusUnavailable = true; }
@@ -679,7 +681,9 @@
     const scope = uuid || "all"; if (isBusy(uuid)) return;
     state.submitting.add(scope); state.messages.delete(scope); schedule();
     try {
-      const result = await requestJSON("/api/yunshao/routes/run", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(uuid ? { uuid: uuid, direction: "both" } : { all: true, direction: "both" }) });
+      const request = uuid ? { uuid: uuid, direction: "both" } : { all: true, direction: "both" };
+      if (state.nodequalityAvailable) request.include_nodequality = true;
+      const result = await requestJSON("/api/yunshao/routes/run", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(request) });
       if (result.response.status === 401 || result.response.status === 403) { state.canRun = false; state.messages.set(scope, "请先登录面板管理员账号，再手动检测。"); }
       else if (!result.response.ok || !result.body || result.body.status !== "success") { state.messages.set(scope, result.response.status === 409 ? "已有检测任务，请刷新查看进度。" : "暂时无法启动检测，请稍后重试。"); }
       else {

@@ -21,7 +21,10 @@ struct NodeNetworkView: View {
     @State private var selectedReport: RouteJob?
 
     private var qualityNode: IPQualityNode? { quality?.nodes[node.id] }
-    private var routeBusy: Bool { submittingRoute || (routes?.jobs.contains { $0.uuid == node.id && $0.isActive } ?? false) }
+    private var routeBusy: Bool {
+        let fullReportBusy = routes?.fullReportJob?.uuid == node.id && routes?.fullReportJob?.isActive == true
+        return submittingRoute || (routes?.jobs.contains { $0.uuid == node.id && $0.isActive } ?? false) || fullReportBusy
+    }
     private var qualityBusy: Bool { submittingQuality || qualityNode?.isBusy == true }
     private var taskID: String { "\(store.connectionID)-\(node.id)-\(scenePhase == .active)" }
 
@@ -100,21 +103,14 @@ struct NodeNetworkView: View {
                     timestamp(job.finishedAt == nil ? "提交" : "完成", job.finishedAt ?? job.createdAt)
                 }
             }
-            if !latestReports.isEmpty {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("完整检测报告").font(.system(size: 12, weight: .semibold))
-                    ForEach(latestReports) { job in
-                        Button { selectedReport = job } label: {
-                            HStack {
-                                Label("查看报告 · \(job.directionTitle)", systemImage: "doc.text.magnifyingglass")
-                                Spacer()
-                                Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold))
-                            }.font(.system(size: 12, weight: .medium)).padding(.vertical, 6)
-                        }.buttonStyle(.bordered).tint(MonitorStyle.mint)
-                        timestamp("检测完成", job.finishedAt)
-                    }
-                    note("报告由面板保存，点击后在 App 内显示完整路径与证据。")
-                }
+            if let report = routes?.completeReport(nodeID: node.id) {
+                Button { selectedReport = report } label: {
+                    HStack {
+                        Label("查看完整检测报告", systemImage: "doc.text.magnifyingglass")
+                        Spacer()
+                        Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold))
+                    }.font(.system(size: 12, weight: .medium)).padding(.vertical, 6)
+                }.buttonStyle(.bordered).tint(MonitorStyle.mint)
             }
             if let seen = routes?.workerLastSeen { timestamp("节点采集服务最近连接", seen) }
             RouteDirectionPanel(direction: .forward, measurement: node.routeReport?.forward, detailed: true)
@@ -125,14 +121,13 @@ struct NodeNetworkView: View {
 
     private var latestJobs: [RouteJob] {
         var directions = Set<String>()
-        return Array((routes?.jobs ?? []).filter { $0.uuid == node.id && directions.insert($0.direction).inserted }.prefix(2))
-    }
-
-    private var latestReports: [RouteJob] {
-        var directions = Set<String>()
-        return Array((routes?.jobs ?? []).filter {
-            $0.uuid == node.id && $0.hasReport && directions.insert($0.direction).inserted
+        var latest = Array((routes?.jobs ?? []).filter {
+            $0.uuid == node.id && ["forward", "return"].contains($0.direction) && directions.insert($0.direction).inserted
         }.prefix(2))
+        if let reportJob = routes?.fullReportJob, reportJob.uuid == node.id, reportJob.direction == "nodequality" {
+            latest.append(reportJob)
+        }
+        return latest
     }
 
     private var qualityContent: some View {
@@ -350,7 +345,7 @@ struct NodeNetworkView: View {
         routeOperation = Task {
             defer { submittingRoute = false }
             do {
-                let result = try await store.runRoutes(nodeID: node.id)
+                let result = try await store.runRoutes(nodeID: node.id, includeNodeQuality: routes?.nodequalityAvailable == true)
                 guard !Task.isCancelled else { return }
                 routeMessage = result.jobs.isEmpty ? "任务已存在，正在刷新状态。" : "双向线路任务已提交，等待测点和节点完成。"
                 await refreshRoutes()

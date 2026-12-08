@@ -295,7 +295,7 @@ async function page(options = {}) {
       calls.push({ url, settings });
       let result, code = 200;
       if (url === "/api/rpc2") result = { result: { "node-1": { name: "测试节点", public_remark: payload, token: "must-not-retain" } } };
-      else if (url.startsWith("/api/yunshao/routes/status")) result = { can_run: options.canRun !== false, jobs, schedule: { next_run_at: "2026-12-08T00:00:00Z" } };
+      else if (url.startsWith("/api/yunshao/routes/status")) result = { can_run: options.canRun !== false, nodequality_available: options.nodequalityAvailable === true, jobs, full_reports: options.fullReports || [], schedule: { next_run_at: "2026-12-08T00:00:00Z" } };
       else if (url === "/api/yunshao/routes/ip-quality") { code = options.qualityStatus || 200; result = { status: "success", can_run: options.canRun !== false, configured: { proxycheck: qualityConfigured }, schedule: { next_run_at: "2026-12-07T15:00:00Z" }, nodes: { "node-1": quality } }; }
       else if (url === "/api/yunshao/routes/ip-quality/run") {
         code = options.reject ? 403 : 202; const queued = options.centralQueued ?? 1, nativeQueued = options.nativeQueued ?? 0;
@@ -386,8 +386,8 @@ test("active route progress and heartbeat are visible while the previous report 
 });
 test("completed jobs expose only safe same-origin report links in the details view", async () => {
   const future = new Date(Date.now() + 60 * 60 * 1000).toISOString();
-  const view = await page({ home: true, jobs: [
-    { id: "report-return", uuid: "node-1", direction: "return", status: "succeeded", created_at: "2026-12-08T07:00:00Z", finished_at: "2026-12-08T07:01:00Z",
+  const view = await page({ home: true, fullReports: [
+    { id: "report-full", uuid: "node-1", direction: "nodequality", status: "succeeded", created_at: "2026-12-08T07:00:00Z", finished_at: "2026-12-08T07:01:00Z",
       report_id: "report_token_12345678901234567890", report_url: "/api/yunshao/routes/reports/report_token_12345678901234567890", report_data_url: "/api/yunshao/routes/reports/report_token_12345678901234567890/data", report_expires_at: future, report_state: "available" },
     { id: "report-forward", uuid: "node-1", direction: "forward", status: "succeeded", created_at: "2026-12-08T07:00:01Z", finished_at: "2026-12-08T07:01:01Z",
       report_url: "https://evil.example/api/yunshao/routes/reports/report_token_12345678901234567890", report_expires_at: future, report_state: "available" },
@@ -397,14 +397,14 @@ test("completed jobs expose only safe same-origin report links in the details vi
   const dialog = view.body.querySelector("dialog"), links = dialog.querySelectorAll(".ys-route-report-link");
   assert.equal(links.length, 1);
   assert.equal(links[0].getAttribute("href"), "/api/yunshao/routes/reports/report_token_12345678901234567890");
-  assert.match(links[0].textContent, /回程报告/);
+  assert.match(links[0].textContent, /完整检测报告/);
   assert.doesNotMatch(dialog.textContent, /evil\.example/);
   assert.doesNotMatch(dialog.textContent, /管理员|token/);
 });
 test("expired and revoked reports remain explicit without rendering an unsafe link", async () => {
   const past = new Date(Date.now() - 60 * 60 * 1000).toISOString();
   const view = await page({ home: true, jobs: [
-    { id: "expired", uuid: "node-1", direction: "return", status: "succeeded", created_at: "2026-12-08T07:00:00Z", finished_at: "2026-12-08T07:01:00Z",
+    { id: "expired", uuid: "node-1", direction: "nodequality", status: "succeeded", created_at: "2026-12-08T07:00:00Z", finished_at: "2026-12-08T07:01:00Z",
       report_url: "/api/yunshao/routes/reports/report_token_12345678901234567890", report_expires_at: past, report_state: "available" },
     { id: "revoked", uuid: "node-1", direction: "forward", status: "succeeded", created_at: "2026-12-08T07:00:01Z", finished_at: "2026-12-08T07:01:01Z",
       report_url: "/api/yunshao/routes/reports/report_token_12345678901234567891", report_expires_at: past, report_state: "revoked" }
@@ -412,8 +412,16 @@ test("expired and revoked reports remain explicit without rendering an unsafe li
   view.card.querySelector(".ys-route-details-button").click(); await view.flush();
   const dialog = view.body.querySelector("dialog");
   assert.equal(dialog.querySelectorAll(".ys-route-report-link").length, 0);
-  assert.match(dialog.textContent, /回程报告已过期 · 刷新结果获取新链接/);
-  assert.match(dialog.textContent, /去程报告已撤销/);
+  assert.match(dialog.textContent, /完整检测报告已过期 · 刷新结果获取新链接/);
+  assert.doesNotMatch(dialog.textContent, /去程报告/);
+});
+
+test("the existing manual detection includes the full report only for a capable node", async () => {
+  const view = await page({ nodequalityAvailable: true });
+  view.body.querySelector(".ys-route-button").click(); await view.flush();
+  const runs = view.calls.filter(call => call.url.endsWith("/run"));
+  assert.equal(runs.length, 1);
+  assert.deepEqual(JSON.parse(runs[0].settings.body), { uuid: "node-1", direction: "both", include_nodequality: true });
 });
 test("manual click submits once with the session, disables duplicates and refreshes completion", async () => {
   const view = await page(), button = view.body.querySelector(".ys-route-button");

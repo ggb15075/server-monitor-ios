@@ -21,6 +21,7 @@ BEIJING = timezone(timedelta(hours=8), "Asia/Shanghai")
 ACTIVE = ("queued", "running")
 LEASE = timedelta(minutes=15)
 MAX_RUNTIME = timedelta(minutes=45)
+NODEQUALITY_RUNTIME = timedelta(hours=2)
 RUNNING_STAGES = {"collecting": 1, "upload_pending": 2}
 REPORT_LINK_TTL = timedelta(hours=24)
 
@@ -84,6 +85,9 @@ class RouteJobs:
                                  ("report_revoked_at", "TEXT")):
             if name not in columns:
                 self.db.execute(f"ALTER TABLE route_jobs ADD COLUMN {name} {definition}")
+        worker_columns = {row[1] for row in self.db.execute("PRAGMA table_info(route_workers)")}
+        if "capabilities" not in worker_columns:
+            self.db.execute("ALTER TABLE route_workers ADD COLUMN capabilities TEXT NOT NULL DEFAULT '[]'")
         self.db.execute("UPDATE route_jobs SET hard_deadline=strftime('%Y-%m-%dT%H:%M:%SZ',started_at,'+45 minutes') "
                         "WHERE status='running' AND started_at IS NOT NULL AND hard_deadline IS NULL")
         self.db.commit()
@@ -182,8 +186,10 @@ class RouteJobs:
             raise JobError("一次最多检测 1000 台服务器。")
         for identifier, node in nodes.items():
             for direction in directions:
-                if direction not in {"forward", "return"}:
+                if direction not in {"forward", "return", "nodequality"}:
                     raise JobError("未知检测方向。")
+                if direction == "nodequality" and (trigger != "manual" or identifier not in self._capable(db, now, {identifier})):
+                    continue
                 existing = db.execute("SELECT * FROM route_jobs WHERE uuid=? AND direction=? "
                     "AND status IN ('queued','running')", (identifier, direction)).fetchone()
                 if existing:
@@ -222,45 +228,74 @@ class RouteJobs:
             last = self.db.execute("SELECT value FROM route_schedule WHERE key='last_beijing_day'").fetchone()
             return last is None or last[0] < local.date().isoformat()
 
-    def claim(self, direction: str, now: datetime, identifier: str | None = None) -> dict | None:
+    @staticmethod
+    def _seen(db, identifier: str, now: datetime, capabilities=None) -> None:
+        if capabilities is None:
+            db.execute("INSERT INTO route_workers(uuid,last_seen) VALUES(?,?) ON CONFLICT(uuid) "
+                       "DO UPDATE SET last_seen=excluded.last_seen", (identifier, stamp(now)))
+        else:
+            db.execute("INSERT INTO route_workers(uuid,last_seen,capabilities) VALUES(?,?,?) ON CONFLICT(uuid) "
+                       "DO UPDATE SET last_seen=excluded.last_seen,capabilities=excluded.capabilities",
+                       (identifier, stamp(now), json.dumps(capabilities)))
+
+    @staticmethod
+    def _capable(db, now: datetime, identifiers: set[str]) -> set[str]:
+        result = set()
+        for row in db.execute("SELECT uuid,capabilities FROM route_workers WHERE last_seen>=?", (stamp(now - LEASE),)):
+            if row["uuid"] in identifiers and "nodequality" in json.loads(row["capabilities"]):
+                result.add(row["uuid"])
+        return result
+
+    def claim(self, direction: str, now: datetime, identifier: str | None = None, *, capabilities=None) -> dict | None:
+        if direction not in {"forward", "return", "nodequality"}:
+            raise JobError("未知检测方向。")
+        if capabilities is not None and (not isinstance(capabilities, list)
+                or any(item != "nodequality" for item in capabilities) or len(capabilities) > 1):
+            raise JobError("未知节点能力。")
         with self.transaction() as db:
             self._expire(db, now)
             if identifier is not None:
-                db.execute("INSERT OR REPLACE INTO route_workers VALUES(?,?)", (identifier, stamp(now)))
+                self._seen(db, identifier, now, capabilities)
+            capable = identifier is not None and identifier in self._capable(db, now, {identifier})
+            if direction == "nodequality" and not capable:
+                return None
             query = "SELECT * FROM route_jobs WHERE direction=? AND status='queued'"
             params = [direction]
             if identifier is not None:
                 query += " AND uuid=?"
                 params.append(identifier)
                 # Do not assign a second job to a busy worker.
-                running = db.execute("SELECT * FROM route_jobs WHERE uuid=? AND direction=? AND status='running'",
-                                     (identifier, direction)).fetchone()
+                worker_directions = ("return", "nodequality") if direction != "forward" else (direction,)
+                running = db.execute("SELECT * FROM route_jobs WHERE uuid=? AND direction IN ("
+                                     + ",".join("?" for _ in worker_directions) + ") AND status='running'",
+                                     (identifier, *worker_directions)).fetchone()
                 if running:
                     # A lost claim response must not strand the task. The node
                     # worker holds a local process lock and polls serially, so
                     # repeat polling resumes the same capability without
                     # extending its original lease.
-                    return dict(running)
+                    return dict(running) if running["direction"] != "nodequality" or capable else None
             row = db.execute(query + " ORDER BY created_at,id LIMIT 1", params).fetchone()
             if row is None:
                 return None
+            runtime = NODEQUALITY_RUNTIME if direction == "nodequality" else MAX_RUNTIME
             db.execute("UPDATE route_jobs SET status='running',stage='collecting',started_at=?,lease_until=?,"
                        "heartbeat_at=?,hard_deadline=? WHERE id=?",
-                       (stamp(now), stamp(now + LEASE), stamp(now), stamp(now + MAX_RUNTIME), row["id"]))
+                       (stamp(now), stamp(now + LEASE), stamp(now), stamp(now + runtime), row["id"]))
             return dict(db.execute("SELECT * FROM route_jobs WHERE id=?", (row["id"],)).fetchone())
 
     def heartbeat(self, job_id: str, identifier: str, now: datetime, *, stage: str,
-                  progress: int | None = None) -> dict:
+                  progress: int | None = None, direction: str = "return") -> dict:
         """Renew only a live, node-bound return capability, never its hard limit."""
-        if (not isinstance(job_id, str) or len(job_id) > 64 or not isinstance(stage, str) or stage not in RUNNING_STAGES
+        if (direction not in {"return", "nodequality"} or not isinstance(job_id, str) or len(job_id) > 64 or not isinstance(stage, str) or stage not in RUNNING_STAGES
                 or progress is not None and (type(progress) is not int or not 0 <= progress <= 100)):
             raise JobError("无效检测心跳。")
         invalid = False
         result = None
         with self.transaction() as db:
             self._expire(db, now)
-            row = db.execute("SELECT * FROM route_jobs WHERE id=? AND uuid=? AND direction='return'",
-                             (job_id, identifier)).fetchone()
+            row = db.execute("SELECT * FROM route_jobs WHERE id=? AND uuid=? AND direction=?",
+                             (job_id, identifier, direction)).fetchone()
             if (row is None or row["status"] != "running" or not row["hard_deadline"]
                     or row["hard_deadline"] <= stamp(now)):
                 invalid = True
@@ -277,7 +312,7 @@ class RouteJobs:
                 deadline = datetime.fromisoformat(row["hard_deadline"].replace("Z", "+00:00"))
                 db.execute("UPDATE route_jobs SET heartbeat_at=?,lease_until=?,stage=?,progress=? WHERE id=?",
                     (stamp(now), min(stamp(now + LEASE), stamp(deadline)), next_stage, next_progress, job_id))
-                db.execute("INSERT OR REPLACE INTO route_workers VALUES(?,?)", (identifier, stamp(now)))
+                self._seen(db, identifier, now)
                 result = self.public(db.execute("SELECT * FROM route_jobs WHERE id=?", (job_id,)).fetchone(), now)
         if invalid:
             raise JobError("任务已失效，请重新检测。")
@@ -374,7 +409,8 @@ class RouteJobs:
             recent.sort(key=order, reverse=True)
             unique = {row["id"]: row for row in required}
             unique.update({row["id"]: row for row in recent[:history_limit]})
-            selected = [self.public(row, now) for row in sorted(unique.values(), key=order, reverse=True)]
+            selected = [self.public(row, now) for row in sorted(unique.values(), key=order, reverse=True)
+                        if row["direction"] != "nodequality"]
             for item in selected:
                 item.update(self._report_link(db, item["id"], now))
             worker = db.execute("SELECT last_seen FROM route_workers WHERE uuid=?", (identifier,)).fetchone()
@@ -384,7 +420,28 @@ class RouteJobs:
                 placeholders = ",".join("?" for _ in chunk)
                 for row in db.execute(f"SELECT uuid,last_seen FROM route_workers WHERE uuid IN ({placeholders})", chunk):
                     workers[row["uuid"]] = {"last_seen": row["last_seen"]}
+            full_jobs, full_success = [], []
+            for node_id in identifiers:
+                latest = db.execute("SELECT * FROM route_jobs WHERE uuid=? AND direction='nodequality' "
+                                    "ORDER BY created_at DESC,rowid DESC LIMIT 1", (node_id,)).fetchone()
+                success = db.execute("SELECT * FROM route_jobs WHERE uuid=? AND direction='nodequality' "
+                                     "AND status='succeeded' AND report IS NOT NULL AND report_revoked_at IS NULL "
+                                     "ORDER BY finished_at DESC,rowid DESC LIMIT 1", (node_id,)).fetchone()
+                if latest is not None: full_jobs.append(latest)
+                if success is not None: full_success.append(success)
+            latest = max(full_jobs, key=lambda row: row["created_at"], default=None)
+            success = max(full_success, key=lambda row: row["finished_at"], default=None)
+            full_reports = []
+            for row in sorted(full_success, key=lambda item: item["finished_at"], reverse=True):
+                reference = self.public(row, now)
+                reference.update(self._report_link(db, row["id"], now))
+                full_reports.append(reference)
+            full_report = next((item for item in full_reports if success is not None and item["id"] == success["id"]), None)
             return {"schedule": schedule(now), "jobs": selected,
+                    "nodequality_available": bool(self._capable(db, now, set(identifiers))),
+                    "full_report": full_report,
+                    "full_reports": full_reports,
+                    "full_report_job": self.public(latest, now) if latest is not None else None,
                     "worker_last_seen": worker[0] if worker else None,
                     "workers": workers}
 

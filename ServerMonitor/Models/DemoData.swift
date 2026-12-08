@@ -28,27 +28,64 @@ enum DemoData {
         let time = ISO8601DateFormatter().string(from: Date())
         let jobs: [[String: Any]] = ["forward", "return"].map { direction in
             ["id": "demo-\(direction)", "uuid": nodeID, "direction": direction, "status": "succeeded",
-             "trigger": "manual", "created_at": time, "finished_at": time,
-             "report_id": "demo-\(direction)", "report_url": "/api/yunshao/routes/reports/demo-\(direction)",
-             "report_expires_at": ISO8601DateFormatter().string(from: Date().addingTimeInterval(86400))]
+             "trigger": "manual", "created_at": time, "finished_at": time]
         }
+        let full = fullReportReference(nodeID: nodeID, time: time)
         let payload: [String: Any] = ["status": "success", "can_run": false, "jobs": jobs,
+            "nodequality_available": true, "full_report": full, "full_report_job": full,
             "worker_last_seen": time, "schedule": ["timezone": "Asia/Shanghai", "daily_at": "08:00", "enabled": true]]
         return try KomariClient.decodeDiagnostic(RouteStatusResponse.self, data: JSONSerialization.data(withJSONObject: payload))
     }
 
-    static func routeReportHTML(direction: String) -> String {
-        let title = direction == "forward" ? "去程线路报告" : "回程线路报告"
-        return #"""
-        <!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><style>
-        :root{color-scheme:light}*{box-sizing:border-box}body{margin:0;background:#f2f2f7;color:#1c1c1e;font:15px -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif}main{max-width:680px;margin:0 auto;padding:18px 16px 34px}.eyebrow{color:#7a7a80;font-size:12px}.title{font-size:25px;font-weight:700;margin:4px 0 16px}.card{background:#fff;border-radius:18px;padding:16px;margin:12px 0;box-shadow:0 1px 3px #0000000d}.grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}.item{background:#f7f7fa;border-radius:12px;padding:11px}.label{color:#7a7a80;font-size:11px}.value{font-weight:650;margin-top:4px}.ok{color:#0a9f72}.warning{color:#d97916}.hop{display:flex;gap:10px;align-items:flex-start;border-top:1px solid #ededf0;padding:11px 0}.hop:first-child{border-top:0}.ttl{color:#7a7a80;min-width:24px}.mono{font-family:ui-monospace,Menlo,monospace;font-size:13px;word-break:break-all}.muted{color:#7a7a80;font-size:12px;line-height:1.5}</style></head><body><main><div class="eyebrow">演示数据 · 云哨线路检测</div><div class="title">\#(title)</div><div class="card"><div class="grid"><div class="item"><div class="label">节点</div><div class="value">HHost.LA.China-Optimized</div></div><div class="item"><div class="label">状态</div><div class="value ok">检测完成</div></div><div class="item"><div class="label">协议</div><div class="value">IPv4</div></div><div class="item"><div class="label">报告</div><div class="value">仅供界面预览</div></div></div></div><div class="card"><div class="label">摘要</div><p class="value">演示数据，不代表真实线路或当前节点状态。</p><p class="muted">完整版本会在这里展示运营商、ASN、延迟、丢包、CN2 证据和每一跳路径。</p></div><div class="card"><div class="label">逐跳路径（演示）</div><div class="hop"><div class="ttl">1</div><div><div class="mono">192.0.2.10</div><div class="muted">示例测点 · RTT 2.1 ms</div></div></div><div class="hop"><div class="ttl">2</div><div><div class="mono">192.0.2.11</div><div class="muted">AS4134 / 示例网络 · RTT 136.8 ms</div></div></div></div><p class="muted">报告内容由面板服务器保存并生成，App 只负责安全读取和显示。</p></main></body></html>
-        """#
+    private static func fullReportReference(nodeID: String, time: String) -> [String: Any] {
+        ["id": "demo-nodequality", "uuid": nodeID, "direction": "nodequality", "status": "succeeded",
+         "trigger": "manual", "created_at": time, "finished_at": time,
+         "report_id": "demo-nodequality", "report_url": "/api/yunshao/routes/reports/demo-nodequality",
+         "report_data_url": "/api/yunshao/routes/reports/demo-nodequality/data",
+         "report_expires_at": ISO8601DateFormatter().string(from: Date().addingTimeInterval(86400))]
     }
 
-    static func routeReportJob(direction: String = "return") -> RouteJob {
-        if let jobs = try? routeStatus(nodeID: "demo-los-angeles").jobs,
-           let job = jobs.first(where: { $0.direction == direction }) { return job }
-        return RouteJob(id: "demo-\(direction)", uuid: "demo-los-angeles", direction: direction, status: "succeeded")
+    /// Four explicitly synthetic modules exercise the complete report layout.
+    /// These are never used as a fallback for a failed real NodeQuality run.
+    static func fullReportJSON(job: RouteJob) throws -> Data {
+        let time = ISO8601DateFormatter().string(from: Date())
+        let modules: [String: Any] = [
+            "hardware_quality.json": ["demo": true, "status": "示例成功", "cpu": ["model": "演示 CPU", "cores": 2],
+                "memory": ["total_mb": 2048], "disk": [["test": "演示顺序读取", "mb_per_second": 123.4]],
+                "unknown_future_field": ["preserved": true, "samples": [0, 1, 2]]],
+            "ip_quality.json": ["demo": true, "status": "示例部分完成", "ip": "192.0.2.1",
+                "sources": ["example": ["risk": 0, "residential": false, "broadcast": NSNull()]],
+                "unavailable": ["status": "示例不可用", "reason": "演示上游未返回结果"]],
+            "net_quality.json": ["demo": true, "status": "示例成功",
+                "tests": [["server": "演示测点 A", "download_mbps": 123.4, "upload_mbps": 56.7, "latency_ms": 12.3],
+                          ["server": "演示测点 B", "status": "示例失败", "error": "演示连接超时"]]],
+            "backroute_trace.json": ["demo": true, "status": "示例成功",
+                "routes": [["target": "198.51.100.10", "hops": [["ttl": 1, "ip": "192.0.2.10", "rtt_ms": 2.1],
+                                                                  ["ttl": 2, "ip": NSNull(), "status": "示例无响应"]]]]]
+        ]
+        var moduleStatus: [String: Any] = [:]
+        var logs: [String: String] = ["header_info.log": "演示数据 · 仅供完整报告界面预览。\n不是实际运行结果。"]
+        for filename in modules.keys {
+            let log = filename.replacingOccurrences(of: ".json", with: ".log")
+            moduleStatus[filename] = ["status": "available", "log_file": log]
+            logs[log] = "演示数据 · \(filename)\n示例包含成功、失败和未知字段，不代表真实检测。"
+        }
+        let report: [String: Any] = ["schema": 1, "kind": "nodequality", "demo": true, "checked_at": time,
+            "script": ["url": "https://run.NodeQuality.com", "sha256": "demo-not-a-real-run"],
+            "official_report_url": NSNull(), "modules": modules, "module_status": moduleStatus,
+            "logs": logs, "archive_sha256": "demo-not-a-real-archive", "upload_response": "演示数据 · 未上传",
+            "unknown_collector_field": ["retained": true]]
+        let metadata: [String: Any] = ["id": job.id, "uuid": job.uuid, "direction": "nodequality",
+            "status": "succeeded", "finished_at": time]
+        let document: [String: Any] = ["schema": 1, "kind": "nodequality", "job": metadata,
+            "node": ["uuid": job.uuid, "name": "HHost.LA.China-Optimized · 演示"], "report": report]
+        return try JSONSerialization.data(withJSONObject: ["status": "success", "report": document], options: [.sortedKeys])
+    }
+
+    static func routeReportJob(direction: String = "nodequality") -> RouteJob {
+        // Retain the preview entry point; a complete report is never a return-route job.
+        if let status = try? routeStatus(nodeID: "demo-los-angeles"), let job = status.fullReport { return job }
+        return RouteJob(id: "demo-nodequality", uuid: "demo-los-angeles", direction: "nodequality", status: "failed")
     }
 
     static func ipQuality(nodeID: String) throws -> IPQualityResponse {

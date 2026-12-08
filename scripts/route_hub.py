@@ -41,6 +41,8 @@ FORWARD_DIRECTION = "中国大陆 → VPS（去程）"
 ROUTE_PATH = "/api/yunshao/routes"
 AGENT_PATH = "/api/clients/v2/rpc"
 MAX_REPORT_BODY = 256 * 1024
+MAX_NODEQUALITY_BODY = 32 * 1024 * 1024
+MAX_NODEQUALITY_REPORT = 24 * 1024 * 1024
 MAX_AGENT_BODY = 2 * 1024 * 1024
 MAX_RPC_BODY = 16 * 1024 * 1024
 MAX_REMARK_BYTES = 256 * 1024
@@ -302,6 +304,41 @@ def json_object(data: bytes) -> Any:
         raise InvalidReport("Invalid JSON body.") from error
 
 
+def validate_nodequality_report(value: Any, now: datetime) -> dict[str, Any]:
+    """Validate the fixed report envelope without projecting or dropping module fields."""
+    if (not isinstance(value, dict) or type(value.get("schema")) is not int or value["schema"] != 1 or value.get("kind") != "nodequality"
+            or not isinstance(value.get("modules"), dict) or not value["modules"]
+            or not any(isinstance(module, (dict, list)) for module in value["modules"].values())
+            or not isinstance(value.get("logs"), dict)
+            or any(not isinstance(name, str) or not isinstance(log, str) for name, log in value["logs"].items())
+            or not isinstance(value.get("module_status", {}), dict)
+            or any(not isinstance(state, dict) for state in value.get("module_status", {}).values())):
+        raise InvalidReport("Invalid NodeQuality report.")
+    script = value.get("script")
+    if (not isinstance(script, dict) or script.get("url") != "https://run.NodeQuality.com"
+            or not isinstance(script.get("sha256"), str) or not re.fullmatch(r"[a-f0-9]{64}", script["sha256"])
+            or not isinstance(value.get("archive_sha256"), str) or not re.fullmatch(r"[a-f0-9]{64}", value["archive_sha256"])
+            or not isinstance(value.get("upload_response"), str) or not value["upload_response"].strip()):
+        raise InvalidReport("Invalid NodeQuality provenance.")
+    official = value.get("official_report_url")
+    if not isinstance(official, str):
+        raise InvalidReport("Missing official NodeQuality report URL.")
+    try:
+        url = urlsplit(official)
+        valid_url = (url.scheme == "https" and url.hostname == "nodequality.com" and url.port is None
+                     and not url.username and not url.password and not url.query and not url.fragment
+                     and re.fullmatch(r"/r/[A-Za-z0-9]{32}", url.path))
+        document = json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf8")
+    except (ValueError, TypeError, RecursionError) as error:
+        raise InvalidReport("Invalid NodeQuality report encoding.") from error
+    if not valid_url or len(document) > MAX_NODEQUALITY_REPORT:
+        raise InvalidReport("Invalid or oversized NodeQuality report.")
+    checked = timestamp(value.get("checked_at"))
+    if not -300 <= (now - checked).total_seconds() <= 3 * 3600:
+        raise InvalidReport("NodeQuality report is outside the upload window.")
+    return value
+
+
 def report_document(row: dict[str, Any], visible_node: dict[str, Any]) -> dict[str, Any]:
     try:
         report = json.loads(row["report"])
@@ -314,15 +351,42 @@ def report_document(row: dict[str, Any], visible_node: dict[str, Any]) -> dict[s
         value = visible_node.get(key)
         if isinstance(value, str) and value.strip():
             node[key] = value.strip()[:256]
-    return {"schema": 1, "job": {"id": row["id"], "direction": row["direction"],
+    document = {"schema": 1, "job": {"id": row["id"], "uuid": row["uuid"], "direction": row["direction"],
             "status": row["status"], "trigger": row["trigger"], "created_at": row["created_at"],
             "started_at": row["started_at"], "finished_at": row["finished_at"],
             "report_id": row["report_id"], "report_expires_at": row["report_expires_at"]},
             "node": node, "report": report}
+    if row["direction"] == "nodequality":
+        if report.get("kind") != "nodequality" or report.get("schema") != 1:
+            raise HubError("Stored NodeQuality report is invalid.")
+        document["kind"] = "nodequality"
+    return document
+
+
+def nodequality_html(document: dict[str, Any]) -> bytes:
+    """Self-contained complete module JSON and logs; never invent a route summary."""
+    def text(value): return html.escape(str(value), quote=True)
+    def raw(value): return text(json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False))
+    report = document["report"]
+    sections = []
+    for name, value in report["modules"].items():
+        state = report.get("module_status", {}).get(name, {})
+        sections.append("<section><h2>" + text(name) + "</h2><p>" + text(state.get("status", "available" if value is not None else "missing"))
+                        + "</p><pre>" + raw(value) + "</pre></section>")
+    for name, value in report["logs"].items():
+        sections.append("<section><h2>" + text(name) + "</h2><pre>" + text(value) + "</pre></section>")
+    page = "<!doctype html><html lang=zh-CN><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1,viewport-fit=cover'>"
+    page += "<title>NodeQuality 完整检测报告</title><style>:root{color-scheme:light dark}*{box-sizing:border-box}body{margin:0;background:Canvas;color:CanvasText;font:15px/1.6 -apple-system,BlinkMacSystemFont,sans-serif}main{max-width:860px;margin:auto;padding:18px 14px 32px}h1{font-size:24px}h2{font-size:17px}h1,h2,p{overflow-wrap:anywhere}section{border:1px solid #8885;border-radius:14px;margin:14px 0;padding:14px;min-width:0}pre{white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;font:12px/1.5 ui-monospace,monospace;max-width:100%}.scroll{overflow-x:auto}table{border-collapse:collapse}td,th{padding:6px;border:1px solid #8885}summary{cursor:pointer}</style></head><body><main>"
+    page += "<h1>NodeQuality 完整检测报告</h1><p>" + text(document["node"].get("name", document["node"]["uuid"])) + "</p><p>" + text(report.get("checked_at")) + "</p>"
+    page += "<p>模块状态按原始产物显示；缺失或无效模块不代表检测成功。</p><p>官方报告：" + text(report["official_report_url"]) + "</p>"
+    page += "".join(sections) + "<section><details><summary>查看完整原始报告 JSON</summary><pre>" + raw(report) + "</pre></details></section></main></body></html>"
+    return page.encode("utf8")
 
 
 def report_html(document: dict[str, Any]) -> bytes:
     """Render a self-contained mobile report; all worker text is escaped."""
+    if document.get("kind") == "nodequality":
+        return nodequality_html(document)
     job = document["job"]
     node = document["node"]
     report = document["report"]
@@ -740,34 +804,54 @@ class RouteHub:
                 self._write_locked(identifier, report, forward=False, nodes=nodes)
 
     def poll(self, body: Any) -> dict[str, Any]:
-        if not isinstance(body, dict) or set(body) != {"token"}:
+        if (not isinstance(body, dict) or set(body) - {"token", "capabilities"} or "token" not in body
+                or not isinstance(body.get("capabilities", []), list)
+                or len(body.get("capabilities", [])) > 1
+                or any(value != "nodequality" for value in body.get("capabilities", []))):
             raise InvalidReport("Expected an agent identity.")
         identifier = self.authenticate(body["token"])
-        job = self.jobs.claim("return", self.clock(), identifier)
-        return {"status": "success", "job": {"id": job["id"], "direction": "return"} if job else None}
+        capabilities = body.get("capabilities", [])
+        job = self.jobs.claim("nodequality" if "nodequality" in capabilities else "return", self.clock(), identifier,
+                              capabilities=capabilities)
+        if job is None and "nodequality" in capabilities:
+            job = self.jobs.claim("return", self.clock(), identifier)
+        return {"status": "success", "job": {"id": job["id"], "direction": job["direction"]} if job else None}
+
+    def receive_nodequality(self, body: Any) -> None:
+        if not isinstance(body, dict) or set(body) != {"token", "job_id", "report"}:
+            raise InvalidReport("Expected a fixed NodeQuality task report.")
+        identifier = self.authenticate(body["token"])
+        report = validate_nodequality_report(body["report"], self.clock())
+        # Full reports are private job data. They never replace route public_remark.
+        with self.jobs.completing(body["job_id"], identifier, "nodequality", self.clock(), report=report):
+            pass
 
     def heartbeat(self, body: Any) -> dict[str, Any]:
-        if (not isinstance(body, dict) or set(body) - {"token", "job_id", "stage", "progress"}
+        if (not isinstance(body, dict) or set(body) - {"token", "job_id", "stage", "progress", "direction"}
                 or not {"token", "job_id", "stage"}.issubset(body)
                 or not isinstance(body.get("stage"), str) or body["stage"] not in {"collecting", "upload_pending"}
                 or "progress" in body and body["progress"] is not None
                 and (type(body["progress"]) is not int or not 0 <= body["progress"] <= 100)):
             raise InvalidReport("Expected a fixed task heartbeat.")
+        if not isinstance(body.get("direction", "return"), str) or body.get("direction", "return") not in {"return", "nodequality"}:
+            raise InvalidReport("Invalid fixed task kind.")
         identifier = self.authenticate(body["token"])
         job = self.jobs.heartbeat(body["job_id"], identifier, self.clock(),
-                                  stage=body["stage"], progress=body.get("progress"))
+                                  stage=body["stage"], progress=body.get("progress"), direction=body.get("direction", "return"))
         return {"status": "success", "job": job}
 
     def job_result(self, body: Any) -> None:
-        if (not isinstance(body, dict) or set(body) - {"token", "job_id", "error", "reason"}
+        if (not isinstance(body, dict) or set(body) - {"token", "job_id", "error", "reason", "direction"}
                 or not {"token", "job_id"}.issubset(body)
                 or body.get("reason") not in {None, "interrupted"}):
             raise InvalidReport("Expected an agent identity and task.")
+        if not isinstance(body.get("direction", "return"), str) or body.get("direction", "return") not in {"return", "nodequality"}:
+            raise InvalidReport("Invalid fixed task kind.")
         identifier = self.authenticate(body["token"])
         # A caller's arbitrary diagnostic text may contain credentials: store a
         # fixed public explanation rather than reflecting it into logs or the UI.
         interrupted = body.get("reason") == "interrupted"
-        self.jobs.finish(body["job_id"], identifier, "return", self.clock(),
+        self.jobs.finish(body["job_id"], identifier, body.get("direction", "return"), self.clock(),
                          error="节点采集进程中断，本任务不会重复探测，请重新检测。" if interrupted else "采集未完成，请检查节点采集服务后重试。",
                          stage="interrupted" if interrupted else None)
 
@@ -777,12 +861,13 @@ class RouteHub:
         allowed = self.rpc.caller("admin:listClients", headers)
         if not isinstance(allowed, list):
             raise Unauthorized("Administrator access is required.")
-        if (not isinstance(body, dict) or set(body) - {"uuid", "all", "direction"}
+        if (not isinstance(body, dict) or set(body) - {"uuid", "all", "direction", "include_nodequality"}
                 or ("uuid" in body) == ("all" in body)
-                or ("all" in body and body["all"] is not True)):
+                or ("all" in body and body["all"] is not True)
+                or type(body.get("include_nodequality", False)) is not bool):
             raise InvalidReport("Choose a node or all nodes.")
         direction = body.get("direction", "both")
-        if direction not in {"both", "forward", "return"}:
+        if not isinstance(direction, str) or direction not in {"both", "forward", "return", "nodequality"}:
             raise InvalidReport("Invalid route direction.")
         nodes = self.rpc.nodes()
         if "uuid" in body:
@@ -791,6 +876,8 @@ class RouteHub:
                 raise InvalidReport("Unknown node.")
             nodes = {identifier: nodes[identifier]}
         directions = ("forward", "return") if direction == "both" else (direction,)
+        if body.get("include_nodequality") and "nodequality" not in directions:
+            directions = (*directions, "nodequality")
         return self.jobs.enqueue(nodes, directions, self.clock())
 
     def status(self, headers: Any, identifier: str | None) -> dict[str, Any]:
@@ -1071,12 +1158,13 @@ class RouteHandler(BaseHTTPRequestHandler):
         request_path = urlsplit(self.path).path
         revoke_match = re.fullmatch(re.escape(ROUTE_PATH) + r"/reports/([A-Za-z0-9_-]+)/revoke", request_path)
         if request_path not in {ROUTE_PATH, AGENT_PATH, ROUTE_PATH + "/poll",
-                             ROUTE_PATH + "/run", ROUTE_PATH + "/job-result", ROUTE_PATH + "/heartbeat",
+                             ROUTE_PATH + "/run", ROUTE_PATH + "/job-result", ROUTE_PATH + "/heartbeat", ROUTE_PATH + "/nodequality/report",
                              ROUTE_PATH + "/ip-quality/run", ROUTE_PATH + "/ip-quality/config",
                              ROUTE_PATH + "/ip-quality/poll", ROUTE_PATH + "/ip-quality/report"} and not revoke_match:
             self.respond(404, {"status": "error", "message": "Unknown endpoint."})
             return
-        limit = MAX_AGENT_BODY if request_path == AGENT_PATH else MAX_REPORT_BODY if request_path == ROUTE_PATH else 8192
+        limit = (MAX_NODEQUALITY_BODY if request_path == ROUTE_PATH + "/nodequality/report" else
+                 MAX_AGENT_BODY if request_path == AGENT_PATH else MAX_REPORT_BODY if request_path == ROUTE_PATH else 8192)
         if (request_path in {ROUTE_PATH + "/run", ROUTE_PATH + "/ip-quality/run", ROUTE_PATH + "/ip-quality/config"}
                 or revoke_match) and not self.same_origin():
             self.respond(403, {"status": "error", "message": "请从面板内发起检测。"})
@@ -1107,6 +1195,9 @@ class RouteHandler(BaseHTTPRequestHandler):
                 self.respond(200, {"status": "success"})
             elif request_path == ROUTE_PATH + "/poll":
                 self.respond(200, self.server.hub.poll(json_object(raw)))
+            elif request_path == ROUTE_PATH + "/nodequality/report":
+                self.server.hub.receive_nodequality(json_object(raw))
+                self.respond(200, {"status": "success"})
             elif request_path == ROUTE_PATH + "/heartbeat":
                 self.respond(200, self.server.hub.heartbeat(json_object(raw)))
             elif request_path == ROUTE_PATH + "/job-result":

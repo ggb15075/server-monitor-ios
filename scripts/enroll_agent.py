@@ -28,7 +28,7 @@ UNIT_ROOT = Path("/etc/systemd/system")
 AGENT_VERSION = "1.5.11"
 NEXTTRACE_VERSION = "1.7.6"
 # Keep these paths aligned with both standalone shell download manifests.
-ROUTE_ASSETS = ("detect_routes.py", "route_worker.py", "collect_ip_quality.py",
+ROUTE_ASSETS = ("detect_routes.py", "route_worker.py", "collect_ip_quality.py", "nodequality_report.py",
                 "netquality_route.py", "vendor/netquality/nexttrace_route.sh",
                 "vendor/netquality/LICENSE", "vendor/netquality/UPSTREAM.json")
 AGENT_HASHES = {
@@ -75,7 +75,7 @@ ProtectSystem=strict
 ReadWritePaths=/opt/yunshao-route/results
 """
 ROUTE_WORKER_UNIT = """[Unit]
-Description=YunShao panel-managed NextTrace route worker
+Description=YunShao panel-managed route and complete NodeQuality worker
 After=network-online.target yunshao-agent.service
 Wants=network-online.target
 
@@ -87,10 +87,7 @@ ExecStart=/usr/bin/python3 /opt/yunshao-route/route_worker.py --nexttrace /opt/y
 Restart=on-failure
 RestartSec=15
 TimeoutStopSec=15
-NoNewPrivileges=true
 PrivateTmp=true
-ProtectHome=true
-ProtectSystem=strict
 ReadWritePaths=/opt/yunshao-route/state
 
 [Install]

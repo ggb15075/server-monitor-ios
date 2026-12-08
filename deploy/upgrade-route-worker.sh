@@ -9,9 +9,10 @@ TASK_STAGE=''
 TASK_BASE_URL=''
 TASK_SOURCE_CHECK_ONLY=0
 TASK_ROUTES_SHA256='daf8049074f7b9d5e97c2026168e0c1bfad18f89a23efc12593dea9458dd9d9d'
-TASK_WORKER_SHA256='1d5a1519a0877e3da7a6b72439cb26bd34cb8ceefdc4620e32b09e5698bc58bc'
-TASK_ENROLL_SHA256='e8adcb8fdabfe52daf1e12d275718e6c72ae8f4859ab736011ad4c695edc4a8c'
+TASK_WORKER_SHA256='2af0bf2b215cfe42a575685ae16f5743686f8c022f24aca4e681f6e2f1bba6ed'
+TASK_ENROLL_SHA256='fa0eb5e594e8534820d2d27aba48e4695926f6bf74823eac4c38b6ac51af62cc'
 TASK_NATIVE_SHA256='7507103892d494321ff5148312395050a3ab3eb3441acee453e3cf347c60043b'
+TASK_NODEQUALITY_SHA256='edc9f74576a365499133863c022d41b3ae9f277846a0866951c7788758871f86'
 TASK_ADAPTER_SHA256='2d1bd18d348dc5ac3233973cb700a9bc2380fdd84cc06e509948295b0715f4ef'
 TASK_VENDOR_SHA256='5a328631d2b979f4168421140e09630bf92a89f3412021eeee9d5cd1519a3c65'
 TASK_LICENSE_SHA256='8486a10c4393cee1c25392769ddd3b2d6c242d6ec7928e1414efff7dfb2f07ef'
@@ -23,11 +24,11 @@ task_usage() {
   cat <<'USAGE'
 YunShao route worker upgrade for an already enrolled Linux node, run as root.
   sh upgrade-route-worker.sh
-  sh upgrade-route-worker.sh --base-url https://monitor.example/yunshao-routes/worker-v152
+  sh upgrade-route-worker.sh --base-url https://monitor.example/yunshao-routes/worker-v154
   sh upgrade-route-worker.sh --source-dir /path/to/server-monitor-ios [--source-check-only]
 
 The HTTPS base URL must contain the versioned Python helpers and vendor/netquality assets.
-By default it uses this node's saved panel endpoint and worker-v152 assets.
+By default it uses this node's saved panel endpoint and worker-v154 assets.
 Downloaded helpers must match the fixed SHA-256 hashes in this upgrade script.
 --source-dir uses an operator-verified local repository without downloading.
 No registration key, node token or administrator credential is accepted.
@@ -61,8 +62,8 @@ from urllib.parse import urlsplit
 value=json.load(open(sys.argv[1],encoding='utf-8')).get('endpoint','')
 parts=urlsplit(value)
 if parts.scheme!='https' or not parts.hostname or parts.username or parts.password or parts.query or parts.fragment:
-    raise SystemExit('Use --base-url with the current panel HTTPS worker-v152 assets.')
-print(parts.scheme+'://'+parts.netloc+'/yunshao-routes/worker-v152')
+    raise SystemExit('Use --base-url with the current panel HTTPS worker-v154 assets.')
+print(parts.scheme+'://'+parts.netloc+'/yunshao-routes/worker-v154')
 PY
 )
   fi
@@ -87,7 +88,7 @@ PY
   mkdir -m 700 -p "$TASK_STAGE/scripts/vendor/netquality"
   TASK_SOURCE=$TASK_STAGE
   command -v sha256sum >/dev/null
-  for TASK_HELPER in detect_routes.py route_worker.py enroll_agent.py collect_ip_quality.py netquality_route.py vendor/netquality/nexttrace_route.sh vendor/netquality/LICENSE vendor/netquality/UPSTREAM.json; do
+  for TASK_HELPER in detect_routes.py route_worker.py enroll_agent.py collect_ip_quality.py nodequality_report.py netquality_route.py vendor/netquality/nexttrace_route.sh vendor/netquality/LICENSE vendor/netquality/UPSTREAM.json; do
     curl --fail --location --silent --show-error --connect-timeout 15 --max-time 60 \
       --proto '=https' --proto-redir '=https' \
       "$TASK_BASE_URL/$TASK_HELPER" --output "$TASK_SOURCE/scripts/$TASK_HELPER"
@@ -96,6 +97,7 @@ PY
   printf '%s  %s\n' "$TASK_WORKER_SHA256" "$TASK_SOURCE/scripts/route_worker.py" | sha256sum --check
   printf '%s  %s\n' "$TASK_ENROLL_SHA256" "$TASK_SOURCE/scripts/enroll_agent.py" | sha256sum --check
   printf '%s  %s\n' "$TASK_NATIVE_SHA256" "$TASK_SOURCE/scripts/collect_ip_quality.py" | sha256sum --check
+  printf '%s  %s\n' "$TASK_NODEQUALITY_SHA256" "$TASK_SOURCE/scripts/nodequality_report.py" | sha256sum --check
   printf '%s  %s\n' "$TASK_ADAPTER_SHA256" "$TASK_SOURCE/scripts/netquality_route.py" | sha256sum --check
   printf '%s  %s\n' "$TASK_VENDOR_SHA256" "$TASK_SOURCE/scripts/vendor/netquality/nexttrace_route.sh" | sha256sum --check
   printf '%s  %s\n' "$TASK_LICENSE_SHA256" "$TASK_SOURCE/scripts/vendor/netquality/LICENSE" | sha256sum --check
@@ -135,7 +137,7 @@ def replace(path, content, mode):
 def upgrade(source, root=Path('/opt/yunshao-route'), unit_root=Path('/etc/systemd/system'),
             config=Path('/opt/yunshao-agent/config.json'), runner=subprocess.run, source_check_only=False):
     source = Path(source)
-    helpers = ('detect_routes.py', 'route_worker.py', 'collect_ip_quality.py',
+    helpers = ('detect_routes.py', 'route_worker.py', 'collect_ip_quality.py', 'nodequality_report.py',
                'netquality_route.py', 'vendor/netquality/nexttrace_route.sh',
                'vendor/netquality/LICENSE', 'vendor/netquality/UPSTREAM.json')
     units = ('yunshao-route-worker.service', 'yunshao-route.service', 'yunshao-route.timer')

@@ -215,6 +215,7 @@ class EnrollmentHelperTests(unittest.TestCase):
             (source / "detect_routes.py").write_text("# collector\n")
             (source / "route_worker.py").write_text("# worker\n")
             (source / "collect_ip_quality.py").write_text("# IPPure collector\n")
+            (source / "nodequality_report.py").write_text("# official full report collector\n")
             for relative in ("netquality_route.py", "vendor/netquality/nexttrace_route.sh", "vendor/netquality/LICENSE", "vendor/netquality/UPSTREAM.json"):
                 destination = source / relative
                 destination.parent.mkdir(parents=True, exist_ok=True)
@@ -240,6 +241,7 @@ class EnrollmentHelperTests(unittest.TestCase):
                 "token": "saved-node-token", "method": "agent.basicInfo", "params": {"info": {}}})])
             self.assertEqual((route_root / "route_worker.py").read_bytes(), (source / "route_worker.py").read_bytes())
             self.assertEqual((route_root / "collect_ip_quality.py").read_bytes(), (source / "collect_ip_quality.py").read_bytes())
+            self.assertEqual((route_root / "nodequality_report.py").read_bytes(), (source / "nodequality_report.py").read_bytes())
             self.assertTrue((route_root / "state").is_dir())
             self.assertFalse((route_root / "remark-prefix.txt").exists())
             self.assertFalse((unit_root / "yunshao-route.timer").exists())
@@ -282,11 +284,12 @@ class EnrollmentHelperTests(unittest.TestCase):
 
     def check_bootstrap_pins(self, root, filename):
         bootstrap = (root / filename).read_text(encoding="utf-8")
-        self.assertIn("worker-v152", bootstrap)
+        self.assertIn("worker-v154", bootstrap)
         for variable, name in (("TASK_ENROLL_SHA256", "enroll_agent.py"),
                                ("TASK_ROUTES_SHA256", "detect_routes.py"),
                                ("TASK_WORKER_SHA256", "route_worker.py"),
                                ("TASK_NATIVE_SHA256", "collect_ip_quality.py"),
+                               ("TASK_NODEQUALITY_SHA256", "nodequality_report.py"),
                                ("TASK_ADAPTER_SHA256", "netquality_route.py"),
                                ("TASK_VENDOR_SHA256", "vendor/netquality/nexttrace_route.sh"),
                                ("TASK_LICENSE_SHA256", "vendor/netquality/LICENSE"),

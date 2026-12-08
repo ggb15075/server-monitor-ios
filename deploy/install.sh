@@ -4,10 +4,11 @@ set -euo pipefail
 umask 077
 
 TASK_SOURCE_URL=''
-TASK_ENROLL_SHA256='e8adcb8fdabfe52daf1e12d275718e6c72ae8f4859ab736011ad4c695edc4a8c'
+TASK_ENROLL_SHA256='fa0eb5e594e8534820d2d27aba48e4695926f6bf74823eac4c38b6ac51af62cc'
 TASK_ROUTES_SHA256='daf8049074f7b9d5e97c2026168e0c1bfad18f89a23efc12593dea9458dd9d9d'
-TASK_WORKER_SHA256='1d5a1519a0877e3da7a6b72439cb26bd34cb8ceefdc4620e32b09e5698bc58bc'
+TASK_WORKER_SHA256='2af0bf2b215cfe42a575685ae16f5743686f8c022f24aca4e681f6e2f1bba6ed'
 TASK_NATIVE_SHA256='7507103892d494321ff5148312395050a3ab3eb3441acee453e3cf347c60043b'
+TASK_NODEQUALITY_SHA256='edc9f74576a365499133863c022d41b3ae9f277846a0866951c7788758871f86'
 TASK_ADAPTER_SHA256='2d1bd18d348dc5ac3233973cb700a9bc2380fdd84cc06e509948295b0715f4ef'
 TASK_VENDOR_SHA256='5a328631d2b979f4168421140e09630bf92a89f3412021eeee9d5cd1519a3c65'
 TASK_LICENSE_SHA256='8486a10c4393cee1c25392769ddd3b2d6c242d6ec7928e1414efff7dfb2f07ef'
@@ -76,7 +77,7 @@ fi
 # Standalone downloads use the current panel version and fixed helper hashes.
 TASK_LOCAL_SOURCE=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." 2>/dev/null && pwd) || TASK_LOCAL_SOURCE=''
 TASK_STAGE=''
-if [ -n "$TASK_LOCAL_SOURCE" ] && [ -f "$TASK_LOCAL_SOURCE/scripts/enroll_agent.py" ] && [ -f "$TASK_LOCAL_SOURCE/scripts/detect_routes.py" ] && [ -f "$TASK_LOCAL_SOURCE/scripts/route_worker.py" ] && [ -f "$TASK_LOCAL_SOURCE/scripts/collect_ip_quality.py" ] && [ -f "$TASK_LOCAL_SOURCE/scripts/netquality_route.py" ] && [ -f "$TASK_LOCAL_SOURCE/scripts/vendor/netquality/nexttrace_route.sh" ] && [ -f "$TASK_LOCAL_SOURCE/scripts/vendor/netquality/LICENSE" ] && [ -f "$TASK_LOCAL_SOURCE/scripts/vendor/netquality/UPSTREAM.json" ]; then
+if [ -n "$TASK_LOCAL_SOURCE" ] && [ -f "$TASK_LOCAL_SOURCE/scripts/enroll_agent.py" ] && [ -f "$TASK_LOCAL_SOURCE/scripts/detect_routes.py" ] && [ -f "$TASK_LOCAL_SOURCE/scripts/route_worker.py" ] && [ -f "$TASK_LOCAL_SOURCE/scripts/collect_ip_quality.py" ] && [ -f "$TASK_LOCAL_SOURCE/scripts/nodequality_report.py" ] && [ -f "$TASK_LOCAL_SOURCE/scripts/netquality_route.py" ] && [ -f "$TASK_LOCAL_SOURCE/scripts/vendor/netquality/nexttrace_route.sh" ] && [ -f "$TASK_LOCAL_SOURCE/scripts/vendor/netquality/LICENSE" ] && [ -f "$TASK_LOCAL_SOURCE/scripts/vendor/netquality/UPSTREAM.json" ]; then
   TASK_SCRIPTS="$TASK_LOCAL_SOURCE/scripts"
 else
   TASK_STAGE=$(mktemp -d /tmp/yunshao-bootstrap.XXXXXX)
@@ -87,13 +88,13 @@ import sys
 from urllib.parse import urlsplit
 parts=urlsplit(sys.argv[1])
 if parts.scheme!='https' or not parts.hostname or parts.username or parts.password or parts.query or parts.fragment or parts.path not in ('','/'):
-    raise SystemExit('Standalone installation needs a plain HTTPS panel endpoint with worker-v152 assets; use a local source for LAN HTTP.')
-print(parts.scheme+'://'+parts.netloc+'/yunshao-routes/worker-v152')
+    raise SystemExit('Standalone installation needs a plain HTTPS panel endpoint with worker-v154 assets; use a local source for LAN HTTP.')
+print(parts.scheme+'://'+parts.netloc+'/yunshao-routes/worker-v154')
 PY
 )
   mkdir -m 700 -p "$TASK_SCRIPTS/vendor/netquality"
   command -v sha256sum >/dev/null
-  for TASK_HELPER in enroll_agent.py detect_routes.py route_worker.py collect_ip_quality.py netquality_route.py vendor/netquality/nexttrace_route.sh vendor/netquality/LICENSE vendor/netquality/UPSTREAM.json; do
+  for TASK_HELPER in enroll_agent.py detect_routes.py route_worker.py collect_ip_quality.py nodequality_report.py netquality_route.py vendor/netquality/nexttrace_route.sh vendor/netquality/LICENSE vendor/netquality/UPSTREAM.json; do
     curl --fail --location --silent --show-error --connect-timeout 15 --max-time 60 \
       --proto '=https' --proto-redir '=https' "$TASK_SOURCE_URL/$TASK_HELPER" -o "$TASK_SCRIPTS/$TASK_HELPER"
   done
@@ -101,6 +102,7 @@ PY
   printf '%s  %s\n' "$TASK_ROUTES_SHA256" "$TASK_SCRIPTS/detect_routes.py" | sha256sum --check
   printf '%s  %s\n' "$TASK_WORKER_SHA256" "$TASK_SCRIPTS/route_worker.py" | sha256sum --check
   printf '%s  %s\n' "$TASK_NATIVE_SHA256" "$TASK_SCRIPTS/collect_ip_quality.py" | sha256sum --check
+  printf '%s  %s\n' "$TASK_NODEQUALITY_SHA256" "$TASK_SCRIPTS/nodequality_report.py" | sha256sum --check
   printf '%s  %s\n' "$TASK_ADAPTER_SHA256" "$TASK_SCRIPTS/netquality_route.py" | sha256sum --check
   printf '%s  %s\n' "$TASK_VENDOR_SHA256" "$TASK_SCRIPTS/vendor/netquality/nexttrace_route.sh" | sha256sum --check
   printf '%s  %s\n' "$TASK_LICENSE_SHA256" "$TASK_SCRIPTS/vendor/netquality/LICENSE" | sha256sum --check

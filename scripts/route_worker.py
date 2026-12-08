@@ -22,20 +22,23 @@ import uuid
 import detect_routes as routes
 import collect_ip_quality as native_quality
 
+MAX_NODEQUALITY_PENDING = 32 * 1024 * 1024
+
 
 def request_json(config_path: Path, suffix: str, payload: dict[str, Any],
                  runner: Any = subprocess.run, *, status_out: list[int] | None = None) -> dict[str, Any] | None:
     endpoint, token = routes.agent_endpoint_and_token(config_path)
     body = json.dumps({**payload, "token": token}, ensure_ascii=False, separators=(",", ":"))
+    request_timeout = 90 if suffix == "/nodequality/report" else 15
     command = ["curl", "--silent", "--show-error", "--request", "POST",
                "--header", "Content-Type: application/json", "--data-binary", "@-",
-               "--connect-timeout", "5", "--max-time", "15", "--max-redirs", "0",
+               "--connect-timeout", "5", "--max-time", str(request_timeout), "--max-redirs", "0",
                "--proto", "=http,https", "--write-out", "\n%{http_code}"]
     for family in (["--ipv6"], []):
         try:
             result = runner(command + family + [endpoint + suffix], input=body,
                             capture_output=True, text=True, encoding="utf-8",
-                            errors="replace", timeout=20, check=False)
+                            errors="replace", timeout=request_timeout + 5, check=False)
             output, separator, status = routes.text_output(result.stdout).rpartition("\n")
             if separator and status.isdigit() and status_out is not None:
                 status_out.append(int(status))
@@ -52,7 +55,8 @@ def request_json(config_path: Path, suffix: str, payload: dict[str, Any],
 
 
 def valid_job(value: Any) -> dict[str, str] | None:
-    if not isinstance(value, dict) or value.get("direction") != "return":
+    if (not isinstance(value, dict) or not isinstance(value.get("direction"), str)
+            or value["direction"] not in {"return", "nodequality"}):
         return None
     identifier = value.get("id")
     if not isinstance(identifier, str):
@@ -63,7 +67,7 @@ def valid_job(value: Any) -> dict[str, str] | None:
     except ValueError:
         return None
     # Copy only fixed capability fields. The server cannot inject arguments.
-    return {"id": identifier, "direction": "return"}
+    return {"id": identifier, "direction": value["direction"]}
 
 
 def save_pending(path: Path, value: dict[str, Any]) -> None:
@@ -80,12 +84,17 @@ def save_pending(path: Path, value: dict[str, Any]) -> None:
 def load_pending(path: Path) -> dict[str, Any] | None:
     if not path.exists():
         return None
-    if path.stat().st_size > 262144:
+    if path.is_symlink() or path.stat().st_size > MAX_NODEQUALITY_PENDING:
         raise ValueError("Pending report exceeds the allowed size")
     value = json.loads(path.read_text(encoding="utf-8"))
     if (not isinstance(value, dict) or valid_job(value.get("job")) is None
             or not isinstance(value.get("report"), dict)):
         raise ValueError("Invalid pending route report")
+    if value["job"]["direction"] == "nodequality":
+        if value["report"].get("kind") != "nodequality" or value["report"].get("schema") != 1:
+            raise ValueError("Invalid pending NodeQuality report")
+    elif path.stat().st_size > 262144:
+        raise ValueError("Pending route report exceeds the allowed size")
     return value
 
 
@@ -122,6 +131,8 @@ class JobHeartbeat:
     def send(self) -> None:
         with self.lock:
             payload = {"job_id": self.job["id"], "stage": self.stage, "progress": self.progress}
+            if self.job["direction"] == "nodequality":
+                payload["direction"] = "nodequality"
         try:
             self.requester(self.config_path, "/heartbeat", payload)
         except (OSError, ValueError, TypeError):
@@ -147,6 +158,8 @@ def acknowledge_failure(config_path: Path, active_path: Path, active: dict,
     active.update(stage="interrupted" if interrupted else "failed", failure_acknowledged=False)
     save_pending(active_path, active)
     payload = {"job_id": active["job"]["id"], "error": "节点采集进程中断" if interrupted else "节点 NextTrace 采集或本地结果保存失败"}
+    if active["job"]["direction"] == "nodequality":
+        payload.update(direction="nodequality", error="节点采集进程中断" if interrupted else "节点 NodeQuality 采集或本地结果保存失败")
     if interrupted:
         payload["reason"] = "interrupted"
     statuses: list[int] = []
@@ -166,7 +179,7 @@ def acknowledge_failure(config_path: Path, active_path: Path, active: dict,
 
 def run_once(config_path: Path, binary: str, state_dir: Path,
              *, requester: Any = request_json, collector: Any = routes.collect_report,
-             uploader: Any = routes.upload_report) -> str:
+             uploader: Any = routes.upload_report, nodequality_collector: Any = None) -> str:
     """Retry persisted output before claiming another job; never repeat probes."""
     pending_path, active_path = state_dir / "pending.json", state_dir / "active.json"
     try:
@@ -188,7 +201,7 @@ def run_once(config_path: Path, binary: str, state_dir: Path,
                                                 interrupted=active["stage"] == "interrupted")
             return active["stage"] if acknowledged else "interruption_pending"
     if pending is None:
-        response = requester(config_path, "/poll", {})
+        response = requester(config_path, "/poll", {"capabilities": ["nodequality"]})
         if response is None:
             return "offline"
         job = valid_job(response.get("job"))
@@ -212,7 +225,18 @@ def run_once(config_path: Path, binary: str, state_dir: Path,
                     active.update(stage=stage, progress=value)
                     save_pending(active_path, active)
                     heartbeat.update(stage, value)
-                if collector is routes.collect_report:
+                if job["direction"] == "nodequality":
+                    if nodequality_collector is None:
+                        from nodequality_report import collect_report as nodequality_collector
+                    results_root = state_dir / "nodequality-results"
+                    results_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    report = nodequality_collector(results_root / job["id"],
+                                                   timeout=7200, progress_callback=progress)
+                    if (not isinstance(report, dict) or report.get("kind") != "nodequality"
+                            or report.get("schema") != 1
+                            or len(json.dumps(report, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf8")) > 24 * 1024 * 1024):
+                        raise ValueError("Invalid NodeQuality collector output")
+                elif collector is routes.collect_report:
                     report = collector(binary, 150, state_dir / "results", profile="detailed", progress_callback=progress)
                 else:
                     report = collector(binary, 150, state_dir / "results")
@@ -231,7 +255,8 @@ def run_once(config_path: Path, binary: str, state_dir: Path,
         try:
             checked = datetime.fromisoformat(checked_at.replace("Z", "+00:00"))
             expired = (checked.tzinfo is None or
-                       abs((datetime.now(timezone.utc) - checked).total_seconds()) > 3600)
+                       abs((datetime.now(timezone.utc) - checked).total_seconds()) >
+                       (3 * 3600 if pending["job"]["direction"] == "nodequality" else 3600))
         except ValueError:
             expired = True
     if expired:
@@ -246,7 +271,14 @@ def run_once(config_path: Path, binary: str, state_dir: Path,
         heartbeat.update("upload_pending", 100)
         # Persisted retries renew the upload phase but never collect again.
         heartbeat.send()
-        uploaded = uploader(pending["report"], config_path, job_id=pending["job"]["id"], status_out=statuses)
+        if pending["job"]["direction"] == "nodequality":
+            payload = {"job_id": pending["job"]["id"], "report": pending["report"]}
+            if requester is request_json:
+                uploaded = requester(config_path, "/nodequality/report", payload, status_out=statuses) is not None
+            else:
+                uploaded = requester(config_path, "/nodequality/report", payload) is not None
+        else:
+            uploaded = uploader(pending["report"], config_path, job_id=pending["job"]["id"], status_out=statuses)
     if uploaded:
         active.update(stage="completed", progress=100)
         save_pending(active_path, active)

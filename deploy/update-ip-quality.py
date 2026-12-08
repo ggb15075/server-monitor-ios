@@ -20,7 +20,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 
 VERSION = "1.5.0"  # Existing hub wire version; publication assets below are v1.5.2.
-ASSET_VERSION = "1.5.2"
+ASSET_VERSION = "1.5.4"
 FILES = {
     "scripts/ip_quality.py": Path("/opt/yunshao-route-hub/ip_quality.py"),
     "scripts/native_quality.py": Path("/opt/yunshao-route-hub/native_quality.py"),
@@ -33,28 +33,29 @@ FILES = {
     "scripts/vendor/netquality/UPSTREAM.json": Path("/opt/yunshao-route-hub/vendor/netquality/UPSTREAM.json"),
     "assets/routes.js": Path("/srv/yunshao-web/yunshao-routes/routes.js"),
     "assets/routes.css": Path("/srv/yunshao-web/yunshao-routes/routes.css"),
-    "worker/detect_routes.py": Path("/srv/yunshao-web/yunshao-routes/worker-v152/detect_routes.py"),
-    "worker/route_worker.py": Path("/srv/yunshao-web/yunshao-routes/worker-v152/route_worker.py"),
-    "worker/collect_ip_quality.py": Path("/srv/yunshao-web/yunshao-routes/worker-v152/collect_ip_quality.py"),
-    "worker/enroll_agent.py": Path("/srv/yunshao-web/yunshao-routes/worker-v152/enroll_agent.py"),
-    "worker/netquality_route.py": Path("/srv/yunshao-web/yunshao-routes/worker-v152/netquality_route.py"),
-    "worker/vendor/netquality/nexttrace_route.sh": Path("/srv/yunshao-web/yunshao-routes/worker-v152/vendor/netquality/nexttrace_route.sh"),
-    "worker/vendor/netquality/LICENSE": Path("/srv/yunshao-web/yunshao-routes/worker-v152/vendor/netquality/LICENSE"),
-    "worker/vendor/netquality/UPSTREAM.json": Path("/srv/yunshao-web/yunshao-routes/worker-v152/vendor/netquality/UPSTREAM.json"),
-    "deploy/upgrade-route-worker.sh": Path("/srv/yunshao-web/yunshao-routes/worker-v152/upgrade.sh"),
-    "deploy/install.sh": Path("/srv/yunshao-web/yunshao-routes/worker-v152/install.sh"),
+    "worker/detect_routes.py": Path("/srv/yunshao-web/yunshao-routes/worker-v154/detect_routes.py"),
+    "worker/route_worker.py": Path("/srv/yunshao-web/yunshao-routes/worker-v154/route_worker.py"),
+    "worker/collect_ip_quality.py": Path("/srv/yunshao-web/yunshao-routes/worker-v154/collect_ip_quality.py"),
+    "worker/nodequality_report.py": Path("/srv/yunshao-web/yunshao-routes/worker-v154/nodequality_report.py"),
+    "worker/enroll_agent.py": Path("/srv/yunshao-web/yunshao-routes/worker-v154/enroll_agent.py"),
+    "worker/netquality_route.py": Path("/srv/yunshao-web/yunshao-routes/worker-v154/netquality_route.py"),
+    "worker/vendor/netquality/nexttrace_route.sh": Path("/srv/yunshao-web/yunshao-routes/worker-v154/vendor/netquality/nexttrace_route.sh"),
+    "worker/vendor/netquality/LICENSE": Path("/srv/yunshao-web/yunshao-routes/worker-v154/vendor/netquality/LICENSE"),
+    "worker/vendor/netquality/UPSTREAM.json": Path("/srv/yunshao-web/yunshao-routes/worker-v154/vendor/netquality/UPSTREAM.json"),
+    "deploy/upgrade-route-worker.sh": Path("/srv/yunshao-web/yunshao-routes/worker-v154/upgrade.sh"),
+    "deploy/install.sh": Path("/srv/yunshao-web/yunshao-routes/worker-v154/install.sh"),
     "alias/upgrade-route-worker.sh": Path("/srv/yunshao-web/yunshao-routes/upgrade-route-worker.sh"),
 }
 SOURCE_FILES = {"worker/" + name: "scripts/" + name for name in (
-    "detect_routes.py", "route_worker.py", "collect_ip_quality.py", "enroll_agent.py",
+    "detect_routes.py", "route_worker.py", "collect_ip_quality.py", "nodequality_report.py", "enroll_agent.py",
     "netquality_route.py", "vendor/netquality/nexttrace_route.sh", "vendor/netquality/LICENSE",
     "vendor/netquality/UPSTREAM.json")}
 SOURCE_FILES["alias/upgrade-route-worker.sh"] = "deploy/upgrade-route-worker.sh"
 CUSTOM_PATTERN = r"<!-- yunshao-route-ui-v\d+ -->.*?<!-- /yunshao-route-ui-v\d+ -->"
-FRAGMENT = ('<!-- yunshao-route-ui-v152 -->\n'
-            '<link rel="stylesheet" href="/yunshao-routes/routes.css?v=1.5.2">\n'
-            '<script defer src="/yunshao-routes/routes.js?v=1.5.2"></script>\n'
-            '<!-- /yunshao-route-ui-v152 -->')
+FRAGMENT = ('<!-- yunshao-route-ui-v154 -->\n'
+            '<link rel="stylesheet" href="/yunshao-routes/routes.css?v=1.5.4">\n'
+            '<script defer src="/yunshao-routes/routes.js?v=1.5.4"></script>\n'
+            '<!-- /yunshao-route-ui-v154 -->')
 
 
 def digest(data):
@@ -63,9 +64,9 @@ def digest(data):
 
 def write(path, data, mode=0o600):
     path.parent.mkdir(parents=True, exist_ok=True)
-    if str(path).startswith("/srv/yunshao-web/yunshao-routes/worker-v152/"):
+    if str(path).startswith("/srv/yunshao-web/yunshao-routes/worker-v154/"):
         for directory in (path.parent, *path.parents):
-            if str(directory).startswith("/srv/yunshao-web/yunshao-routes/worker-v152"):
+            if str(directory).startswith("/srv/yunshao-web/yunshao-routes/worker-v154"):
                 directory.chmod(0o755)
     temporary = path.with_name(path.name + ".ip-quality.tmp")
     try:
@@ -153,9 +154,9 @@ def main():
     previous = {relative: target.read_bytes() if target.exists() else None
                 for relative, target in FILES.items()}
     for relative, target in FILES.items():
-        if ("/worker-v152/" in str(target).replace("\\", "/") and previous[relative] is not None
+        if ("/worker-v154/" in str(target).replace("\\", "/") and previous[relative] is not None
                 and previous[relative] != expected[relative]):
-            raise ValueError("Versioned worker-v152 assets already exist with different bytes; publish a new version.")
+            raise ValueError("Versioned worker-v154 assets already exist with different bytes; publish a new version.")
     changed = [relative for relative in FILES if previous[relative] != expected[relative]]
     preview = {"version": VERSION, "asset_version": ASSET_VERSION, "changed_files": changed,
                "settings_change": next_custom != old_custom,

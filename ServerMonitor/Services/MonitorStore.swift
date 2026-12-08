@@ -142,10 +142,10 @@ final class MonitorStore: ObservableObject {
         return result
     }
 
-    func runRoutes(nodeID: String) async throws -> RouteRunResponse {
+    func runRoutes(nodeID: String, includeNodeQuality: Bool = false) async throws -> RouteRunResponse {
         guard !isDemo, let client else { throw MonitorError.invalidResponse }
         let requestGeneration = generation
-        let result = try await client.runRoutes(nodeID: nodeID)
+        let result = try await client.runRoutes(nodeID: nodeID, includeNodeQuality: includeNodeQuality)
         guard requestGeneration == generation else { throw CancellationError() }
         return result
     }
@@ -159,7 +159,7 @@ final class MonitorStore: ObservableObject {
     }
 
     func fetchRouteReport(job: RouteJob) async throws -> RouteReportDocument {
-        if isDemo { return RouteReportDocument(html: DemoData.routeReportHTML(direction: job.direction)) }
+        if isDemo { return try NodeQualityReportRenderer.document(data: DemoData.fullReportJSON(job: job), job: job) }
         guard let client else { throw MonitorError.invalidResponse }
         let requestGeneration = generation
         let result = try await client.routeReport(job)

@@ -30,10 +30,14 @@ struct RouteJob: Decodable, Equatable, Identifiable {
 
     var isActive: Bool { status == "queued" || status == "running" }
     var hasReport: Bool { ["succeeded", "completed"].contains(status) && !(reportUrl?.isEmpty ?? true) }
+    /// A route-only report is never presented as the complete NodeQuality result.
+    var hasFullReport: Bool { direction == "nodequality" && hasReport && !(reportDataUrl?.isEmpty ?? true) }
     func isReportExpired(at date: Date = Date()) -> Bool {
         KomariDate.parse(reportExpiresAt).map { $0 <= date } ?? false
     }
-    var directionTitle: String { direction == "forward" ? "去程" : direction == "return" ? "回程" : "线路" }
+    var directionTitle: String {
+        direction == "forward" ? "去程" : direction == "return" ? "回程" : direction == "nodequality" ? "完整检测报告" : "线路"
+    }
     var statusTitle: String { DiagnosticStatus.title(status) }
     var stageTitle: String? {
         switch stage {
@@ -59,11 +63,20 @@ struct RouteJob: Decodable, Equatable, Identifiable {
 
 struct RouteReportDocument: Equatable {
     var html: String
+    /// Original response bytes, including every module and fields unknown to this app.
+    var rawJSON: Data? = nil
 }
 
 /// A report is read through the authenticated panel client, never an arbitrary URL
 /// returned by a node. The key is not given to WebKit, query strings or redirects.
 enum RouteReportLink {
+    static func resolveData(_ text: String?, reportURL: String?, panelURL: URL) -> URL? {
+        guard let page = resolve(reportURL, panelURL: panelURL), let text, text.utf8.count <= 2_048,
+              let supplied = URL(string: text, relativeTo: panelURL.appendingPathComponent(""))?.absoluteURL,
+              supplied.absoluteString == page.appendingPathComponent("data").absoluteString else { return nil }
+        return supplied
+    }
+
     static func resolve(_ text: String?, panelURL: URL) -> URL? {
         guard let text, !text.isEmpty, text.utf8.count <= 2_048,
               let base = URLComponents(url: panelURL, resolvingAgainstBaseURL: false),
@@ -97,6 +110,14 @@ struct RouteStatusResponse: Decodable, Equatable {
     var jobs: [RouteJob]
     var schedule: DiagnosticSchedule?
     var workerLastSeen: String?
+    var nodequalityAvailable: Bool? = nil
+    var fullReport: RouteJob? = nil
+    var fullReportJob: RouteJob? = nil
+
+    func completeReport(nodeID: String) -> RouteJob? {
+        guard let report = fullReport, report.uuid == nodeID, report.hasFullReport else { return nil }
+        return report
+    }
 }
 
 struct RouteRunResponse: Decodable {

@@ -101,6 +101,20 @@ sudo python3 deploy/update-route-web.py --source-dir /path/to/server-monitor-ios
 
 主控通过单一写入器合并 Komari `public_remark` 中的双向摘要，仅修改该字段，保留现有用户备注和另一方向。完整报告仍保存在本地主控任务库；任务完成后，状态接口为可见调用方提供不可猜的 `report_url`、JSON `report_data_url` 和 UTC 过期时间。报告读取必须继续通过面板会话或 Bearer 身份，并校验节点可见性；URL 中不放管理员密钥。HTML 报告为无外部资源的移动端页面，原始 worker 文本全部转义，报告默认 24 小时有效；状态刷新会为未撤销的历史报告续发新链接。机器协议继续使用 schema 1 与旧 markers，新增加 `hops`；完整报告限 256 KiB，不在 Markdown 再复制逐跳表。
 
+## NodeQuality 完整报告
+
+NodeQuality 完整检测使用官方 `https://run.NodeQuality.com` 脚本的四个默认模块，不将其结果转换成自制回程路径。现有 worker 通过 `/poll` 上报固定 `capabilities:["nodequality"]`；旧 worker 的轮询协议继续可用。仅近 15 分钟以现有节点身份声明该能力的节点可领取 `direction:"nodequality"`。手动检测可附带 `include_nodequality:true`，主控按节点能力额外排队。08:00 双向线路日程保持原样，不新增自动全量检测。
+
+状态的 `jobs` 保留原去/回程任务；新增 `nodequality_available`、`full_report_job`、`full_report` 与 `full_reports`。`full_reports` 为可见节点各自最新成功完整报告引用；`full_report` 为当前节点或可见范围最新一份，`full_report_job` 则是最新任务状态，允许新任务进行时继续查看上一份完成报告。引用沿用同源鉴权和 24 小时过期机制。
+
+节点仅向 POST `/api/yunshao/routes/nodequality/report` 上传 `{token,job_id,report}`。JSON响应仍为 `{status:"success",report:{schema:1,kind:"nodequality",job,node,report}}`，最内层 `report` 完整保存官方四个原JSON、原log、脚本/ZIP SHA、实际上传响应与官方链接，以及所有未知字段。`module_status` 只说明文件可用、缺失或无效，不代替模块原始检测结论。完整报告不会写入或覆盖现有 `public_remark` 线路摘要。HTML直接展示各模块JSON和日志，长文本换行，无第三方脚本；App可读取同一个 `/data` JSON并按手机宽度排版。
+
+完整检测是固定能力，不接受远端命令、目标、脚本URL或程序参数。worker在执行前保存任务标记，结果持久化后才上传；网络失败仅重传同一报告，进程中断不自动重测。同一节点已有回程或完整检测运行时不启动第二个worker检测。完整任务硬截止独立设为 2 小时，30 秒心跳维持 15 分钟租约；到硬截止后心跳不能延长。collector紧凑UTF-8 JSON上限24 MiB，HTTP请求上限32 MiB，超限整体拒绝而不截断；原有线路报告仍限256 KiB。collector的ZIP压缩/解压总量各限16 MiB，单JSON/log限8 MiB。
+
+升级已有worker时，除原依赖外需同目录放置新 `scripts/nodequality_report.py` 与更新的 `scripts/route_worker.py`；主控需要更新 `scripts/route_jobs.py` 和 `scripts/route_hub.py`。保持现有 Agent 身份、配置、服务与 NextTrace。不能只更新worker而漏发collector，也不能把完整检测派给其余尚未声明能力的节点。
+
+官方完整脚本需要 root 安装检测依赖并写入系统目录，现有 `yunshao-route-worker.service` 必须同步移除 `NoNewPrivileges=true`、`ProtectHome=true`、`ProtectSystem=strict` 三项限制；保留现有服务名、身份、ExecStart、`PrivateTmp=true` 与 `UMask=0077`。这是现有worker单位的最小更新，需要 daemon-reload 和重启该worker；不重装 Agent，不修改 `AGENT_UNIT` 或原独立 `ROUTE_UNIT`。新公开安装包使用独立 `worker-v154` 路径，保留旧 `worker-v152` 产物。
+
 ## 验证
 
 ```sh
