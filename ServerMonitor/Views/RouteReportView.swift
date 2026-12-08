@@ -92,7 +92,7 @@ struct RouteReportView: View {
         } catch {
             guard !Task.isCancelled, connection == store.connectionID else { return }
             html = nil
-            error = "报告暂时无法读取，请稍后重试。"
+            self.error = "报告暂时无法读取，请稍后重试。"
         }
     }
 
