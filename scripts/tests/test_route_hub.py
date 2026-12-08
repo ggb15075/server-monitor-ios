@@ -111,6 +111,19 @@ class HubHTTPTests(unittest.TestCase):
         self.assertIn("AS4809", updated["public_remark"])
         self.assertEqual(self.rpc.value[OTHER]["public_remark"], "另外的节点")
         self.assertNotIn(TOKEN, json.dumps(response))
+        # Legacy fixed-IP reports have no target_ip metadata. Their advertised
+        # reachability must still be replaced by the actual successful hops.
+        for target in ("202.96.134.133", "219.141.140.10"):
+            for advertised, responder, expected in ((False, target, True),
+                                                      (True, "8.8.8.8", False)):
+                with self.subTest(target=target, advertised=advertised):
+                    legacy = report()
+                    legacy["paths"][0].update(target=target, reached_target=advertised,
+                        hops=[{"ttl": 1, "ip": responder, "asn": None, "success": True}])
+                    self.assertNotIn("target_ip", legacy["paths"][0])
+                    self.assertEqual(self.post({"token": TOKEN, "report": legacy})[0], 200)
+                    stored = hub_module.routes.extract_measurement(self.rpc.value[NODE]["public_remark"])
+                    self.assertIs(stored["paths"][0]["reached_target"], expected)
 
     def test_invalid_and_missing_tokens_never_write(self):
         for token in ["wrong", "", None, "x\r\nsecret"]:
@@ -154,6 +167,86 @@ class HubHTTPTests(unittest.TestCase):
             with self.subTest(report=item):
                 self.assertEqual(self.post({"token": TOKEN, "report": item})[0], 400)
         self.assertEqual(self.rpc.edits, [])
+
+    def test_detailed_tcp_profile_derives_observed_and_address_inferred_cn2(self):
+        detailed = {
+            "schema": 1, "checked_at": hub_module.iso_time(NOW),
+            "direction": hub_module.RETURN_DIRECTION, "ip_version": "IPv4",
+            "probe_mode": "detailed", "protocol": "TCP", "queries": 8, "packet_size": 1400,
+            "paths": [
+                {"carrier": "电信", "target": "bj-ct-v4.ip.zstaticcdn.com",
+                 "target_city": "北京", "target_hostname": "bj-ct-v4.ip.zstaticcdn.com",
+                 "target_ip": "219.141.140.10", "label": "CN2 GIA", "evidence": [],
+                 "reached_target": True, "hops": [
+                     {"ttl": 5, "ip": "59.43.1.1", "asn": None, "success": True,
+                      "organization": "CN2-BackBone", "location": "上海", "hostname": "", "rtt_ms": 120.0}
+                 ]},
+                {"carrier": "联通", "target": "bj-cu-v4.ip.zstaticcdn.com",
+                 "target_city": "北京", "target_hostname": "bj-cu-v4.ip.zstaticcdn.com",
+                 "target_ip": "202.106.195.68", "label": "", "evidence": [],
+                 "reached_target": True, "hops": [
+                     {"ttl": 6, "ip": "59.43.2.2", "asn": "AS4809", "success": True,
+                      "organization": "China Telecom", "location": "上海", "hostname": "", "rtt_ms": 130.0}
+                 ]}
+            ]
+        }
+        detailed["collector"] = dict(hub_module.routes.DETAILED_COLLECTOR)
+        normalized = hub_module.normalize_return_report(detailed, NOW)
+        self.assertEqual(normalized["collector"], hub_module.routes.DETAILED_COLLECTOR)
+        for field, wrong in (("upstream_commit", "0" * 40), ("vendor_sha256", "0" * 64),
+                             ("protocol", "UDP"), ("port", 443), ("adapter_version", True),
+                             ("target_timeout_seconds", 601), ("unreviewed_argument", "--unsafe")):
+            changed = copy.deepcopy(detailed)
+            changed["collector"][field] = wrong
+            with self.subTest(collector_field=field), self.assertRaises(hub_module.InvalidReport):
+                hub_module.normalize_return_report(changed, NOW)
+        changed = copy.deepcopy(detailed)
+        del changed["collector"]["function_sha256"]
+        with self.assertRaises(hub_module.InvalidReport):
+            hub_module.normalize_return_report(changed, NOW)
+        legacy = report()
+        legacy["collector"] = dict(hub_module.routes.DETAILED_COLLECTOR)
+        with self.assertRaises(hub_module.InvalidReport):
+            hub_module.normalize_return_report(legacy, NOW)
+        del detailed["collector"]
+        self.assertNotIn("collector", hub_module.normalize_return_report(detailed, NOW))
+        self.assertEqual(normalized["probe_mode"], "detailed")
+        self.assertEqual(normalized["paths"][0]["cn2_evidence"], "provider_annotation")
+        self.assertEqual(normalized["paths"][0]["cn2_classification"], "annotated")
+        self.assertIn("数据源标注", normalized["paths"][0]["label"])
+        self.assertEqual(normalized["paths"][1]["cn2_evidence"], "observed_asn")
+        self.assertEqual(normalized["paths"][1]["cn2_classification"], "observed")
+        detailed["paths"][0]["hops"][0]["asn"] = "AS4134"
+        normalized = hub_module.normalize_return_report(detailed, NOW)
+        self.assertEqual(normalized["paths"][0]["cn2_evidence"], "none")
+        self.assertEqual(normalized["paths"][0]["evidence"], ["AS4134"])
+        sample = detailed["paths"][0]["hops"][0]
+        detailed["paths"][0]["hops"] = [dict(sample, ttl=ttl) for ttl in range(1, 31) for _ in range(8)]
+        normalized = hub_module.normalize_return_report(detailed, NOW)
+        self.assertEqual(len(normalized["paths"][0]["hops"]), 240)
+        detailed["paths"][0]["hops"].append(dict(sample, ttl=30))
+        with self.assertRaises(hub_module.InvalidReport):
+            hub_module.normalize_return_report(detailed, NOW)
+
+    def test_hub_rederives_provider_evidence_and_preserves_observed_163(self):
+        sample = report(["AS4809"])
+        path = sample["paths"][0]
+        path.update(cn2_evidence="observed_asn", cn2_classification="observed",
+                    hops=[{"ttl": 1, "ip": "59.43.182.85", "asn": None, "success": True,
+                           "organization": "中国电信/CN2"},
+                          {"ttl": 2, "ip": "202.96.134.133", "asn": "AS4134", "success": True}])
+        normalized = hub_module.normalize_return_report(sample, NOW)["paths"][0]
+        self.assertEqual(normalized["cn2_evidence"], "provider_annotation")
+        self.assertEqual(normalized["cn2_classification"], "annotated")
+        self.assertEqual(normalized["evidence"], ["AS4134"])
+        self.assertIn("CN2（数据源标注，ASN 未返回）", normalized["label"])
+        self.assertIn("AS4134", normalized["label"])
+        path["hops"][0]["organization"] = "CN20"
+        normalized = hub_module.normalize_return_report(sample, NOW)["paths"][0]
+        self.assertEqual(normalized["cn2_evidence"], "address_inferred")
+        path["hops"][0].update(asn="AS4134", organization="CN2")
+        normalized = hub_module.normalize_return_report(sample, NOW)["paths"][0]
+        self.assertEqual(normalized["cn2_evidence"], "none")
 
     def test_update_merges_latest_remark_and_keeps_both_directions(self):
         current = hub_module.routes.replace_measurement("第一份用户备注", forward_report(), forward=True)

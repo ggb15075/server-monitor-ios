@@ -18,10 +18,35 @@ struct RouteJob: Decodable, Equatable, Identifiable {
     var startedAt: String?
     var finishedAt: String?
     var error: String?
+    var stage: String? = nil
+    var progress: Int? = nil
+    var heartbeatAt: String? = nil
+    var hardDeadline: String? = nil
+    var elapsedSeconds: Int? = nil
 
     var isActive: Bool { status == "queued" || status == "running" }
     var directionTitle: String { direction == "forward" ? "去程" : direction == "return" ? "回程" : "线路" }
     var statusTitle: String { DiagnosticStatus.title(status) }
+    var stageTitle: String? {
+        switch stage {
+        case "queued": return "等待领取"
+        case "collecting": return "节点采集中"
+        case "upload_pending": return "等待上传结果"
+        case "completed": return "已完成"
+        case "interrupted": return "执行中断"
+        case "failed": return "检测失败"
+        case "timed_out": return "已超时"
+        default: return nil
+        }
+    }
+    var progressTitle: String? {
+        guard let progress, (0...100).contains(progress) else { return nil }
+        return "\(progress)%"
+    }
+    var elapsedTitle: String? {
+        guard let seconds = elapsedSeconds, seconds >= 0 else { return nil }
+        return "已用 \(seconds / 60) 分 \(seconds % 60) 秒"
+    }
 }
 
 struct RouteStatusResponse: Decodable, Equatable {

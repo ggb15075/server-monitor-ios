@@ -17,10 +17,14 @@ import json
 import math
 from pathlib import Path
 import re
+import socket
 import subprocess
 import sys
+import tempfile
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
+
+import netquality_route
 
 
 TARGETS = (
@@ -29,6 +33,23 @@ TARGETS = (
     ("mobile", "移动", "221.179.155.161"),
 )
 
+# The detailed profile mirrors the four default NetQuality city/carrier routes.
+# Targets remain fixed hostnames (rather than caller-supplied values); each
+# hostname resolves locally once so the exact IPv4 destination can be recorded.
+DETAILED_TARGETS = (
+    {"carrier": "电信", "target": "sh-ct-v4.ip.zstaticcdn.com",
+     "city": "上海", "hostname": "sh-ct-v4.ip.zstaticcdn.com"},
+    {"carrier": "电信", "target": "bj-ct-v4.ip.zstaticcdn.com",
+     "city": "北京", "hostname": "bj-ct-v4.ip.zstaticcdn.com"},
+    {"carrier": "联通", "target": "bj-cu-v4.ip.zstaticcdn.com",
+     "city": "北京", "hostname": "bj-cu-v4.ip.zstaticcdn.com"},
+    {"carrier": "移动", "target": "bj-cm-v4.ip.zstaticcdn.com",
+     "city": "北京", "hostname": "bj-cm-v4.ip.zstaticcdn.com"},
+)
+DETAILED_PROFILE = {"probe_mode": "detailed", "protocol": "TCP",
+                    "queries": 8, "packet_size": 1400}
+DETAILED_COLLECTOR = netquality_route.COLLECTOR
+
 # Names describe the ASN's network family. In particular, AS4809 by itself
 # cannot distinguish a commercial CN2 GT service from CN2 GIA.
 ROUTE_CATALOG = {
@@ -36,7 +57,7 @@ ROUTE_CATALOG = {
     "AS3356": {"carrier": "Lumen / Level3", "name": "Level3", "level": "上游"},
     "AS58807": {"carrier": "中国移动", "name": "CMIN2 / CMI2", "level": "精品"},
     "AS58453": {"carrier": "中国移动", "name": "CMI", "level": "普通"},
-    "AS4809": {"carrier": "中国电信", "name": "CN2（GT / GIA）", "level": "精品"},
+    "AS4809": {"carrier": "中国电信", "name": "CN2", "level": "精品"},
     "AS36678": {"carrier": "中国电信", "name": "CTGNet / CTG", "level": "精品"},
     "AS4134": {"carrier": "中国电信", "name": "ChinaNet（163 骨干网）", "level": "普通"},
     "AS9929": {"carrier": "中国联通", "name": "CUII（A 网）", "level": "精品"},
@@ -69,18 +90,55 @@ def observed_lines(evidence: Any) -> list[dict[str, str]]:
     return lines
 
 
-def route_label(evidence: Any) -> str:
-    return " + ".join(f"{line['asn']} · {line['carrier']} · {line['name']}"
-                      for line in observed_lines(evidence))
+def route_label(evidence: Any, *, cn2_evidence: str | None = None) -> str:
+    labels = [f"{line['asn']} · {line['carrier']} · {line['name']}"
+              for line in observed_lines(evidence)]
+    if cn2_evidence == "provider_annotation":
+        labels.insert(0, "CN2（数据源标注，ASN 未返回）")
+    elif cn2_evidence == "address_inferred":
+        labels.insert(0, "CN2（地址段推断，ASN 未返回）")
+    return " + ".join(labels)
 
 
-def parse_trace(stdout: str, carrier: str, target: str) -> dict[str, Any]:
+def cn2_evidence(evidence: Any, hops: Any) -> tuple[str, str]:
+    """Keep observed ASNs, provider annotations and prefix inference distinct.
+
+    NetQuality's terminal presentation fills AS4809 for 59.43.* addresses.
+    Retain its useful CN2 identification without rewriting an absent raw ASN.
+    An explicit different ASN on the same hop takes precedence over its name.
+    """
+    if isinstance(evidence, (list, tuple)) and "AS4809" in evidence:
+        return "observed_asn", "observed"
+    public = []
+    for hop in hops if isinstance(hops, list) else []:
+        if not isinstance(hop, dict) or hop.get("success") is not True or hop.get("asn"):
+            continue
+        try:
+            address = ipaddress.ip_address(hop.get("ip"))
+        except (ValueError, TypeError):
+            continue
+        if address.version == 4 and address.is_global:
+            public.append((hop, address))
+    if any(isinstance(hop.get("organization"), str)
+           and re.search(r"(^|[^A-Za-z0-9])CN2(?=$|[^A-Za-z0-9])", hop["organization"], re.IGNORECASE)
+           for hop, _ in public):
+        return "provider_annotation", "annotated"
+    if any(str(address).startswith("59.43.") for _, address in public):
+        return "address_inferred", "inferred"
+    return "none", "none"
+
+
+def parse_trace(stdout: str, carrier: str, target: str, *, target_ip: str | None = None,
+                target_city: str | None = None, target_hostname: str | None = None,
+                probe_mode: str = "legacy", protocol: str = "ICMP",
+                queries: int = 2, packet_size: int | None = None) -> dict[str, Any]:
     """Read the traditional NextTrace 1.7.6 JSON contract conservatively.
 
     Hops is [][]Hop; Hop.Success and Address.IP are Go-exported keys, while
     Geo.asnumber uses a lower-case JSON tag. Unknown or partial JSON is unknown.
     Exit status is intentionally not used as proof of reaching the destination.
     """
+    resolved_target = target_ip or target
     path: dict[str, Any] = {
         "carrier": carrier,
         "label": "",
@@ -89,13 +147,27 @@ def parse_trace(stdout: str, carrier: str, target: str) -> dict[str, Any]:
         "reached_target": False,
         "hops": [],
     }
+    if target_city is not None:
+        path["target_city"] = target_city
+    if target_hostname is not None:
+        path["target_hostname"] = target_hostname
+    if target_ip is not None:
+        path["target_ip"] = target_ip
     try:
-        target_ip = ipaddress.ip_address(target)
+        destination_ip = ipaddress.ip_address(resolved_target)
+    except (ValueError, TypeError):
+        # A detailed hostname may fail DNS resolution transiently. The hop
+        # evidence is still useful; only exact destination reachability becomes
+        # unknown in that case.
+        destination_ip = None
+    try:
         result = json.loads(stdout)
     except (ValueError, TypeError):
         path["error"] = "NextTrace 未返回完整有效的 JSON 报告"
         return path
-    if target_ip.version != 4 or not isinstance(result, dict):
+    if destination_ip is not None and destination_ip.version != 4:
+        return path
+    if not isinstance(result, dict):
         return path
     hops = result.get("Hops")
     if not isinstance(hops, list):
@@ -106,7 +178,7 @@ def parse_trace(stdout: str, carrier: str, target: str) -> dict[str, Any]:
             continue
         # Preserve query samples, including timeouts and multiple responders.
         samples = []
-        for probe in probes[:3]:
+        for probe in probes[:max(3, min(8, queries))]:
             if not isinstance(probe, dict):
                 continue
             ttl = probe.get("TTL", index)
@@ -135,7 +207,7 @@ def parse_trace(stdout: str, carrier: str, target: str) -> dict[str, Any]:
             if (isinstance(rtt, (int, float)) and not isinstance(rtt, bool)
                     and 0 <= rtt <= 150_000_000_000 and math.isfinite(rtt)):
                 measured["rtt_ms"] = round(rtt / 1_000_000, 3)
-            if hop_ip == target_ip:
+            if destination_ip is not None and hop_ip == destination_ip:
                 path["reached_target"] = True
             # ASN annotations on RFC1918 or other non-public hops are not proof.
             if not hop_ip.is_global:
@@ -168,7 +240,7 @@ def parse_trace(stdout: str, carrier: str, target: str) -> dict[str, Any]:
             samples = [{"ttl": index, "ip": None, "asn": None,
                         "organization": "", "location": "", "hostname": "",
                         "rtt_ms": None, "success": False}]
-        for measured in samples[:3]:
+        for measured in samples[:max(1, min(8, queries))]:
             path["hops"].append(measured)
             asn = measured["asn"]
             # Only adjacent repetitions collapse; A→B→A remains a visible route.
@@ -176,7 +248,8 @@ def parse_trace(stdout: str, carrier: str, target: str) -> dict[str, Any]:
                 path["evidence"].append(asn)
     # An ordinary domestic tail must remain visible alongside premium transit;
     # neither the target carrier nor a priority list is a reason to hide it.
-    path["label"] = route_label(path["evidence"])
+    path["cn2_evidence"], path["cn2_classification"] = cn2_evidence(path["evidence"], path["hops"])
+    path["label"] = route_label(path["evidence"], cn2_evidence=path["cn2_evidence"])
     return path
 
 
@@ -187,7 +260,17 @@ def metadata_text(value: Any, limit: int = 120) -> str:
                              if ord(character) >= 32 and ord(character) != 127).split())[:limit]
 
 
-def trace_command(binary: str, target: str) -> list[str]:
+def trace_command(binary: str, target: str, *, profile: str = "legacy") -> list[str]:
+    if profile == "detailed":
+        return [
+            binary, "--traceroute", "--ipv4", "--tcp", "--port", "80",
+            "--json", "--no-rdns", "--queries", "8", "--psize", "1400",
+            "--max-attempts", "4", "--max-hops", "30",
+            "--parallel-requests", "6", "--timeout", "1500",
+            "--data-provider", "NextTrace-API", target,
+        ]
+    if profile != "legacy":
+        raise ValueError("Unknown route probe profile")
     return [
         binary, "--traceroute", "--ipv4", "--json", "--no-rdns",
         "--queries", "2", "--max-attempts", "4", "--max-hops", "30",
@@ -203,9 +286,11 @@ def text_output(value: Any) -> str:
 
 
 def collect_target(binary: str, carrier: str, target: str, timeout: float = 150,
-                   runner: Any = subprocess.run) -> tuple[dict[str, Any], str, str]:
+                   runner: Any = subprocess.run, *, profile: str = "legacy",
+                   target_ip: str | None = None, target_city: str | None = None,
+                   target_hostname: str | None = None) -> tuple[dict[str, Any], str, str]:
     try:
-        completed = runner(trace_command(binary, target), capture_output=True,
+        completed = runner(trace_command(binary, target_ip or target, profile=profile), capture_output=True,
                            text=True, encoding="utf-8", errors="replace",
                            timeout=timeout, check=False)
         stdout = text_output(completed.stdout)
@@ -220,12 +305,22 @@ def collect_target(binary: str, carrier: str, target: str, timeout: float = 150,
     except OSError as error:
         stdout = ""
         stderr = f"Cannot run NextTrace: {error}\n"
-    return parse_trace(stdout, carrier, target), stdout, stderr
+    detailed = profile == "detailed"
+    return parse_trace(stdout, carrier, target, target_ip=target_ip,
+                       target_city=target_city, target_hostname=target_hostname,
+                       probe_mode=profile, protocol="TCP" if detailed else "ICMP",
+                       queries=8 if detailed else 2, packet_size=1400 if detailed else None), stdout, stderr
 
 
 def collect_report(binary: str, timeout: float = 150, output_root: Path | None = None,
-                   runner: Any = subprocess.run) -> dict[str, Any]:
-    """Measure the fixed local targets; no remote command/target is accepted."""
+                   runner: Any = subprocess.run, *, profile: str = "legacy",
+                   progress_callback: Any = None) -> dict[str, Any]:
+    """Measure fixed local targets; no remote command/target is accepted.
+
+    ``legacy`` preserves the original three-IP ICMP contract and its timeout.
+    ``detailed`` runs the pinned, unchanged official NetQuality route function
+    with a separate 600-second process-group bound for each fixed target.
+    """
     started = datetime.now(timezone.utc)
     output_dir = None
     if output_root:
@@ -233,16 +328,55 @@ def collect_report(binary: str, timeout: float = 150, output_root: Path | None =
         output_dir = output_root / started.strftime("%Y%m%dT%H%M%S.%fZ")
         output_dir.mkdir(mode=0o700)
     paths = []
-    for identifier, carrier, target in TARGETS:
-        path, raw, diagnostics = collect_target(binary, carrier, target, timeout, runner)
-        path["source"] = "VPS 本机 · 北京三网目标"
+    if progress_callback is not None:
+        progress_callback("collecting", 0)
+    if profile == "detailed":
+        targets = ((str(index), item["carrier"], item["target"], item["city"], item["hostname"])
+                   for index, item in enumerate(DETAILED_TARGETS))
+    elif profile == "legacy":
+        targets = ((identifier, carrier, target, None, None)
+                   for identifier, carrier, target in TARGETS)
+    else:
+        raise ValueError("Unknown route probe profile")
+    for identifier, carrier, target, city, hostname in targets:
+        target_ip = None
+        if hostname:
+            try:
+                resolved = socket.getaddrinfo(hostname, 80, socket.AF_INET, socket.SOCK_STREAM)
+                target_ip = next((item[4][0] for item in resolved if item[4]), None)
+            except OSError:
+                target_ip = None
+        if profile == "detailed":
+            # Production workers always supply output_root and retain all raw
+            # NextTrace attempts, official pipe output and stderr. A temporary
+            # private directory supports callers which only need the report.
+            if output_dir is not None:
+                path, raw, diagnostics = netquality_route.collect_target(
+                    binary, carrier, hostname, target_ip=target_ip, city=city,
+                    index=int(identifier), output_dir=output_dir, timeout=600)
+            else:
+                with tempfile.TemporaryDirectory(prefix="yunshao-netquality-") as temporary:
+                    path, raw, diagnostics = netquality_route.collect_target(
+                        binary, carrier, hostname, target_ip=target_ip, city=city,
+                        index=int(identifier), output_dir=Path(temporary), timeout=600)
+        else:
+            path, raw, diagnostics = collect_target(binary, carrier, target, timeout, runner,
+                                                    profile=profile, target_ip=target_ip,
+                                                    target_city=city, target_hostname=hostname)
+            path["source"] = "VPS 本机 · 北京三网目标"
         paths.append(path)
-        if output_dir:
+        if progress_callback is not None:
+            total = len(DETAILED_TARGETS) if profile == "detailed" else len(TARGETS)
+            progress_callback("collecting", len(paths) * 100 // total)
+        if output_dir and profile == "legacy":
             write_private(output_dir / f"{identifier}.json", raw)
             write_private(output_dir / f"{identifier}.stderr.txt", diagnostics)
     report = {"schema": 1,
               "checked_at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
               "direction": "VPS → 中国大陆（回程）", "ip_version": "IPv4", "paths": paths}
+    if profile == "detailed":
+        report.update(DETAILED_PROFILE)
+        report["collector"] = dict(DETAILED_COLLECTOR)
     if output_dir:
         write_private(output_dir / "report.json", json.dumps(report, ensure_ascii=False, separators=(",", ":")) + "\n")
     return report
@@ -304,7 +438,7 @@ def render_measurement(report: dict[str, Any] | None, title: str) -> str:
     paths = report.get("paths", [])
     if not isinstance(paths, list) or not paths:
         lines.extend(["无可用路径，无法判断线路。", ""])
-    for path in paths[:3]:
+    for path in paths[:4 if report.get("probe_mode") == "detailed" else 3]:
         if not isinstance(path, dict):
             continue
         lines.extend([f"**{markdown_text(path.get('carrier', '测点'))}**", ""])
@@ -313,6 +447,11 @@ def render_measurement(report: dict[str, Any] | None, title: str) -> str:
         reached = "已到达目标" if path.get("reached_target") is True else "未确认到达目标"
         lines.extend([f"目标：{markdown_text(path.get('target', '未提供'))} · {reached}", ""])
         evidence = path.get("evidence", [])
+        kind, _ = cn2_evidence(evidence, path.get("hops"))
+        if kind == "provider_annotation":
+            lines.extend(["**CN2（数据源标注，ASN 未返回）**", ""])
+        elif kind == "address_inferred":
+            lines.extend(["**CN2（地址段推断，ASN 未返回）**", ""])
         catalog = observed_lines(evidence)
         if catalog:
             lines.extend(["| ASN | 运营商 | 线路名称 | 级别 |",
@@ -468,6 +607,8 @@ def main() -> int:
     parser.add_argument("--remark-prefix-file", type=Path,
                         help="Legacy service compatibility; current public remarks are preserved by the route hub")
     parser.add_argument("--job-id", help="Panel-issued task ID for an already claimed route job")
+    parser.add_argument("--profile", choices=("legacy", "detailed"), default="legacy",
+                        help="Route probe profile (detailed uses four fixed TCP-80 city targets)")
     arguments = parser.parse_args()
     if not 1 <= arguments.timeout <= 150:
         parser.error("--timeout must be between 1 and 150 seconds")
@@ -491,7 +632,8 @@ def main() -> int:
             parser.error(str(error))
 
     report = collect_report(binary, arguments.timeout,
-                            arguments.output_dir.expanduser().resolve() if arguments.output_dir else None)
+                            arguments.output_dir.expanduser().resolve() if arguments.output_dir else None,
+                            profile=arguments.profile)
     document = json.dumps(report, ensure_ascii=False, separators=(",", ":"))
     print(document)
     if arguments.agent_config:

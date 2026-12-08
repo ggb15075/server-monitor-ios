@@ -4,10 +4,14 @@ set -euo pipefail
 umask 077
 
 TASK_SOURCE_URL=''
-TASK_ENROLL_SHA256='0b8aeb353499eb1e84f0a516910b3cb11855b65d82ae2f83095751a4e7895c44'
-TASK_ROUTES_SHA256='32fc6c3542973af818fdd0d9350624fa2f7ad1de02754a3ba5ea4dadac79cba0'
-TASK_WORKER_SHA256='2962379479a8fd01bcd2a6a5fceb7a8b6ca7ad569db88387f1baa761ba38bc04'
+TASK_ENROLL_SHA256='e8adcb8fdabfe52daf1e12d275718e6c72ae8f4859ab736011ad4c695edc4a8c'
+TASK_ROUTES_SHA256='daf8049074f7b9d5e97c2026168e0c1bfad18f89a23efc12593dea9458dd9d9d'
+TASK_WORKER_SHA256='1d5a1519a0877e3da7a6b72439cb26bd34cb8ceefdc4620e32b09e5698bc58bc'
 TASK_NATIVE_SHA256='7507103892d494321ff5148312395050a3ab3eb3441acee453e3cf347c60043b'
+TASK_ADAPTER_SHA256='2d1bd18d348dc5ac3233973cb700a9bc2380fdd84cc06e509948295b0715f4ef'
+TASK_VENDOR_SHA256='5a328631d2b979f4168421140e09630bf92a89f3412021eeee9d5cd1519a3c65'
+TASK_LICENSE_SHA256='8486a10c4393cee1c25392769ddd3b2d6c242d6ec7928e1414efff7dfb2f07ef'
+TASK_UPSTREAM_SHA256='4862110feea6515a4e3516573143e9c0b1cb5d0759adcf9b41600edd517a41a8'
 TASK_ENDPOINT=''
 TASK_NAME=''
 TASK_KEY=''
@@ -72,7 +76,7 @@ fi
 # Standalone downloads use the current panel version and fixed helper hashes.
 TASK_LOCAL_SOURCE=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." 2>/dev/null && pwd) || TASK_LOCAL_SOURCE=''
 TASK_STAGE=''
-if [ -n "$TASK_LOCAL_SOURCE" ] && [ -f "$TASK_LOCAL_SOURCE/scripts/enroll_agent.py" ] && [ -f "$TASK_LOCAL_SOURCE/scripts/detect_routes.py" ] && [ -f "$TASK_LOCAL_SOURCE/scripts/route_worker.py" ] && [ -f "$TASK_LOCAL_SOURCE/scripts/collect_ip_quality.py" ]; then
+if [ -n "$TASK_LOCAL_SOURCE" ] && [ -f "$TASK_LOCAL_SOURCE/scripts/enroll_agent.py" ] && [ -f "$TASK_LOCAL_SOURCE/scripts/detect_routes.py" ] && [ -f "$TASK_LOCAL_SOURCE/scripts/route_worker.py" ] && [ -f "$TASK_LOCAL_SOURCE/scripts/collect_ip_quality.py" ] && [ -f "$TASK_LOCAL_SOURCE/scripts/netquality_route.py" ] && [ -f "$TASK_LOCAL_SOURCE/scripts/vendor/netquality/nexttrace_route.sh" ] && [ -f "$TASK_LOCAL_SOURCE/scripts/vendor/netquality/LICENSE" ] && [ -f "$TASK_LOCAL_SOURCE/scripts/vendor/netquality/UPSTREAM.json" ]; then
   TASK_SCRIPTS="$TASK_LOCAL_SOURCE/scripts"
 else
   TASK_STAGE=$(mktemp -d /tmp/yunshao-bootstrap.XXXXXX)
@@ -83,22 +87,24 @@ import sys
 from urllib.parse import urlsplit
 parts=urlsplit(sys.argv[1])
 if parts.scheme!='https' or not parts.hostname or parts.username or parts.password or parts.query or parts.fragment or parts.path not in ('','/'):
-    raise SystemExit('Standalone installation needs a plain HTTPS panel endpoint with worker-v150 assets; use a local source for LAN HTTP.')
-print(parts.scheme+'://'+parts.netloc+'/yunshao-routes/worker-v150')
+    raise SystemExit('Standalone installation needs a plain HTTPS panel endpoint with worker-v152 assets; use a local source for LAN HTTP.')
+print(parts.scheme+'://'+parts.netloc+'/yunshao-routes/worker-v152')
 PY
 )
-  curl --fail --location --silent --show-error --connect-timeout 15 --max-time 60 \
-    --proto '=https' --proto-redir '=https' "$TASK_SOURCE_URL/enroll_agent.py" -o "$TASK_SCRIPTS/enroll_agent.py"
-  curl --fail --location --silent --show-error --connect-timeout 15 --max-time 60 \
-    --proto '=https' --proto-redir '=https' "$TASK_SOURCE_URL/detect_routes.py" -o "$TASK_SCRIPTS/detect_routes.py"
-  curl --fail --location --silent --show-error --connect-timeout 15 --max-time 60 \
-    --proto '=https' --proto-redir '=https' "$TASK_SOURCE_URL/route_worker.py" -o "$TASK_SCRIPTS/route_worker.py"
-  curl --fail --location --silent --show-error --connect-timeout 15 --max-time 60 \
-    --proto '=https' --proto-redir '=https' "$TASK_SOURCE_URL/collect_ip_quality.py" -o "$TASK_SCRIPTS/collect_ip_quality.py"
+  mkdir -m 700 -p "$TASK_SCRIPTS/vendor/netquality"
+  command -v sha256sum >/dev/null
+  for TASK_HELPER in enroll_agent.py detect_routes.py route_worker.py collect_ip_quality.py netquality_route.py vendor/netquality/nexttrace_route.sh vendor/netquality/LICENSE vendor/netquality/UPSTREAM.json; do
+    curl --fail --location --silent --show-error --connect-timeout 15 --max-time 60 \
+      --proto '=https' --proto-redir '=https' "$TASK_SOURCE_URL/$TASK_HELPER" -o "$TASK_SCRIPTS/$TASK_HELPER"
+  done
   printf '%s  %s\n' "$TASK_ENROLL_SHA256" "$TASK_SCRIPTS/enroll_agent.py" | sha256sum --check
   printf '%s  %s\n' "$TASK_ROUTES_SHA256" "$TASK_SCRIPTS/detect_routes.py" | sha256sum --check
   printf '%s  %s\n' "$TASK_WORKER_SHA256" "$TASK_SCRIPTS/route_worker.py" | sha256sum --check
   printf '%s  %s\n' "$TASK_NATIVE_SHA256" "$TASK_SCRIPTS/collect_ip_quality.py" | sha256sum --check
+  printf '%s  %s\n' "$TASK_ADAPTER_SHA256" "$TASK_SCRIPTS/netquality_route.py" | sha256sum --check
+  printf '%s  %s\n' "$TASK_VENDOR_SHA256" "$TASK_SCRIPTS/vendor/netquality/nexttrace_route.sh" | sha256sum --check
+  printf '%s  %s\n' "$TASK_LICENSE_SHA256" "$TASK_SCRIPTS/vendor/netquality/LICENSE" | sha256sum --check
+  printf '%s  %s\n' "$TASK_UPSTREAM_SHA256" "$TASK_SCRIPTS/vendor/netquality/UPSTREAM.json" | sha256sum --check
 fi
 
 export YUNSHAO_INSTALL_AD_KEY="$TASK_KEY"

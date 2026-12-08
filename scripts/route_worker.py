@@ -89,16 +89,104 @@ def load_pending(path: Path) -> dict[str, Any] | None:
     return value
 
 
+def load_active(path: Path) -> dict[str, Any] | None:
+    if not path.exists():
+        return None
+    if path.is_symlink() or path.stat().st_size > 4096:
+        raise ValueError("Invalid active route state")
+    value = json.loads(path.read_text(encoding="utf8"))
+    if (not isinstance(value, dict) or valid_job(value.get("job")) is None
+            or value.get("stage") not in {"collecting", "upload_pending", "completed", "failed", "interrupted"}):
+        raise ValueError("Invalid active route state")
+    return value
+
+
+class JobHeartbeat:
+    """A separate bounded-request thread keeps a long fixed probe lease alive."""
+    def __init__(self, config_path: Path, job: dict, requester: Any, *, interval: float = 30):
+        self.config_path, self.job, self.requester = config_path, job, requester
+        self.interval = interval
+        self.stage, self.progress = "collecting", None
+        self.lock = threading.Lock()
+        self.stopping = threading.Event()
+        self.thread = threading.Thread(target=self.loop, name="yunshao-route-heartbeat", daemon=True)
+
+    def update(self, stage: str, progress: int | None = None) -> None:
+        if stage not in {"collecting", "upload_pending"}:
+            return
+        if progress is not None and (type(progress) is not int or not 0 <= progress <= 100):
+            return
+        with self.lock:
+            self.stage, self.progress = stage, progress
+
+    def send(self) -> None:
+        with self.lock:
+            payload = {"job_id": self.job["id"], "stage": self.stage, "progress": self.progress}
+        try:
+            self.requester(self.config_path, "/heartbeat", payload)
+        except (OSError, ValueError, TypeError):
+            # An unavailable endpoint never causes the worker to rerun a probe.
+            pass
+
+    def loop(self) -> None:
+        while not self.stopping.wait(self.interval):
+            self.send()
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *_args):
+        self.stopping.set()
+        self.thread.join(timeout=1)
+
+
+def acknowledge_failure(config_path: Path, active_path: Path, active: dict,
+                        requester: Any, *, interrupted: bool) -> bool:
+    """Retain the non-replay marker until its fixed failure is acknowledged."""
+    active.update(stage="interrupted" if interrupted else "failed", failure_acknowledged=False)
+    save_pending(active_path, active)
+    payload = {"job_id": active["job"]["id"], "error": "节点采集进程中断" if interrupted else "节点 NextTrace 采集或本地结果保存失败"}
+    if interrupted:
+        payload["reason"] = "interrupted"
+    statuses: list[int] = []
+    try:
+        if requester is request_json:
+            response = requester(config_path, "/job-result", payload, status_out=statuses)
+        else:
+            response = requester(config_path, "/job-result", payload)
+    except (OSError, ValueError, TypeError):
+        response = None
+    if response is not None or any(status in (400, 409) for status in statuses):
+        active["failure_acknowledged"] = True
+        save_pending(active_path, active)
+        return True
+    return False
+
+
 def run_once(config_path: Path, binary: str, state_dir: Path,
              *, requester: Any = request_json, collector: Any = routes.collect_report,
              uploader: Any = routes.upload_report) -> str:
     """Retry persisted output before claiming another job; never repeat probes."""
-    pending_path = state_dir / "pending.json"
+    pending_path, active_path = state_dir / "pending.json", state_dir / "active.json"
     try:
         pending = load_pending(pending_path)
+        active = load_active(active_path)
     except (OSError, ValueError, TypeError):
         # Do not silently discard an unreadable report and run the task again.
         return "pending_invalid"
+    if pending is not None and active is not None and pending["job"] != active["job"]:
+        return "pending_invalid"
+    if pending is None and active is not None:
+        if active["stage"] in {"collecting", "upload_pending"}:
+            # The previous process stopped before a durable report existed.
+            # Report interruption; never begin the same probes after restart.
+            acknowledge_failure(config_path, active_path, active, requester, interrupted=True)
+            return "interrupted" if active.get("failure_acknowledged") else "interruption_pending"
+        if active["stage"] in {"failed", "interrupted"} and not active.get("failure_acknowledged"):
+            acknowledged = acknowledge_failure(config_path, active_path, active, requester,
+                                                interrupted=active["stage"] == "interrupted")
+            return active["stage"] if acknowledged else "interruption_pending"
     if pending is None:
         response = requester(config_path, "/poll", {})
         if response is None:
@@ -106,14 +194,36 @@ def run_once(config_path: Path, binary: str, state_dir: Path,
         job = valid_job(response.get("job"))
         if job is None:
             return "idle"
+        if active is not None and active["job"] == job:
+            # A stale/lost claim response must never repeat a completed attempt.
+            if active["stage"] == "completed":
+                return "already_completed"
+            acknowledge_failure(config_path, active_path, active, requester, interrupted=True)
+            return "interrupted"
+        active = {"schema": 1, "job": job, "stage": "collecting", "progress": 0,
+                  "started_at": datetime.now(timezone.utc).isoformat()}
         try:
-            report = collector(binary, 150, state_dir / "results")
-            pending = {"job": job, "report": report}
-            save_pending(pending_path, pending)
+            # Claim intent is durable before the first probe process starts.
+            save_pending(active_path, active)
+            with JobHeartbeat(config_path, job, requester) as heartbeat:
+                def progress(stage: str, value: int) -> None:
+                    if stage != "collecting" or type(value) is not int or not 0 <= value <= 100:
+                        return
+                    active.update(stage=stage, progress=value)
+                    save_pending(active_path, active)
+                    heartbeat.update(stage, value)
+                if collector is routes.collect_report:
+                    report = collector(binary, 150, state_dir / "results", profile="detailed", progress_callback=progress)
+                else:
+                    report = collector(binary, 150, state_dir / "results")
+                pending = {"job": job, "report": report}
+                save_pending(pending_path, pending)
+                active.update(stage="upload_pending", progress=100)
+                save_pending(active_path, active)
+                heartbeat.update("upload_pending", 100)
         except Exception:
             # Never include executable exceptions or command text in the report.
-            requester(config_path, "/job-result", {"job_id": job["id"],
-                "error": "节点 NextTrace 采集或本地结果保存失败"})
+            acknowledge_failure(config_path, active_path, active, requester, interrupted=False)
             return "failed"
     checked_at = pending["report"].get("checked_at")
     expired = False
@@ -125,17 +235,25 @@ def run_once(config_path: Path, binary: str, state_dir: Path,
         except ValueError:
             expired = True
     if expired:
-        requester(config_path, "/job-result", {"job_id": pending["job"]["id"],
-            "error": "节点报告上传超过一小时，请重新检测"})
+        active = active or {"schema": 1, "job": pending["job"], "stage": "upload_pending"}
+        acknowledge_failure(config_path, active_path, active, requester, interrupted=False)
         pending_path.unlink(missing_ok=True)
         return "expired"
     statuses: list[int] = []
-    if uploader(pending["report"], config_path, job_id=pending["job"]["id"], status_out=statuses):
+    active = active or {"schema": 1, "job": pending["job"], "stage": "upload_pending", "progress": 100}
+    save_pending(active_path, active)
+    with JobHeartbeat(config_path, pending["job"], requester) as heartbeat:
+        heartbeat.update("upload_pending", 100)
+        # Persisted retries renew the upload phase but never collect again.
+        heartbeat.send()
+        uploaded = uploader(pending["report"], config_path, job_id=pending["job"]["id"], status_out=statuses)
+    if uploaded:
+        active.update(stage="completed", progress=100)
+        save_pending(active_path, active)
         pending_path.unlink(missing_ok=True)
         return "completed"
     if any(status in (400, 409) for status in statuses):
-        requester(config_path, "/job-result", {"job_id": pending["job"]["id"],
-            "error": "面板拒绝已过期或无效的节点报告，请重新检测"})
+        acknowledge_failure(config_path, active_path, active, requester, interrupted=False)
         pending_path.unlink(missing_ok=True)
         return "rejected"
     return "upload_pending"

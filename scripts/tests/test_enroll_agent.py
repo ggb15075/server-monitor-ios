@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import shutil
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -214,6 +215,10 @@ class EnrollmentHelperTests(unittest.TestCase):
             (source / "detect_routes.py").write_text("# collector\n")
             (source / "route_worker.py").write_text("# worker\n")
             (source / "collect_ip_quality.py").write_text("# IPPure collector\n")
+            for relative in ("netquality_route.py", "vendor/netquality/nexttrace_route.sh", "vendor/netquality/LICENSE", "vendor/netquality/UPSTREAM.json"):
+                destination = source / relative
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(MODULE_PATH.parent / relative, destination)
             operations = []
             requests = []
             def systemctl(*args, **kwargs):
@@ -270,13 +275,22 @@ class EnrollmentHelperTests(unittest.TestCase):
             self.assertEqual((agent_root / "config.json").read_bytes(), saved)
             self.assertFalse(route_root.exists())
 
-    def test_public_bootstrap_pins_the_exact_four_installed_helpers(self):
+    def test_public_bootstraps_pin_all_python_and_vendor_dependencies(self):
         root = MODULE_PATH.parents[1]
-        bootstrap = (root / "deploy/install.sh").read_text(encoding="utf-8")
+        for filename in ("deploy/install.sh", "deploy/upgrade-route-worker.sh"):
+            self.check_bootstrap_pins(root, filename)
+
+    def check_bootstrap_pins(self, root, filename):
+        bootstrap = (root / filename).read_text(encoding="utf-8")
+        self.assertIn("worker-v152", bootstrap)
         for variable, name in (("TASK_ENROLL_SHA256", "enroll_agent.py"),
                                ("TASK_ROUTES_SHA256", "detect_routes.py"),
                                ("TASK_WORKER_SHA256", "route_worker.py"),
-                               ("TASK_NATIVE_SHA256", "collect_ip_quality.py")):
+                               ("TASK_NATIVE_SHA256", "collect_ip_quality.py"),
+                               ("TASK_ADAPTER_SHA256", "netquality_route.py"),
+                               ("TASK_VENDOR_SHA256", "vendor/netquality/nexttrace_route.sh"),
+                               ("TASK_LICENSE_SHA256", "vendor/netquality/LICENSE"),
+                               ("TASK_UPSTREAM_SHA256", "vendor/netquality/UPSTREAM.json")):
             expected = re.search(variable + r"='([0-9a-f]{64})'", bootstrap)
             self.assertIsNotNone(expected, variable)
             actual = hashlib.sha256((root / "scripts" / name).read_bytes()).hexdigest()

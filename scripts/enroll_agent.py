@@ -27,6 +27,10 @@ ROUTE_ROOT = Path("/opt/yunshao-route")
 UNIT_ROOT = Path("/etc/systemd/system")
 AGENT_VERSION = "1.5.11"
 NEXTTRACE_VERSION = "1.7.6"
+# Keep these paths aligned with both standalone shell download manifests.
+ROUTE_ASSETS = ("detect_routes.py", "route_worker.py", "collect_ip_quality.py",
+                "netquality_route.py", "vendor/netquality/nexttrace_route.sh",
+                "vendor/netquality/LICENSE", "vendor/netquality/UPSTREAM.json")
 AGENT_HASHES = {
     "amd64": "78c28d89e523816baea010c0ed0714f245f508ffdaca0540f5c9f230f7053c8c",
     "arm64": "ff8e33dc12ef2b5738fa291a58498bd15dcbf8ef51966ab65fd67679a0abc87d",
@@ -387,11 +391,12 @@ def install(endpoint: str, key: str, token: str, name: str, source_dir: Path,
         raise ValueError("Refusing a symlinked route timer unit.")
     if timer_path.exists() and "Unit=yunshao-route.service" not in timer_path.read_text(encoding="utf-8"):
         raise ValueError("An unrelated route timer already exists; it was left unchanged.")
-    for directory in (AGENT_ROOT, ROUTE_ROOT, ROUTE_ROOT / "results", ROUTE_ROOT / "state"):
+    for directory in (AGENT_ROOT, ROUTE_ROOT, ROUTE_ROOT / "results", ROUTE_ROOT / "state",
+                      ROUTE_ROOT / "vendor", ROUTE_ROOT / "vendor/netquality"):
         preflight_directory(directory)
     for path in (AGENT_ROOT / ".yunshao-install", AGENT_ROOT / "komari-agent",
                  ROUTE_ROOT / "nexttrace", ROUTE_ROOT / "detect_routes.py",
-                 ROUTE_ROOT / "route_worker.py", ROUTE_ROOT / "collect_ip_quality.py",
+                 *(ROUTE_ROOT / relative for relative in ROUTE_ASSETS[1:]),
                  ROUTE_ROOT / "remark-prefix.txt", UNIT_ROOT / "yunshao-agent.service",
                  UNIT_ROOT / "yunshao-route.service", UNIT_ROOT / "yunshao-route-worker.service"):
         preflight_file(path)
@@ -399,11 +404,22 @@ def install(endpoint: str, key: str, token: str, name: str, source_dir: Path,
     arch = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}.get(machine)
     if arch is None:
         raise ValueError("This installer supports Linux amd64 and arm64 only.")
-    collector = source_dir / "detect_routes.py"
-    worker = source_dir / "route_worker.py"
-    native_collector = source_dir / "collect_ip_quality.py"
-    if any(not path.is_file() or path.is_symlink() for path in (collector, worker, native_collector)):
-        raise ValueError("The installer source bundle is incomplete.")
+    contents = {}
+    for relative in ROUTE_ASSETS:
+        path = source_dir / relative
+        if (not path.is_file() or path.is_symlink()
+                or any(parent.is_symlink() for parent in path.parents if parent != source_dir.parent)):
+            raise ValueError("The installer source bundle is incomplete or redirected.")
+        contents[relative] = path.read_bytes()
+        if relative.endswith(".py"):
+            compile(contents[relative], relative, "exec")
+    try:
+        provenance = json.loads(contents["vendor/netquality/UPSTREAM.json"])
+        for name, key in (("nexttrace_route.sh", "vendored_file_sha256"), ("LICENSE", "license_sha256")):
+            if hashlib.sha256(contents["vendor/netquality/" + name]).hexdigest() != provenance[key]:
+                raise ValueError("changed vendor")
+    except (ValueError, KeyError, TypeError):
+        raise ValueError("The pinned NetQuality source bundle is invalid.") from None
     if existing is not None:
         # A saved identity remains bound to its original entry point. Do not
         # migrate it or register again when another candidate is reachable.
@@ -449,10 +465,11 @@ def install(endpoint: str, key: str, token: str, name: str, source_dir: Path,
         safe_directory(ROUTE_ROOT)
         safe_directory(ROUTE_ROOT / "results")
         safe_directory(ROUTE_ROOT / "state")
+        safe_directory(ROUTE_ROOT / "vendor")
+        safe_directory(ROUTE_ROOT / "vendor/netquality")
         atomic_write(ROUTE_ROOT / "nexttrace", trace_binary.read_bytes(), 0o700)
-        atomic_write(ROUTE_ROOT / "detect_routes.py", collector.read_bytes(), 0o700)
-        atomic_write(ROUTE_ROOT / "route_worker.py", worker.read_bytes(), 0o700)
-        atomic_write(ROUTE_ROOT / "collect_ip_quality.py", native_collector.read_bytes(), 0o700)
+        for relative, content in contents.items():
+            atomic_write(ROUTE_ROOT / relative, content, 0o700 if relative.endswith(".py") else 0o600)
         prefix_path = ROUTE_ROOT / "remark-prefix.txt"
         if not prefix_path.exists() and new_node:
             atomic_write(prefix_path, "", 0o600)

@@ -18,6 +18,9 @@ import uuid
 
 BEIJING = timezone(timedelta(hours=8), "Asia/Shanghai")
 ACTIVE = ("queued", "running")
+LEASE = timedelta(minutes=15)
+MAX_RUNTIME = timedelta(minutes=45)
+RUNNING_STAGES = {"collecting": 1, "upload_pending": 2}
 
 
 def stamp(now: datetime) -> str:
@@ -59,6 +62,15 @@ class RouteJobs:
             CREATE TABLE IF NOT EXISTS route_schedule (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS route_workers (uuid TEXT PRIMARY KEY, last_seen TEXT NOT NULL);
         """)
+        # Additive migration keeps existing jobs and older workers compatible.
+        columns = {row[1] for row in self.db.execute("PRAGMA table_info(route_jobs)")}
+        for name, definition in (("stage", "TEXT"), ("progress", "INTEGER"),
+                                 ("heartbeat_at", "TEXT"), ("hard_deadline", "TEXT")):
+            if name not in columns:
+                self.db.execute(f"ALTER TABLE route_jobs ADD COLUMN {name} {definition}")
+        self.db.execute("UPDATE route_jobs SET hard_deadline=strftime('%Y-%m-%dT%H:%M:%SZ',started_at,'+45 minutes') "
+                        "WHERE status='running' AND started_at IS NOT NULL AND hard_deadline IS NULL")
+        self.db.commit()
         if str(path) != ":memory:":
             path.chmod(0o600)
 
@@ -74,15 +86,23 @@ class RouteJobs:
                 raise
 
     @staticmethod
-    def public(row) -> dict:
-        return {key: row[key] for key in ("id", "uuid", "direction", "status", "trigger",
-                "created_at", "started_at", "finished_at", "error")}
+    def public(row, now: datetime | None = None) -> dict:
+        value = {key: row[key] for key in ("id", "uuid", "direction", "status", "trigger",
+                "created_at", "started_at", "finished_at", "error", "heartbeat_at", "hard_deadline", "progress")}
+        value["stage"] = row["stage"] or {"queued": "queued", "running": "collecting",
+                "succeeded": "completed", "failed": "failed"}.get(row["status"], row["status"])
+        value["elapsed_seconds"] = 0
+        if row["started_at"]:
+            end = row["finished_at"] or (stamp(now) if now is not None else row["heartbeat_at"] or row["started_at"])
+            value["elapsed_seconds"] = max(0, int((datetime.fromisoformat(end.replace("Z", "+00:00"))
+                - datetime.fromisoformat(row["started_at"].replace("Z", "+00:00"))).total_seconds()))
+        return value
 
     def _expire(self, db, now: datetime) -> None:
-        db.execute("""UPDATE route_jobs SET status='failed', finished_at=?,
+        db.execute("""UPDATE route_jobs SET status='failed', stage='timed_out', finished_at=?,
             error='检测超时，请重新检测。', lease_until=NULL
-            WHERE status='running' AND lease_until < ?""", (stamp(now), stamp(now)))
-        db.execute("""UPDATE route_jobs SET status='failed', finished_at=?,
+            WHERE status='running' AND (lease_until < ? OR hard_deadline <= ?)""", (stamp(now), stamp(now), stamp(now)))
+        db.execute("""UPDATE route_jobs SET status='failed', stage='failed', finished_at=?,
             error='节点未领取任务，请检查采集服务后重试。'
             WHERE status='queued' AND created_at < ?""", (stamp(now), stamp(now - timedelta(days=1))))
         db.execute("DELETE FROM route_jobs WHERE status NOT IN ('queued','running') AND created_at < ?",
@@ -158,9 +178,44 @@ class RouteJobs:
             row = db.execute(query + " ORDER BY created_at,id LIMIT 1", params).fetchone()
             if row is None:
                 return None
-            db.execute("UPDATE route_jobs SET status='running',started_at=?,lease_until=? WHERE id=?",
-                       (stamp(now), stamp(now + timedelta(minutes=15)), row["id"]))
+            db.execute("UPDATE route_jobs SET status='running',stage='collecting',started_at=?,lease_until=?,"
+                       "heartbeat_at=?,hard_deadline=? WHERE id=?",
+                       (stamp(now), stamp(now + LEASE), stamp(now), stamp(now + MAX_RUNTIME), row["id"]))
             return dict(db.execute("SELECT * FROM route_jobs WHERE id=?", (row["id"],)).fetchone())
+
+    def heartbeat(self, job_id: str, identifier: str, now: datetime, *, stage: str,
+                  progress: int | None = None) -> dict:
+        """Renew only a live, node-bound return capability, never its hard limit."""
+        if (not isinstance(job_id, str) or len(job_id) > 64 or not isinstance(stage, str) or stage not in RUNNING_STAGES
+                or progress is not None and (type(progress) is not int or not 0 <= progress <= 100)):
+            raise JobError("无效检测心跳。")
+        invalid = False
+        result = None
+        with self.transaction() as db:
+            self._expire(db, now)
+            row = db.execute("SELECT * FROM route_jobs WHERE id=? AND uuid=? AND direction='return'",
+                             (job_id, identifier)).fetchone()
+            if (row is None or row["status"] != "running" or not row["hard_deadline"]
+                    or row["hard_deadline"] <= stamp(now)):
+                invalid = True
+            elif stamp(now) < (row["heartbeat_at"] or row["started_at"]):
+                # A delayed/clock-regressed heartbeat cannot shorten a lease or
+                # move a newer stage backwards.
+                result = self.public(row, now)
+            else:
+                previous = row["stage"] or "collecting"
+                next_stage = stage if RUNNING_STAGES[stage] >= RUNNING_STAGES.get(previous, 0) else previous
+                next_progress = row["progress"]
+                if progress is not None:
+                    next_progress = max(progress, next_progress or 0)
+                deadline = datetime.fromisoformat(row["hard_deadline"].replace("Z", "+00:00"))
+                db.execute("UPDATE route_jobs SET heartbeat_at=?,lease_until=?,stage=?,progress=? WHERE id=?",
+                    (stamp(now), min(stamp(now + LEASE), stamp(deadline)), next_stage, next_progress, job_id))
+                db.execute("INSERT OR REPLACE INTO route_workers VALUES(?,?)", (identifier, stamp(now)))
+                result = self.public(db.execute("SELECT * FROM route_jobs WHERE id=?", (job_id,)).fetchone(), now)
+        if invalid:
+            raise JobError("任务已失效，请重新检测。")
+        return result
 
     def verify(self, job_id: str, identifier: str, direction: str, now: datetime) -> dict:
         if not isinstance(job_id, str) or len(job_id) > 64:
@@ -198,11 +253,11 @@ class RouteJobs:
                         or row["lease_until"] is None or row["lease_until"] < stamp(now)):
                     raise JobError("任务已失效，请重新检测。")
                 yield dict(row)
-                db.execute("UPDATE route_jobs SET status='succeeded',finished_at=?,error=NULL,report=?,"
+                db.execute("UPDATE route_jobs SET status='succeeded',stage='completed',progress=100,finished_at=?,error=NULL,report=?,"
                            "lease_until=NULL WHERE id=?", (stamp(now), document, job_id))
 
     def finish(self, job_id: str, identifier: str, direction: str, now: datetime,
-               *, report: dict | None = None, error: str | None = None) -> None:
+               *, report: dict | None = None, error: str | None = None, stage: str | None = None) -> None:
         invalid = False
         with self.transaction() as db:
             self._expire(db, now)
@@ -211,10 +266,15 @@ class RouteJobs:
             if row is None or row["status"] != "running":
                 if row is not None and row["status"] == "succeeded" and report is not None:
                     return
+                if row is not None and row["status"] in {"failed", "succeeded"} and error is not None:
+                    # Replayed failure acknowledgements never revive or alter a
+                    # completed report, and do not strand local restart state.
+                    return
                 invalid = True
             else:
-                db.execute("UPDATE route_jobs SET status=?,finished_at=?,error=?,report=?,lease_until=NULL WHERE id=?",
-                    ("failed" if error else "succeeded", stamp(now), error,
+                db.execute("UPDATE route_jobs SET status=?,stage=?,progress=?,finished_at=?,error=?,report=?,lease_until=NULL WHERE id=?",
+                    ("failed" if error else "succeeded", "interrupted" if error and stage == "interrupted" else "failed" if error else "completed",
+                     row["progress"] if error else 100, stamp(now), error,
                      json.dumps(report, ensure_ascii=False, separators=(",", ":")) if report else None, job_id))
         if invalid:
             raise JobError("任务已失效，请重新检测。")
@@ -228,7 +288,7 @@ class RouteJobs:
             # Filter visibility in SQL before limiting. Keep every active task
             # and the latest state for each node/direction, even with >30 nodes;
             # recent completed events are an additional, separately bounded list.
-            columns = "id,uuid,direction,status,trigger,created_at,started_at,finished_at,error"
+            columns = "id,uuid,direction,status,trigger,created_at,started_at,finished_at,error,stage,progress,heartbeat_at,hard_deadline"
             required = []
             recent = []
             history_limit = 20 if identifier is not None else 60
@@ -248,7 +308,7 @@ class RouteJobs:
             recent.sort(key=order, reverse=True)
             unique = {row["id"]: row for row in required}
             unique.update({row["id"]: row for row in recent[:history_limit]})
-            selected = [self.public(row) for row in sorted(unique.values(), key=order, reverse=True)]
+            selected = [self.public(row, now) for row in sorted(unique.values(), key=order, reverse=True)]
             worker = db.execute("SELECT last_seen FROM route_workers WHERE uuid=?", (identifier,)).fetchone()
             workers = {}
             for offset in range(0, len(identifiers), 900):

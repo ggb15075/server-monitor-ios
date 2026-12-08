@@ -84,6 +84,13 @@ struct NodeNetworkView: View {
                         if job.isActive { ProgressView().scaleEffect(0.65) }
                         Text(job.statusTitle).foregroundColor(job.status == "failed" ? .orange : .secondary)
                     }.font(.system(size: 11))
+                    if let stage = job.stageTitle {
+                        note([stage, job.progressTitle, job.elapsedTitle].compactMap { $0 }.joined(separator: " · "))
+                    }
+                    if job.isActive {
+                        timestamp("最近心跳", job.heartbeatAt)
+                        note("检测在节点后台继续；下方保留上次成功结果，完成后更新。")
+                    }
                     if let error = job.error, !error.isEmpty { note(error, color: .orange) }
                     timestamp(job.finishedAt == nil ? "提交" : "完成", job.finishedAt ?? job.createdAt)
                 }
@@ -91,7 +98,7 @@ struct NodeNetworkView: View {
             if let seen = routes?.workerLastSeen { timestamp("节点采集服务最近连接", seen) }
             RouteDirectionPanel(direction: .forward, measurement: node.routeReport?.forward, detailed: true)
             RouteDirectionPanel(direction: .returnRoute, measurement: node.routeReport?.returnRoute, detailed: true)
-            note("按实测 ASN 展示路径及逐跳响应。AS4809 表示 CN2，单凭 ASN 无法区分 GT 与 GIA。去程代表标注测点，回程代表所列目标；中间跳超时不等于链路丢包。")
+            note("实测 ASN、CN2 数据源标注和地址段推断分别展示；未返回 ASN 的标注不作为 AS4809 实测。去程由所列国内测点发起，回程由 VPS 本机发起，均仅代表所列目标。单凭 ASN 无法区分 GT 与 GIA。")
         }
     }
 
@@ -322,7 +329,8 @@ struct NodeNetworkView: View {
                 await store.refresh()
             } catch {
                 guard !Task.isCancelled, !(error is CancellationError) else { return }
-                routeMessage = "提交失败，请检查管理员权限或网络后重试。"
+                routeMessage = "提交结果暂未确认，后台任务可能已建立；正在读取状态，请勿重复提交。"
+                await refreshRoutes()
             }
         }
     }

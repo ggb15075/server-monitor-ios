@@ -105,6 +105,19 @@ final class DiagnosticParsingTests: XCTestCase {
         XCTAssertEqual(node.statusTitle, "暂无可查询公网 IP")
     }
 
+    func testRouteProgressDecodesWithoutChangingOldJobCompatibility() throws {
+        let job: RouteJob = try plain(#"{"id":"long","uuid":"3t","direction":"return","status":"running","stage":"upload_pending","progress":100,"elapsed_seconds":1840,"heartbeat_at":"2026-12-08T07:30:00Z","hard_deadline":"2026-12-08T07:45:00Z"}"#)
+        XCTAssertTrue(job.isActive)
+        XCTAssertEqual(job.stageTitle, "等待上传结果")
+        XCTAssertEqual(job.progressTitle, "100%")
+        XCTAssertEqual(job.elapsedTitle, "已用 30 分 40 秒")
+        XCTAssertEqual(job.heartbeatAt, "2026-12-08T07:30:00Z")
+        let legacy: RouteJob = try plain(#"{"id":"old","uuid":"3t","direction":"return","status":"succeeded"}"#)
+        XCTAssertNil(legacy.stageTitle)
+        XCTAssertNil(legacy.elapsedTitle)
+        XCTAssertFalse(legacy.isActive)
+    }
+
     func testRouteJobsKeepDirectionStatusAndWorkerTimestampIndependent() throws {
         let response: RouteStatusResponse = try diagnostic(routeResponse)
         XCTAssertTrue(response.canRun)

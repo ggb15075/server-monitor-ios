@@ -2,11 +2,14 @@ import importlib.util
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 MODULE_PATH = Path(__file__).resolve().parents[1] / "detect_routes.py"
+sys.path.insert(0, str(MODULE_PATH.parent))
 SPEC = importlib.util.spec_from_file_location("detect_routes", MODULE_PATH)
 routes = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(routes)
@@ -26,13 +29,13 @@ class RouteDetectionTests(unittest.TestCase):
     def test_observed_cn2_keeps_domestic_163_and_does_not_choose_gt_or_gia(self):
         report = routes.parse_trace(result(hop("59.43.1.1", "4809"),
                                            hop("202.96.134.133", "4134")), "电信", "202.96.134.133")
-        self.assertEqual(report["label"], "AS4809 · 中国电信 · CN2（GT / GIA） + AS4134 · 中国电信 · ChinaNet（163 骨干网）")
+        self.assertEqual(report["label"], "AS4809 · 中国电信 · CN2 + AS4134 · 中国电信 · ChinaNet（163 骨干网）")
         self.assertEqual(report["evidence"], ["AS4809", "AS4134"])
         self.assertTrue(report["reached_target"])
 
     def test_special_backbone_can_carry_traffic_to_another_carrier(self):
         report = routes.parse_trace(result(hop("8.8.8.8", "4809")), "联通", "210.21.196.6")
-        self.assertEqual(report["label"], "AS4809 · 中国电信 · CN2（GT / GIA）")
+        self.assertEqual(report["label"], "AS4809 · 中国电信 · CN2")
         self.assertEqual(report["evidence"], ["AS4809"])
         self.assertFalse(report["reached_target"])
 
@@ -63,7 +66,7 @@ class RouteDetectionTests(unittest.TestCase):
         raw = result(hop("8.8.8.8", "9929"), hop("1.1.1.1", "4809"),
                      hop("202.96.134.133", "4134"))
         report = routes.parse_trace(raw, "电信", "202.96.134.133")
-        self.assertEqual(report["label"], "AS9929 · 中国联通 · CUII（A 网） + AS4809 · 中国电信 · CN2（GT / GIA） + AS4134 · 中国电信 · ChinaNet（163 骨干网）")
+        self.assertEqual(report["label"], "AS9929 · 中国联通 · CUII（A 网） + AS4809 · 中国电信 · CN2 + AS4134 · 中国电信 · ChinaNet（163 骨干网）")
 
     def test_cross_carrier_cmi_is_visible_and_cmin2_does_not_hide_cmi_segment(self):
         raw = result(hop("8.8.8.8", "58807"), hop("1.1.1.1", "58453"),
@@ -105,7 +108,10 @@ class RouteDetectionTests(unittest.TestCase):
                     result(hop("59.43.1.1", "CN2 GIA AS4809"))]:
             with self.subTest(raw=raw):
                 report = routes.parse_trace(raw, "电信", "202.96.134.133")
-                self.assertEqual(report["label"], "")
+                self.assertNotIn("GIA", report["label"])
+                self.assertNotIn("AS4809", report["evidence"])
+                if report.get("cn2_evidence") != "address_inferred":
+                    self.assertEqual(report["label"], "")
 
     def test_timeout_uses_only_complete_json_and_preserves_raw_output(self):
         raw = result(hop("8.8.8.8", "58807"), stop_reason="max_hops")
@@ -134,6 +140,105 @@ class RouteDetectionTests(unittest.TestCase):
         self.assertEqual(command[-1], "202.96.134.133")
         self.assertIn("--max-attempts", command)
         self.assertIn("--max-hops", command)
+
+    def test_detailed_profile_matches_netquality_tcp_probe(self):
+        command = routes.trace_command("/opt/nexttrace", "bj-ct-v4.ip.zstaticcdn.com",
+                                       profile="detailed")
+        self.assertIn("--tcp", command)
+        self.assertEqual(command[command.index("--port") + 1], "80")
+        self.assertEqual(command[command.index("--queries") + 1], "8")
+        self.assertEqual(command[command.index("--psize") + 1], "1400")
+        self.assertEqual(command[-1], "bj-ct-v4.ip.zstaticcdn.com")
+
+    def test_detailed_report_keeps_four_city_targets_and_probe_metadata(self):
+        invocations = []
+        progress = []
+
+        def capture(binary, carrier, hostname, **kwargs):
+            invocations.append((binary, carrier, hostname, kwargs))
+            raw = f"|{kwargs['index']}|5|10ms|59.43.1.1|||中国电信/CN2|\n"
+            parsed = routes.netquality_route.parse_pipe(raw, carrier, hostname,
+                target_ip=kwargs["target_ip"], city=kwargs["city"], index=kwargs["index"])
+            for suffix in ("nexttrace.txt", "netquality.pipe.txt", "netquality.stderr.txt"):
+                routes.write_private(kwargs["output_dir"] / f"{kwargs['index']}.{suffix}", raw)
+            return parsed, raw, ""
+
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(routes.socket, "getaddrinfo", return_value=[
+                    (2, 1, 6, "", ("202.96.134.133", 80))]), patch.object(
+                    routes.netquality_route, "collect_target", side_effect=capture), patch.object(
+                    routes, "collect_target", side_effect=AssertionError("Legacy collector invoked")):
+                report = routes.collect_report("/nexttrace", output_root=Path(directory), profile="detailed",
+                                              progress_callback=lambda *item: progress.append(item))
+            self.assertEqual(len(list(Path(directory).glob("*/*.nexttrace.txt"))), 4)
+            self.assertEqual(len(list(Path(directory).glob("*/*.netquality.pipe.txt"))), 4)
+            saved = next(Path(directory).glob("*/report.json"))
+            self.assertEqual(json.loads(saved.read_text(encoding="utf8")), report)
+        self.assertEqual(report["probe_mode"], "detailed")
+        self.assertEqual(report["protocol"], "TCP")
+        self.assertEqual(report["queries"], 8)
+        self.assertEqual(report["packet_size"], 1400)
+        self.assertEqual([path["target_hostname"] for path in report["paths"]],
+                         [item["hostname"] for item in routes.DETAILED_TARGETS])
+        self.assertEqual(report["collector"], routes.DETAILED_COLLECTOR)
+        self.assertTrue(all(path["target_ip"] == "202.96.134.133" for path in report["paths"]))
+        self.assertEqual([item[2] for item in invocations], [item["hostname"] for item in routes.DETAILED_TARGETS])
+        self.assertEqual([item[3]["index"] for item in invocations], [0, 1, 2, 3])
+        self.assertTrue(all(item[3]["timeout"] == 600 for item in invocations))
+        self.assertEqual(progress, [("collecting", value) for value in (0, 25, 50, 75, 100)])
+        rendered = routes.render_measurement(report, "回程")
+        self.assertIn("bj-cm-v4.ip.zstaticcdn.com", rendered)
+        self.assertIn("sh-ct-v4.ip.zstaticcdn.com", rendered)
+        self.assertTrue(all(path["cn2_evidence"] == "provider_annotation" for path in report["paths"]))
+        self.assertTrue(all("AS4809" not in path["evidence"] for path in report["paths"]))
+
+    def test_detailed_parser_distinguishes_observed_asn_from_prefix_inference(self):
+        observed = routes.parse_trace(
+            result(hop("59.43.1.1", "AS4809")), "电信", "bj-ct-v4.ip.zstaticcdn.com",
+            target_ip="203.0.113.10", target_city="北京",
+            target_hostname="bj-ct-v4.ip.zstaticcdn.com", probe_mode="detailed",
+            protocol="TCP", queries=8, packet_size=1400)
+        self.assertEqual(observed["cn2_evidence"], "observed_asn")
+        self.assertEqual(observed["cn2_classification"], "observed")
+        inferred = routes.parse_trace(
+            result(hop("59.43.1.1")), "电信", "bj-ct-v4.ip.zstaticcdn.com",
+            target_ip="203.0.113.10", target_city="北京",
+            target_hostname="bj-ct-v4.ip.zstaticcdn.com", probe_mode="detailed",
+            protocol="TCP", queries=8, packet_size=1400)
+        self.assertEqual(inferred["cn2_evidence"], "address_inferred")
+        self.assertEqual(inferred["evidence"], [])
+
+    def test_provider_cn2_annotation_and_163_both_reach_summary_without_inventing_asn(self):
+        provider = hop("59.43.182.85", "")
+        provider["Geo"].update(owner="中国电信/CN2", isp="中国电信/CN2")
+        parsed = routes.parse_trace(result(provider, hop("202.96.134.133", "4134")),
+                                    "电信", "202.96.134.133")
+        self.assertEqual(parsed["cn2_evidence"], "provider_annotation")
+        self.assertEqual(parsed["cn2_classification"], "annotated")
+        self.assertEqual(parsed["evidence"], ["AS4134"])
+        self.assertIn("CN2（数据源标注，ASN 未返回）", parsed["label"])
+        self.assertIn("AS4134", parsed["label"])
+        self.assertIsNone(parsed["hops"][0]["asn"])
+        self.assertEqual(parsed["hops"][0]["organization"], "中国电信/CN2")
+        rendered = routes.render_measurement({"paths": [parsed]}, "回程")
+        self.assertIn("CN2（数据源标注，ASN 未返回）", rendered)
+        self.assertIn("ChinaNet", rendered)
+
+    def test_provider_annotation_requires_independent_token_public_success_and_no_conflicting_asn(self):
+        for organization, address, asn, success, expected in [
+            ("中国电信/CN2", "8.8.8.8", None, True, "provider_annotation"),
+            ("cn2-BackBone", "8.8.8.8", None, True, "provider_annotation"),
+            ("ACN2", "8.8.8.8", None, True, "none"),
+            ("CN20", "8.8.8.8", None, True, "none"),
+            ("CN2", "10.0.0.1", None, True, "none"),
+            ("CN2", "8.8.8.8", None, False, "none"),
+            ("CN2", "59.43.1.1", "AS4134", True, "none"),
+            ("CN2", "59.43.1.1", "AS4809", True, "observed_asn"),
+        ]:
+            with self.subTest(organization=organization, address=address, asn=asn, success=success):
+                hops = [{"ip": address, "asn": asn, "organization": organization, "success": success}]
+                evidence = [asn] if asn and success and address != "10.0.0.1" else []
+                self.assertEqual(routes.cn2_evidence(evidence, hops)[0], expected)
 
     def test_upload_uses_node_token_in_stdin_and_panel_single_writer(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -191,7 +296,7 @@ class RouteDetectionTests(unittest.TestCase):
         expected = {
             "AS58807": ("中国移动", "CMIN2 / CMI2", "精品"),
             "AS58453": ("中国移动", "CMI", "普通"),
-            "AS4809": ("中国电信", "CN2（GT / GIA）", "精品"),
+            "AS4809": ("中国电信", "CN2", "精品"),
             "AS36678": ("中国电信", "CTGNet / CTG", "精品"),
             "AS4134": ("中国电信", "ChinaNet（163 骨干网）", "普通"),
             "AS9929": ("中国联通", "CUII（A 网）", "精品"),
@@ -210,7 +315,7 @@ class RouteDetectionTests(unittest.TestCase):
                                            hop("1.1.1.1", "4809"),
                                            hop("9.9.9.9", "36678")), "电信", "202.96.134.133")
         self.assertEqual(parsed["evidence"], ["AS36678", "AS4809", "AS36678"])
-        self.assertEqual(parsed["label"], "AS36678 · 中国电信 · CTGNet / CTG + AS4809 · 中国电信 · CN2（GT / GIA） + AS36678 · 中国电信 · CTGNet / CTG")
+        self.assertEqual(parsed["label"], "AS36678 · 中国电信 · CTGNet / CTG + AS4809 · 中国电信 · CN2 + AS36678 · 中国电信 · CTGNet / CTG")
         self.assertEqual(routes.observed_lines(["CN2 GIA", "China Telecom", "AS4809 premium", "AS12345"]), [])
 
     def saved_report(self, *, forward=False):

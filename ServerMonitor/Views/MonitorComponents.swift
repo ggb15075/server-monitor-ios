@@ -329,6 +329,10 @@ struct RouteDirectionPanel: View {
                     Text(measurement.checkedAt.formatted(date: .numeric, time: .shortened))
                     Spacer(minLength: 0)
                 }.font(.system(size: 9)).foregroundColor(.secondary)
+                if measurement.probeMode == "detailed" {
+                    Text("详细回程 · \(measurement.protocolName ?? "TCP") · \(measurement.queries ?? 8) 次/跳 · \(measurement.packetSize ?? 1400) 字节")
+                        .font(.system(size: 9)).foregroundColor(.secondary)
+                }
                 if measurement.isStale() {
                     Text("超过 48 小时 · 待重测，下方为上次结果")
                         .font(.system(size: 10)).foregroundColor(.orange)
@@ -355,8 +359,14 @@ struct RouteDirectionPanel: View {
 
     private func pathView(_ path: RoutePath, stale: Bool) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(direction == .forward ? "\(path.carrier)测点" : "\(path.carrier)目标")
+            Text(direction == .forward ? "\(path.carrier)测点" : "\(path.targetCity.map { $0 + " · " } ?? "")\(path.carrier)目标")
                 .font(.system(size: 10, weight: .semibold)).foregroundColor(.secondary)
+            if let cn2Evidence = path.cn2EvidenceLabel {
+                Text(cn2Evidence)
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundColor(path.cn2Evidence == "observed_asn" ? .red : .orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if path.backbones.isEmpty {
                 Text("无法判断 · 未识别到表内 ASN")
                     .font(.system(size: 11)).foregroundColor(.secondary)
@@ -366,13 +376,13 @@ struct RouteDirectionPanel: View {
                 }
             }
             // The source is essential for a forward measurement even in the compact card.
-            if direction == .forward || detailed {
-                Text("来源：\(path.source ?? (direction == .forward ? "测点未提供" : "VPS 本机"))")
+            Group {
+                Text("执行位置：\(path.source ?? (direction == .forward ? "测点未提供" : "VPS 本机"))")
                     .font(.system(size: 9)).foregroundColor(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
             if detailed {
-                Text("目标：\(path.target)")
+                Text("目标：\(path.targetCity.map { $0 + " · " } ?? "")\(path.targetHostname ?? path.target)\(path.targetIP.map { "（" + $0 + "）" } ?? "")")
                     .font(.system(size: 10, design: .monospaced)).textSelection(.enabled)
                 Text(path.reachedTarget ? "已到达目标" : "未确认到达目标 · 已显示可见网段")
                     .font(.system(size: 10)).foregroundColor(path.reachedTarget ? .secondary : .orange)
@@ -402,6 +412,9 @@ struct RouteDirectionPanel: View {
                                     }.font(.system(size: 10, design: .monospaced))
                                     if let asn = hop.asn {
                                         Text([asn, hop.organization].compactMap { $0 }.joined(separator: " · "))
+                                            .font(.system(size: 10)).foregroundColor(.secondary).textSelection(.enabled)
+                                    } else if let organization = hop.organization, !organization.isEmpty {
+                                        Text("数据源标注：\(organization) · ASN 未返回")
                                             .font(.system(size: 10)).foregroundColor(.secondary).textSelection(.enabled)
                                     }
                                     if let location = hop.location, !location.isEmpty {

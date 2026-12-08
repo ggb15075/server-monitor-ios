@@ -12,7 +12,7 @@ enum RouteDirection: Equatable {
     case returnRoute
 
     var title: String { self == .forward ? "去程" : "回程" }
-    var caption: String { self == .forward ? "国内测点 → VPS" : "VPS → 国内目标" }
+    var caption: String { self == .forward ? "所列国内测点 → VPS" : "VPS 本机 → 国内目标" }
     var symbol: String { self == .forward ? "arrow.up.right" : "arrow.down.left" }
 }
 
@@ -21,6 +21,10 @@ struct RouteMeasurement: Equatable {
     var direction: String
     var ipVersion: String
     var paths: [RoutePath]
+    var probeMode: String? = nil
+    var protocolName: String? = nil
+    var queries: Int? = nil
+    var packetSize: Int? = nil
 
     func isStale(at date: Date = Date()) -> Bool {
         date.timeIntervalSince(checkedAt) > 48 * 60 * 60
@@ -34,10 +38,14 @@ struct RouteMeasurement: Equatable {
         }
     }
 
-    var containsCN2: Bool { paths.contains { $0.backbones.contains { $0.asn == "AS4809" } } }
+    var containsCN2: Bool { paths.contains { $0.cn2Evidence == "observed_asn" || $0.backbones.contains { $0.asn == "AS4809" } } }
+    var hasAnnotatedCN2: Bool { !containsCN2 && paths.contains { $0.cn2Evidence == "provider_annotation" } }
+    var hasInferredCN2: Bool { !containsCN2 && !hasAnnotatedCN2 && paths.contains { $0.cn2Evidence == "address_inferred" } }
 
     var cn2Summary: String {
         if containsCN2 { return "观察到 CN2 · AS4809" }
+        if hasAnnotatedCN2 { return "CN2 数据源标注（ASN 未返回）" }
+        if hasInferredCN2 { return "CN2 地址段推断（待 ASN 确认）" }
         return paths.allSatisfy { !$0.evidence.isEmpty } ? "未观察到 CN2" : "CN2 待确认"
     }
 }
@@ -69,7 +77,7 @@ enum RouteReportParser {
         guard let wire = try? decoder.decode(StoredReport.self, from: Data(payload.utf8)),
               wire.schema == 1, let checkedAt = KomariDate.parse(wire.checkedAt) else { return nil }
         var seen = Set<String>()
-        let paths = wire.paths.prefix(3).compactMap { path -> RoutePath? in
+        let paths = wire.paths.prefix(wire.probeMode == "detailed" ? 4 : 3).compactMap { path -> RoutePath? in
             let carrier = path.carrier.trimmingCharacters(in: .whitespacesAndNewlines)
             let target = path.target.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !carrier.isEmpty, carrier.count <= 32, !target.isEmpty, target.count <= 128,
@@ -87,15 +95,31 @@ enum RouteReportParser {
             // Preserve path loops and separate responders; collapse adjacent repeats only.
             var evidence: [String] = []
             for asn in rawEvidence where evidence.last != asn { evidence.append(asn) }
+            let observedCN2 = evidence.contains("AS4809")
+            let annotatedCN2 = !observedCN2 && hops.contains { hop in
+                hop.success && hop.asn == nil && RouteHop.isPublicAddress(hop.ip) &&
+                    (hop.organization ?? "").range(of: "(^|[^A-Za-z0-9])CN2(?=$|[^A-Za-z0-9])", options: [.regularExpression, .caseInsensitive]) != nil
+            }
+            let inferredCN2 = !observedCN2 && !annotatedCN2 && hops.contains { hop in
+                hop.success && hop.asn == nil && hop.ip.hasPrefix("59.43.") && RouteHop.isPublicAddress(hop.ip)
+            }
+            let cn2Evidence = observedCN2 ? "observed_asn" : annotatedCN2 ? "provider_annotation" : inferredCN2 ? "address_inferred" : "none"
             let source = path.source?.trimmingCharacters(in: .whitespacesAndNewlines)
             return RoutePath(carrier: carrier, label: String((path.label ?? "").prefix(128)), evidence: evidence,
                              target: target, reachedTarget: path.reachedTarget,
                              source: source.flatMap { $0.isEmpty ? nil : String($0.prefix(256)) },
-                             hops: hops, error: path.error.map { String($0.prefix(512)) })
+                             hops: hops, error: path.error.map { String($0.prefix(512)) },
+                             targetCity: path.targetCity.map { String($0.prefix(32)) },
+                             targetHostname: path.targetHostname.map { String($0.prefix(128)) },
+                             targetIP: path.targetIP.map { String($0.prefix(64)) },
+                             cn2Evidence: cn2Evidence,
+                             cn2Classification: observedCN2 ? "observed" : annotatedCN2 ? "annotated" : inferredCN2 ? "inferred" : "none")
         }
         guard !paths.isEmpty else { return nil }
         return RouteMeasurement(checkedAt: checkedAt, direction: String(wire.direction.prefix(80)),
-                                ipVersion: wire.ipVersion, paths: paths)
+                                ipVersion: wire.ipVersion, paths: paths,
+                                probeMode: wire.probeMode, protocolName: wire.protocolName,
+                                queries: wire.queries, packetSize: wire.packetSize)
     }
 
     private struct StoredReport: Decodable {
@@ -104,6 +128,16 @@ enum RouteReportParser {
         var direction: String
         var ipVersion: String
         var paths: [StoredPath]
+        var probeMode: String?
+        var protocolName: String?
+        var queries: Int?
+        var packetSize: Int?
+
+        private enum CodingKeys: String, CodingKey {
+            case schema, checkedAt, direction, ipVersion, paths, probeMode
+            case protocolName = "protocol"
+            case queries, packetSize
+        }
     }
 
     private struct StoredPath: Decodable {
@@ -115,6 +149,18 @@ enum RouteReportParser {
         var source: String?
         var hops: [StoredHop]?
         var error: String?
+        var targetCity: String?
+        var targetHostname: String?
+        var targetIP: String?
+        var cn2Evidence: String?
+        var cn2Classification: String?
+        var evidenceSource: String?
+
+        private enum CodingKeys: String, CodingKey {
+            case carrier, label, evidence, target, reachedTarget, source, hops, error
+            case targetCity, targetHostname, cn2Evidence, cn2Classification, evidenceSource
+            case targetIP = "targetIp"
+        }
     }
 
     private struct StoredHop: Decodable {
@@ -140,6 +186,20 @@ struct RoutePath: Identifiable, Equatable {
     var source: String? = nil
     var hops: [RouteHop] = []
     var error: String? = nil
+    var targetCity: String? = nil
+    var targetHostname: String? = nil
+    var targetIP: String? = nil
+    var cn2Evidence: String = "none"
+    var cn2Classification: String = "none"
+
+    var cn2EvidenceLabel: String? {
+        switch cn2Evidence {
+        case "observed_asn": return "实测观察到 CN2（AS4809）"
+        case "provider_annotation": return "CN2 数据源标注，ASN 未返回"
+        case "address_inferred": return "CN2 地址段推断，待 ASN 确认"
+        default: return nil
+        }
+    }
 
     var asnSummary: String {
         evidence.map { number in
@@ -157,7 +217,12 @@ struct RoutePath: Identifiable, Equatable {
     }
 
     var displayLabel: String {
-        backbones.isEmpty ? "无法判断" : backbones.map { "\($0.asn) · \($0.name)" }.joined(separator: " → ")
+        let chain = backbones.isEmpty ? "无法判断" : backbones.map { "\($0.asn) · \($0.name)" }.joined(separator: " → ")
+        switch cn2Evidence {
+        case "provider_annotation": return "CN2（数据源标注）；已观测 ASN：\(chain)"
+        case "address_inferred": return "CN2（地址段推断）；已观测 ASN：\(chain)"
+        default: return chain
+        }
     }
 }
 
@@ -213,7 +278,7 @@ struct RouteBackbone: Identifiable, Equatable {
         switch asn {
         case "AS58807": return RouteBackbone(asn: asn, carrier: "中国移动", name: "CMIN2 / CMI2", isPremium: true)
         case "AS58453": return RouteBackbone(asn: asn, carrier: "中国移动", name: "CMI", isPremium: false)
-        case "AS4809": return RouteBackbone(asn: asn, carrier: "中国电信", name: "CN2（GT / GIA）", isPremium: true)
+        case "AS4809": return RouteBackbone(asn: asn, carrier: "中国电信", name: "CN2", isPremium: true)
         case "AS36678": return RouteBackbone(asn: asn, carrier: "中国电信", name: "CTGNet / CTG", isPremium: true)
         case "AS4134": return RouteBackbone(asn: asn, carrier: "中国电信", name: "ChinaNet（163 骨干网）", isPremium: false)
         case "AS9929": return RouteBackbone(asn: asn, carrier: "中国联通", name: "CUII（A 网）", isPremium: true)

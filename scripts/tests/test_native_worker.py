@@ -154,7 +154,7 @@ class NativeWorkerTests(unittest.TestCase):
                     super().__init__(*args, **kwargs)
                     threads.append(self)
                 def join(self, timeout=None):
-                    joins.append(timeout)
+                    joins.append((self.name, timeout))
                     return super().join(timeout)
             def native_request(config, suffix, body, **kwargs):
                 if suffix.endswith("/poll"):
@@ -192,11 +192,16 @@ class NativeWorkerTests(unittest.TestCase):
                 self.assertEqual(worker.main(), 0)
             self.assertEqual(failures, [])
             self.assertTrue(native_uploaded.is_set())
-            self.assertEqual(len(threads), 1)
-            self.assertTrue(threads[0].daemon)
-            self.assertEqual(threads[0].name, "yunshao-ip-quality")
-            self.assertEqual(joins, [1])
-            self.assertFalse(threads[0].is_alive())
+            quality_threads = [item for item in threads if item.name == "yunshao-ip-quality"]
+            heartbeat_threads = [item for item in threads if item.name == "yunshao-route-heartbeat"]
+            self.assertEqual(len(quality_threads), 1)
+            self.assertTrue(heartbeat_threads)
+            self.assertEqual(len(quality_threads) + len(heartbeat_threads), len(threads))
+            self.assertTrue(all(item.daemon for item in threads))
+            self.assertEqual(joins.count(("yunshao-ip-quality", 1)), 1)
+            self.assertEqual(len(joins), len(threads))
+            self.assertTrue(all(timeout == 1 for _, timeout in joins))
+            self.assertTrue(all(not item.is_alive() for item in threads))
             self.assertFalse((state / "ip-quality-pending.json").exists())
 
 

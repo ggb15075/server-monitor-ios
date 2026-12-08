@@ -5,13 +5,25 @@ import { readFile } from "node:fs/promises";
 import vm from "node:vm";
 
 const source = await readFile(new URL("../../assets/routes.js", import.meta.url), "utf8");
-function report(paths, marker = "yunshao-route-v1") {
-  return `[${marker}]${JSON.stringify({ schema: 1, checked_at: "2026-12-07T00:00:00Z", ip_version: "IPv4", paths })}[/${marker}]`;
+function report(paths, marker = "yunshao-route-v1", metadata = {}) {
+  return `[${marker}]${JSON.stringify({ schema: 1, checked_at: "2026-12-07T00:00:00Z", ip_version: "IPv4", paths, ...metadata })}[/${marker}]`;
 }
 function routePath(hops, extra = {}) {
   return { carrier: "电信", target: "219.141.140.10", reached_target: true, evidence: [], hops, ...extra };
 }
 function hop(ttl, ip, asn, extra = {}) { return { ttl, ip, asn, success: true, rtt_ms: 150.25, ...extra }; }
+function detailedReport() {
+  const targets = [
+    ["电信", "上海", "sh-ct-v4.ip.zstaticcdn.com", [hop(1, "59.43.1.1", "AS4809")]],
+    ["电信", "北京", "bj-ct-v4.ip.zstaticcdn.com", [hop(1, "59.43.1.2", null)]],
+    ["联通", "北京", "bj-cu-v4.ip.zstaticcdn.com", [hop(1, "59.43.1.3", "AS4134")]],
+    ["移动", "北京", "bj-cm-v4.ip.zstaticcdn.com", [hop(1, "223.120.1.1", "AS58807")]]
+  ];
+  return report(targets.map(([carrier, city, hostname, hops]) => routePath(hops, {
+    carrier, target: hostname, target_city: city, target_hostname: hostname, target_ip: "8.8.8.8",
+    label: "商家声称 CN2 GIA", cn2_evidence: "observed_asn", cn2_classification: "GIA"
+  })), "yunshao-route-v1", { probe_mode: "detailed", protocol: "TCP", queries: 8, packet_size: 1400 });
+}
 function qualityNode(extra = {}) {
   const now = new Date().toISOString(), source = (data) => ({ status: "ok", checked_at: now, last_success_at: now, stale: false, data });
   return { uuid: "node-1", status: "completed", checked_at: now, last_success_at: now, history: [], addresses: [{ ip: "8.8.8.8", version: 4, status: "completed", checked_at: now,
@@ -61,6 +73,40 @@ test("reads old reports without fabricating hop details and keeps directions ind
   assert.deepEqual(result.returnRoute.paths[0].hops, []);
   assert.deepEqual(result.returnRoute.paths[0].evidence, ["AS2914", "AS4134", "AS2914"]);
   assert.equal(parse("x".repeat(256 * 1024 + 1)).returnRoute, null);
+});
+test("detailed reports retain both telecom targets and derive CN2 evidence from responding hops", () => {
+  const result = parseOnly()(detailedReport()).returnRoute;
+  assert.equal(result.paths.length, 4);
+  assert.deepEqual([result.probeMode, result.protocol, result.queries, result.packetSize], ["detailed", "TCP", 8, 1400]);
+  assert.deepEqual(result.paths.map(path => path.targetCity), ["上海", "北京", "北京", "北京"]);
+  assert.equal(result.paths[0].targetHostname, "sh-ct-v4.ip.zstaticcdn.com");
+  assert.equal(result.paths[0].targetIP, "8.8.8.8");
+  assert.deepEqual(result.paths.map(path => path.cn2Evidence), ["observed_asn", "address_inferred", "none", "none"]);
+  assert.deepEqual(result.paths.map(path => path.cn2Classification), ["observed", "inferred", "none", "none"]);
+  const oldPaths = Array.from({ length: 4 }, (_, index) => routePath([], { target: `8.8.8.${index + 1}` }));
+  assert.equal(parseOnly()(report(oldPaths)).returnRoute.paths.length, 3);
+});
+test("timed-out 59.43 responses and forged uploaded CN2 labels do not establish CN2", () => {
+  const result = parseOnly()(report([routePath([hop(1, "59.43.1.1", null, { success: false })], {
+    cn2_evidence: "observed_asn", cn2_classification: "GIA", label: "CN2 GIA"
+  })])).returnRoute.paths[0];
+  assert.equal(result.cn2Evidence, "none");
+  assert.equal(result.cn2Classification, "none");
+});
+test("CN2 provider annotations have their own evidence level without inventing an ASN", () => {
+  const parse = parseOnly();
+  const value = hops => parse(report([routePath(hops)])).returnRoute.paths[0];
+  const annotated = value([hop(1, "202.97.1.1", "AS4134"), hop(2, "59.43.182.85", null, { organization: "中国电信/CN2" })]);
+  assert.equal(annotated.cn2Evidence, "provider_annotation");
+  assert.equal(annotated.cn2Classification, "annotated");
+  assert.deepEqual(annotated.evidence, ["AS4134"]);
+  assert.equal(value([hop(1, "59.43.1.1", null), hop(2, "8.8.8.8", null, { organization: "CN2" })]).cn2Evidence, "provider_annotation");
+  assert.equal(value([hop(1, "59.43.1.1", null, { organization: "CN2" }), hop(2, "59.43.1.2", "AS4809")]).cn2Evidence, "observed_asn");
+  for (const entry of [hop(1, "59.43.1.1", "AS4134", { organization: "中国电信/CN2" }),
+    hop(1, "10.0.0.1", null, { organization: "CN2" }), hop(1, "8.8.8.8", null, { organization: "CN2", success: false }),
+    hop(1, "8.8.8.8", null, { organization: "CN20" }), hop(1, "8.8.8.8", null, { organization: "notCN2" })]) {
+    assert.equal(value([entry]).cn2Evidence, "none");
+  }
 });
 
 // The harness models DOM ownership and mutations, not pixel layout. Browser QA
@@ -288,13 +334,55 @@ async function page(options = {}) {
 }
 test("renders the screenshot route, Beijing clock and untrusted metadata as text", async () => {
   const view = await page();
-  assert.match(view.body.querySelector(".ys-route-summary").textContent, /NTT → 163 → 中国电信北京/);
+  assert.match(view.body.querySelector(".ys-route-summary").textContent, /AS2914 · NTT → AS4134 · 163 → AS4847 · 中国电信北京/);
   assert.match(view.body.textContent, /2026\/12\/07 08:00:00 北京时间/);
   assert.match(view.body.textContent, /每天北京时间 08:00/);
   assert.match(view.body.textContent, /<img src=x onerror=alert\(1\)>/);
   assert.equal(view.body.querySelectorAll("img").length, 0);
   assert.equal(view.body.querySelectorAll("tbody")[0].children.length, 3);
   assert.doesNotMatch(view.body.textContent, /must-not-retain/);
+});
+test("detailed view renders four targets, TCP parameters and separate observed and inferred CN2 messages", async () => {
+  const view = await page();
+  view.setReport(detailedReport()); view.context.window.YunShaoRoutes.refresh(); await view.flush();
+  const returned = view.body.querySelector(".ys-route-returnRoute");
+  assert.equal(returned.querySelectorAll(".ys-route-path").length, 4);
+  assert.match(returned.textContent, /详细回程 · TCP · 8 次\/跳 · 1400 字节/);
+  assert.match(returned.textContent, /上海 · sh-ct-v4\.ip\.zstaticcdn\.com（8\.8\.8\.8）/);
+  assert.match(returned.textContent, /北京 · bj-ct-v4\.ip\.zstaticcdn\.com/);
+  assert.match(returned.textContent, /bj-cu-v4\.ip\.zstaticcdn\.com/);
+  assert.match(returned.textContent, /bj-cm-v4\.ip\.zstaticcdn\.com/);
+  assert.match(returned.querySelectorAll(".ys-route-path")[0].textContent, /实测观察到 CN2（AS4809）/);
+  assert.match(returned.querySelectorAll(".ys-route-path")[1].textContent, /CN2 地址段推断（59\.43\.\*），待 ASN 确认/);
+  assert.doesNotMatch(returned.querySelectorAll(".ys-route-path")[2].textContent, /CN2/);
+  assert.doesNotMatch(returned.textContent, /GIA|GT/);
+});
+test("compact cards put CN2 provider evidence alongside real ASN and preserve each direction's origin", async () => {
+  const view = await page({ home: true });
+  const returned = report([routePath([hop(1, "202.97.1.1", "AS4134"), hop(2, "59.43.182.85", null, { organization: "中国电信/CN2" })], {
+    target: "sh-ct-v4.ip.zstaticcdn.com", target_city: "上海", source: "3T 本机 · 104.233.146.20"
+  })]);
+  const forward = report([routePath([hop(1, "202.97.1.2", "AS4134")], { source: "139.196.141.4 · 阿里云上海单测点" })], "yunshao-forward-v1");
+  view.setReport(returned + forward); view.context.window.YunShaoRoutes.refresh(); await view.flush();
+  const card = view.card.querySelector(".ys-route-root");
+  assert.match(card.textContent, /CN2（数据源标注）；已观测 ASN：AS4134 · 163/);
+  assert.match(card.textContent, /139\.196\.141\.4 · 阿里云上海单测点/);
+  assert.match(card.textContent, /VPS 本机 → 国内目标/);
+  assert.match(card.textContent, /上海 · 电信/);
+  assert.doesNotMatch(card.textContent, /AS4809|GIA|GT/);
+  card.querySelector(".ys-route-details-button").click(); await view.flush();
+  const dialog = view.body.querySelector("dialog");
+  assert.match(dialog.textContent, /响应跳的网络机构包含 CN2，ASN 未返回/);
+  assert.match(dialog.textContent, /3T 本机 · 104\.233\.146\.20/);
+  assert.match(dialog.querySelector(".ys-route-returnRoute .ys-route-summary").textContent, /CN2（数据源标注）.*AS4134 · 163/);
+});
+test("active route progress and heartbeat are visible while the previous report remains", async () => {
+  const view = await page({ jobs: [{ id: "running-3t", uuid: "node-1", direction: "return", status: "running", stage: "upload_pending", progress: 100,
+    elapsed_seconds: 1840, heartbeat_at: "2026-12-08T07:30:00Z", created_at: "2026-12-08T07:00:00Z" }] });
+  assert.match(view.body.textContent, /回程 · 等待上传结果 · 100% · 已用 30 分 40 秒/);
+  assert.match(view.body.textContent, /最近心跳 2026\/12\/08 15:30:00 北京时间/);
+  assert.match(view.body.querySelector(".ys-route-summary").textContent, /AS4134 · 163/);
+  assert.equal(view.body.querySelector(".ys-route-button").disabled, true);
 });
 test("manual click submits once with the session, disables duplicates and refreshes completion", async () => {
   const view = await page(), button = view.body.querySelector(".ys-route-button");
@@ -316,7 +404,7 @@ test("a rejected manual request requires administrator login and keeps prior dat
   view.body.querySelector(".ys-route-button").click(); await view.flush();
   assert.equal(view.statusCode, 403);
   assert.match(view.body.textContent, /请先登录面板管理员账号/);
-  assert.match(view.body.textContent, /NTT → 163/);
+  assert.match(view.body.textContent, /AS2914 · NTT → AS4134 · 163/);
 });
 test("homepage has one management bar outside the cards and submits an all-node task", async () => {
   const view = await page({ home: true }), toolbar = view.body.querySelector("[data-ys-route-toolbar]");
@@ -333,7 +421,7 @@ test("public viewers can read paths while manual actions stay disabled", async (
   const view = await page({ canRun: false });
   assert.equal(view.body.querySelector(".ys-route-button").disabled, true);
   assert.match(view.body.textContent, /登录面板管理员账号后可手动检测/);
-  assert.match(view.body.textContent, /NTT → 163/);
+  assert.match(view.body.textContent, /AS2914 · NTT → AS4134 · 163/);
   assert.equal(view.calls.filter((call) => call.url.endsWith("/run")).length, 0);
 });
 test("management bar stays outside the deployed theme's double animation wrappers", async () => {
@@ -396,7 +484,7 @@ test("table route details open once outside the table without invoking row navig
   assert.equal(view.table.contains(dialog), false);
   assert.equal(view.body.querySelectorAll("dialog[data-ys-route-modal]").length, 1);
   assert.equal(dialog.querySelector("[data-ys-route-root]").dataset.ysRouteMode, "modal");
-  assert.match(dialog.querySelector(".ys-route-summary").textContent, /NTT → 163 → 中国电信北京/);
+  assert.match(dialog.querySelector(".ys-route-summary").textContent, /AS2914 · NTT → AS4134 · 163 → AS4847 · 中国电信北京/);
   assert.equal(dialog.querySelectorAll("tbody")[0].children.length, 3);
   assert.equal(navigations, 0);
   assert.equal(dialog.querySelectorAll("img").length, 0);
@@ -431,7 +519,7 @@ test("refreshing routes keeps the same open dialog and expanded hop section", as
   view.context.window.YunShaoRoutes.refresh(); await view.flush();
   assert.equal(view.body.querySelector("dialog[data-ys-route-modal]"), dialog);
   assert.ok(dialog.open);
-  assert.match(dialog.querySelector(".ys-route-summary").textContent, /NTT → CN2/);
+  assert.match(dialog.querySelector(".ys-route-summary").textContent, /AS2914 · NTT → AS4809 · CN2/);
   assert.equal(dialog.querySelector("details").open, true);
   assert.equal(dialog.querySelectorAll("tbody")[0].children.length, 2);
   assert.equal(view.nameCell.querySelectorAll("[data-ys-route-root]").length, 1);

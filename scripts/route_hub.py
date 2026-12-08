@@ -44,6 +44,15 @@ MAX_AGENT_BODY = 2 * 1024 * 1024
 MAX_RPC_BODY = 16 * 1024 * 1024
 MAX_REMARK_BYTES = 256 * 1024
 TARGETS = {carrier: target for _, carrier, target in routes.TARGETS}
+# The detailed route mode mirrors the four high-signal NetQuality targets.
+# Keep this list in the hub as a validation boundary: an agent may only submit
+# the fixed destinations issued by the collector, never an arbitrary hostname.
+DETAILED_TARGETS = {
+    ("电信", "sh-ct-v4.ip.zstaticcdn.com"): {"city": "上海", "hostname": "sh-ct-v4.ip.zstaticcdn.com"},
+    ("电信", "bj-ct-v4.ip.zstaticcdn.com"): {"city": "北京", "hostname": "bj-ct-v4.ip.zstaticcdn.com"},
+    ("联通", "bj-cu-v4.ip.zstaticcdn.com"): {"city": "北京", "hostname": "bj-cu-v4.ip.zstaticcdn.com"},
+    ("移动", "bj-cm-v4.ip.zstaticcdn.com"): {"city": "北京", "hostname": "bj-cm-v4.ip.zstaticcdn.com"},
+}
 LEGACY_TARGETS = {"电信": "202.96.134.133", "联通": "210.21.196.6", "移动": "211.136.192.6"}
 NODE_ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
 
@@ -94,8 +103,8 @@ def hop_text(value: Any) -> str:
     return value
 
 
-def normalize_hops(value: Any) -> list[dict[str, Any]]:
-    if not isinstance(value, list) or len(value) > 90:
+def normalize_hops(value: Any, limit: int = 90) -> list[dict[str, Any]]:
+    if not isinstance(value, list) or len(value) > limit:
         raise InvalidReport("Invalid hop list.")
     result = []
     previous_ttl = 0
@@ -137,7 +146,8 @@ def normalize_hops(value: Any) -> list[dict[str, Any]]:
 def normalize_return_report(value: Any, now: datetime | None = None) -> dict[str, Any]:
     """Keep a small explicit schema and derive display names from ASN evidence."""
     if not isinstance(value, dict) or set(value) - {
-            "schema", "checked_at", "direction", "ip_version", "paths"}:
+            "schema", "checked_at", "direction", "ip_version", "paths",
+            "probe_mode", "protocol", "queries", "packet_size", "collector"}:
         raise InvalidReport("Invalid report object.")
     if type(value.get("schema")) is not int or value["schema"] != 1:
         raise InvalidReport("Unsupported report version.")
@@ -147,22 +157,84 @@ def normalize_return_report(value: Any, now: datetime | None = None) -> dict[str
     if abs(((now or utc_now()) - checked).total_seconds()) > 3600:
         raise InvalidReport("The report is outside the one-hour upload window.")
     paths = value.get("paths")
-    if not isinstance(paths, list) or not 1 <= len(paths) <= 3:
+    detailed = value.get("probe_mode") == "detailed"
+    if not isinstance(paths, list) or not 1 <= len(paths) <= (4 if detailed else 3):
         raise InvalidReport("Invalid number of paths.")
+    metadata: dict[str, Any] = {}
+    if "probe_mode" in value:
+        if value["probe_mode"] not in {"legacy", "detailed"}:
+            raise InvalidReport("Invalid route probe mode.")
+        metadata["probe_mode"] = value["probe_mode"]
+    if "protocol" in value:
+        if value["protocol"] not in {"ICMP", "TCP", "UDP"}:
+            raise InvalidReport("Invalid route probe protocol.")
+        metadata["protocol"] = value["protocol"]
+    if "queries" in value:
+        if type(value["queries"]) is not int or not 1 <= value["queries"] <= 32:
+            raise InvalidReport("Invalid route probe query count.")
+        metadata["queries"] = value["queries"]
+    if "packet_size" in value:
+        if type(value["packet_size"]) is not int or not 256 <= value["packet_size"] <= 9000:
+            raise InvalidReport("Invalid route probe packet size.")
+        metadata["packet_size"] = value["packet_size"]
+    if detailed and (metadata.get("protocol") != "TCP" or metadata.get("queries") != 8
+                     or metadata.get("packet_size") != 1400):
+        raise InvalidReport("Detailed route reports must use the reviewed TCP probe profile.")
+    if "collector" in value:
+        collector = value["collector"]
+        # This is provenance supplied by an authenticated node, never evidence
+        # of an ASN. Preserve only the complete reviewed module contract. Old
+        # workers without this field remain accepted during a rolling upgrade.
+        expected = routes.DETAILED_COLLECTOR
+        if (not detailed or not isinstance(collector, dict) or set(collector) != set(expected)
+                or any(type(collector[key]) is not type(item) or collector[key] != item
+                       for key, item in expected.items())):
+            raise InvalidReport("Invalid pinned route collector metadata.")
+        metadata["collector"] = dict(expected)
     normalized = []
     carriers = set()
     for path in paths:
         if not isinstance(path, dict) or set(path) - {
-                "carrier", "target", "label", "evidence", "reached_target", "source", "hops", "error"}:
+                "carrier", "target", "label", "evidence", "reached_target", "source", "hops", "error",
+                "target_city", "target_hostname", "target_ip", "cn2_evidence", "cn2_classification",
+                "evidence_source"}:
             raise InvalidReport("Invalid path object.")
         carrier = path.get("carrier")
-        if not isinstance(carrier, str) or carrier not in TARGETS or carrier in carriers:
+        target = path.get("target")
+        if not isinstance(carrier, str) or not isinstance(target, str):
+            raise InvalidReport("Invalid route carrier or destination.")
+        key = (carrier, target)
+        if detailed and key not in DETAILED_TARGETS:
+            raise InvalidReport("Invalid detailed route destination.")
+        if carrier not in TARGETS and key not in DETAILED_TARGETS:
             raise InvalidReport("Invalid or duplicate carrier.")
-        if path.get("target") not in {TARGETS[carrier], LEGACY_TARGETS[carrier]} or type(path.get("reached_target")) is not bool:
+        if key in DETAILED_TARGETS:
+            expected = DETAILED_TARGETS[key]
+            if (not isinstance(path.get("target_hostname", target), str)
+                    or not isinstance(path.get("target_city", expected["city"]), str)
+                    or path.get("target_hostname", target) != expected["hostname"]
+                    or path.get("target_city", expected["city"]) != expected["city"]):
+                raise InvalidReport("Invalid detailed route destination metadata.")
+        elif target not in {TARGETS[carrier], LEGACY_TARGETS[carrier]}:
             raise InvalidReport("Invalid path destination or reachability.")
-        carriers.add(carrier)
+        if key in carriers or type(path.get("reached_target")) is not bool:
+            raise InvalidReport("Invalid path destination or reachability.")
+        carriers.add(key)
+        target_ip = path.get("target_ip")
+        if target_ip is not None:
+            try:
+                address = ipaddress.ip_address(target_ip)
+            except (ValueError, TypeError) as error:
+                raise InvalidReport("Invalid route target address.") from error
+            if address.version != 4 or not address.is_global:
+                raise InvalidReport("Invalid route target address.")
+        for field, limit in (("target_city", 32), ("target_hostname", 128)):
+            if field in path and (not isinstance(path[field], str) or not path[field].strip()
+                                  or len(path[field]) > limit
+                                  or any(ord(char) < 32 or ord(char) == 127 for char in path[field])):
+                raise InvalidReport("Invalid route destination metadata.")
         evidence = path.get("evidence")
-        if not isinstance(evidence, list) or len(evidence) > 90:
+        if not isinstance(evidence, list) or len(evidence) > (240 if detailed else 90):
             raise InvalidReport("Invalid ASN evidence.")
         canonical = []
         for asn in evidence:
@@ -171,26 +243,42 @@ def normalize_return_report(value: Any, now: datetime | None = None) -> dict[str
                 raise InvalidReport("Invalid ASN evidence.")
             if not canonical or canonical[-1] != asn:
                 canonical.append(asn)
-        hops = normalize_hops(path["hops"]) if "hops" in path else None
+        hops = normalize_hops(path["hops"], 240 if detailed else 90) if "hops" in path else None
         if hops is not None:
             canonical = []
             for hop in hops:
                 if hop["asn"] and (not canonical or canonical[-1] != hop["asn"]):
                     canonical.append(hop["asn"])
+        # A submitted label/classification cannot establish CN2. Re-derive the
+        # ASN, provider-name and address-prefix levels from normalized hops;
+        # names and prefixes never become an invented AS4809 observation.
+        cn2_evidence, cn2_classification = routes.cn2_evidence(canonical, hops)
         # The uploaded label is never trusted, including old client names.
-        item = {"carrier": carrier, "target": path["target"],
-                "label": routes.route_label(canonical), "evidence": canonical,
-                "reached_target": path["reached_target"]}
+        item = {"carrier": carrier, "target": target,
+                "label": routes.route_label(canonical, cn2_evidence=cn2_evidence), "evidence": canonical,
+                "reached_target": path["reached_target"], "cn2_evidence": cn2_evidence,
+                "cn2_classification": cn2_classification, "evidence_source": cn2_evidence}
+        for field in ("target_city", "target_hostname", "target_ip"):
+            if field in path and path[field] is not None:
+                item[field] = path[field]
         if "source" in path:
             item["source"] = plain_source(path["source"])
         if hops is not None:
             item["hops"] = hops
-            item["reached_target"] = any(h["success"] and h["ip"] == path["target"] for h in hops)
+            # Hostname targets cannot be compared directly with hop IPs. The
+            # collector may provide the resolved target_ip; otherwise retain
+            # its explicit reachability flag rather than turning a successful
+            # hostname probe into a false negative.
+            comparison_target = target_ip or (target if key not in DETAILED_TARGETS else None)
+            if comparison_target is not None:
+                item["reached_target"] = any(h["success"] and h["ip"] == comparison_target for h in hops)
         if "error" in path:
             item["error"] = hop_text(path["error"])
         normalized.append(item)
-    return {"schema": 1, "checked_at": iso_time(checked), "direction": RETURN_DIRECTION,
-            "ip_version": "IPv4", "paths": normalized}
+    report = {"schema": 1, "checked_at": iso_time(checked), "direction": RETURN_DIRECTION,
+              "ip_version": "IPv4", "paths": normalized}
+    report.update(metadata)
+    return report
 
 
 def json_object(data: bytes) -> Any:
@@ -592,15 +680,30 @@ class RouteHub:
         job = self.jobs.claim("return", self.clock(), identifier)
         return {"status": "success", "job": {"id": job["id"], "direction": "return"} if job else None}
 
+    def heartbeat(self, body: Any) -> dict[str, Any]:
+        if (not isinstance(body, dict) or set(body) - {"token", "job_id", "stage", "progress"}
+                or not {"token", "job_id", "stage"}.issubset(body)
+                or not isinstance(body.get("stage"), str) or body["stage"] not in {"collecting", "upload_pending"}
+                or "progress" in body and body["progress"] is not None
+                and (type(body["progress"]) is not int or not 0 <= body["progress"] <= 100)):
+            raise InvalidReport("Expected a fixed task heartbeat.")
+        identifier = self.authenticate(body["token"])
+        job = self.jobs.heartbeat(body["job_id"], identifier, self.clock(),
+                                  stage=body["stage"], progress=body.get("progress"))
+        return {"status": "success", "job": job}
+
     def job_result(self, body: Any) -> None:
-        if (not isinstance(body, dict) or set(body) - {"token", "job_id", "error"}
-                or not {"token", "job_id"}.issubset(body)):
+        if (not isinstance(body, dict) or set(body) - {"token", "job_id", "error", "reason"}
+                or not {"token", "job_id"}.issubset(body)
+                or body.get("reason") not in {None, "interrupted"}):
             raise InvalidReport("Expected an agent identity and task.")
         identifier = self.authenticate(body["token"])
         # A caller's arbitrary diagnostic text may contain credentials: store a
         # fixed public explanation rather than reflecting it into logs or the UI.
+        interrupted = body.get("reason") == "interrupted"
         self.jobs.finish(body["job_id"], identifier, "return", self.clock(),
-                         error="采集未完成，请检查节点采集服务后重试。")
+                         error="节点采集进程中断，本任务不会重复探测，请重新检测。" if interrupted else "采集未完成，请检查节点采集服务后重试。",
+                         stage="interrupted" if interrupted else None)
 
     def manual(self, body: Any, headers: Any) -> list[dict[str, Any]]:
         # This is a read-only administrator RPC with the incoming credentials.
@@ -846,7 +949,7 @@ class RouteHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         if self.path not in {ROUTE_PATH, AGENT_PATH, ROUTE_PATH + "/poll",
-                             ROUTE_PATH + "/run", ROUTE_PATH + "/job-result",
+                             ROUTE_PATH + "/run", ROUTE_PATH + "/job-result", ROUTE_PATH + "/heartbeat",
                              ROUTE_PATH + "/ip-quality/run", ROUTE_PATH + "/ip-quality/config",
                              ROUTE_PATH + "/ip-quality/poll", ROUTE_PATH + "/ip-quality/report"}:
             self.respond(404, {"status": "error", "message": "Unknown endpoint."})
@@ -881,6 +984,8 @@ class RouteHandler(BaseHTTPRequestHandler):
                 self.respond(200, {"status": "success"})
             elif self.path == ROUTE_PATH + "/poll":
                 self.respond(200, self.server.hub.poll(json_object(raw)))
+            elif self.path == ROUTE_PATH + "/heartbeat":
+                self.respond(200, self.server.hub.heartbeat(json_object(raw)))
             elif self.path == ROUTE_PATH + "/job-result":
                 self.server.hub.job_result(json_object(raw))
                 self.respond(200, {"status": "success"})

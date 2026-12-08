@@ -183,7 +183,7 @@ final class KomariParsingTests: XCTestCase {
         XCTAssertEqual(unknown.displayLabel, "无法判断")
         XCTAssertTrue(unknown.backbones.isEmpty)
         let cn2 = try XCTUnwrap(RouteBackbone.lookup("4809"))
-        XCTAssertEqual(cn2.name, "CN2（GT / GIA）")
+        XCTAssertEqual(cn2.name, "CN2")
         XCTAssertEqual(cn2.tier, "精品")
         let ordinary = RouteMeasurement(checkedAt: Date(), direction: "回程", ipVersion: "IPv4", paths: [mixed])
         XCTAssertEqual(ordinary.cn2Summary, "未观察到 CN2")
@@ -194,6 +194,67 @@ final class KomariParsingTests: XCTestCase {
         let measurement = try XCTUnwrap(RouteReportParser.parse(block)?.forward)
         XCTAssertEqual(measurement.paths.first?.evidence, ["AS4809", "AS4134", "AS54574"])
         XCTAssertEqual(measurement.paths.first?.backbones.map(\.asn), ["AS4809", "AS4134"])
+    }
+
+    func testDetailedRouteKeepsProbeMetadataAndSeparatesAddressInference() throws {
+        let block = #"[yunshao-route-v1]{"schema":1,"checked_at":"2026-11-20T01:00:00Z","direction":"VPS → 中国大陆（回程）","ip_version":"IPv4","probe_mode":"detailed","protocol":"TCP","queries":8,"packet_size":1400,"paths":[{"carrier":"电信","target":"bj-ct-v4.ip.zstaticcdn.com","target_city":"北京","target_hostname":"bj-ct-v4.ip.zstaticcdn.com","reached_target":true,"hops":[{"ttl":6,"ip":"59.43.1.1","asn":null,"success":true}]},{"carrier":"联通","target":"bj-cu-v4.ip.zstaticcdn.com","target_city":"北京","target_hostname":"bj-cu-v4.ip.zstaticcdn.com","reached_target":true,"hops":[{"ttl":7,"ip":"59.43.2.2","asn":"AS4809","success":true}]},{"carrier":"移动","target":"bj-cm-v4.ip.zstaticcdn.com","target_city":"北京","target_hostname":"bj-cm-v4.ip.zstaticcdn.com","reached_target":true,"hops":[]},{"carrier":"电信","target":"sh-ct-v4.ip.zstaticcdn.com","target_city":"上海","target_hostname":"sh-ct-v4.ip.zstaticcdn.com","reached_target":true,"hops":[]}] }[/yunshao-route-v1]"#
+        let measurement = try XCTUnwrap(RouteReportParser.parse(block)?.returnRoute)
+        XCTAssertEqual(measurement.probeMode, "detailed")
+        XCTAssertEqual(measurement.protocolName, "TCP")
+        XCTAssertEqual(measurement.queries, 8)
+        XCTAssertEqual(measurement.packetSize, 1400)
+        XCTAssertEqual(measurement.paths.count, 4)
+        XCTAssertEqual(measurement.paths[0].cn2Evidence, "address_inferred")
+        XCTAssertEqual(measurement.paths[0].cn2EvidenceLabel, "CN2 地址段推断，待 ASN 确认")
+        XCTAssertEqual(measurement.paths[1].cn2Evidence, "observed_asn")
+        XCTAssertEqual(measurement.cn2Summary, "观察到 CN2 · AS4809")
+    }
+
+    func testDetailedTargetIPDecodesAndCN2EvidenceIgnoresUploadedClassification() throws {
+        let block = #"[yunshao-route-v1]{"schema":1,"checked_at":"2026-12-08T01:00:00Z","direction":"VPS → 中国大陆（回程）","ip_version":"IPv4","probe_mode":"detailed","protocol":"TCP","queries":8,"packet_size":1400,"paths":[{"carrier":"电信","target":"sh-ct-v4.ip.zstaticcdn.com","target_city":"上海","target_hostname":"sh-ct-v4.ip.zstaticcdn.com","target_ip":"8.8.8.8","reached_target":true,"cn2_evidence":"observed_asn","cn2_classification":"GIA","hops":[{"ttl":1,"ip":"59.43.1.1","asn":"AS4134","success":true}]},{"carrier":"电信","target":"bj-ct-v4.ip.zstaticcdn.com","target_city":"北京","target_hostname":"bj-ct-v4.ip.zstaticcdn.com","target_ip":"1.1.1.1","reached_target":false,"cn2_evidence":"observed_asn","cn2_classification":"GIA","hops":[{"ttl":1,"ip":"59.43.1.2","asn":null,"success":false}]}]}[/yunshao-route-v1]"#
+        let measurement = try XCTUnwrap(RouteReportParser.parse(block)?.returnRoute)
+        XCTAssertEqual(measurement.paths.map(\.targetIP), ["8.8.8.8", "1.1.1.1"])
+        XCTAssertEqual(measurement.paths.map(\.targetCity), ["上海", "北京"])
+        XCTAssertEqual(measurement.paths[0].targetHostname, "sh-ct-v4.ip.zstaticcdn.com")
+        XCTAssertEqual(measurement.paths.map(\.cn2Evidence), ["none", "none"])
+        XCTAssertEqual(measurement.paths.map(\.cn2Classification), ["none", "none"])
+        XCTAssertFalse(measurement.containsCN2)
+        XCTAssertFalse(measurement.hasInferredCN2)
+        XCTAssertFalse(measurement.paths[0].displayLabel.contains("GIA"))
+    }
+
+    func testCN2ProviderAnnotationPreservesActualASNAndDoesNotOverrideConflicts() throws {
+        func measurement(_ hops: [[String: Any]]) throws -> RouteMeasurement {
+            let wire: [String: Any] = ["schema": 1, "checked_at": "2026-12-08T07:30:47Z", "direction": "VPS → 中国大陆（回程）", "ip_version": "IPv4", "paths": [["carrier": "电信", "target": "8.8.8.8", "reached_target": true, "hops": hops]]]
+            let payload = String(decoding: try JSONSerialization.data(withJSONObject: wire), as: UTF8.self)
+            return try XCTUnwrap(RouteReportParser.parse("[yunshao-route-v1]" + payload + "[/yunshao-route-v1]")?.returnRoute)
+        }
+        let annotatedHop: [String: Any] = ["ttl": 2, "ip": "59.43.182.85", "success": true, "organization": "中国电信/CN2"]
+        let annotated = try measurement([["ttl": 1, "ip": "202.97.1.1", "asn": "AS4134", "success": true], annotatedHop])
+        XCTAssertEqual(annotated.paths[0].evidence, ["AS4134"])
+        XCTAssertEqual(annotated.paths[0].cn2Evidence, "provider_annotation")
+        XCTAssertEqual(annotated.paths[0].cn2Classification, "annotated")
+        XCTAssertEqual(annotated.paths[0].displayLabel, "CN2（数据源标注）；已观测 ASN：AS4134 · ChinaNet（163 骨干网）")
+        XCTAssertEqual(annotated.cn2Summary, "CN2 数据源标注（ASN 未返回）")
+        XCTAssertFalse(annotated.containsCN2)
+        let observed = try measurement([annotatedHop, ["ttl": 3, "ip": "59.43.1.2", "asn": "AS4809", "success": true]])
+        XCTAssertEqual(observed.paths[0].cn2Evidence, "observed_asn")
+        let rejectedCases: [[String: Any]] = [["asn": "AS4134"], ["success": false], ["ip": "10.0.0.1"], ["ip": "8.8.8.8", "organization": "CN20"], ["ip": "8.8.8.8", "organization": "notCN2"]]
+        for changes in rejectedCases {
+            let rejected = try measurement([annotatedHop.merging(changes) { _, replacement in replacement }])
+            XCTAssertEqual(rejected.paths[0].cn2Evidence, "none")
+        }
+    }
+
+    func testCN2ScreenshotFixtureKeepsProviderAnnotationSeparateFromASN() throws {
+        let measurement = try XCTUnwrap(DemoData.cn2EvidenceMeasurement)
+        let path = try XCTUnwrap(measurement.paths.first)
+        XCTAssertEqual(path.cn2Evidence, "provider_annotation")
+        XCTAssertEqual(path.evidence, ["AS4134"])
+        XCTAssertFalse(measurement.containsCN2)
+        XCTAssertTrue(measurement.hasAnnotatedCN2)
+        XCTAssertEqual(path.hops.first?.organization, "中国电信/CN2")
+        XCTAssertNil(path.hops.first?.asn)
     }
 
     private var forwardBlock: String {

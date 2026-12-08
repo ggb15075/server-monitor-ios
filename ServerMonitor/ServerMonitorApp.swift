@@ -9,7 +9,19 @@ struct ServerMonitorApp: App {
     var body: some Scene {
         WindowGroup {
             Group {
-                if ProcessInfo.processInfo.arguments.contains("--demo-node-detail") {
+                if ProcessInfo.processInfo.arguments.contains("--demo-cn2-evidence") {
+                    NavigationStack {
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 16) {
+                                MessageBanner(text: "演示模式 · CN2 数据源标注与实测 ASN 并列示例。", symbol: "sparkles", color: MonitorStyle.violet)
+                                RouteDirectionPanel(direction: .returnRoute, measurement: DemoData.cn2EvidenceMeasurement, detailed: true)
+                            }.padding(16).frame(maxWidth: 680).frame(maxWidth: .infinity)
+                        }
+                        .background(MonitorStyle.background)
+                        .navigationTitle("CN2 证据 · 演示")
+                        .navigationBarTitleDisplayMode(.inline)
+                    }
+                } else if ProcessInfo.processInfo.arguments.contains("--demo-node-detail") {
                     NavigationStack {
                         ScrollView {
                             VStack(alignment: .leading, spacing: 16) {

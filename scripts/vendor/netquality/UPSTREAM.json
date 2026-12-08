@@ -1,0 +1,13 @@
+{
+  "upstream_repository": "https://github.com/xykt/NetQuality",
+  "upstream_commit": "709e7670e9b2c8be7fa6cfbfb1d606c789dd5ad9",
+  "upstream_file": "net.sh",
+  "upstream_file_sha256": "6c40fe1ae40d969255cb63075c94882733b82ba43831341eb1aadeea7b1fbfcd",
+  "function": "nexttrace_route",
+  "function_sha256": "4b6c23d606285ec57aa46b3a562f655061a55ae63108b4b21eda467002b42d51",
+  "vendored_file": "nexttrace_route.sh",
+  "vendored_file_sha256": "5a328631d2b979f4168421140e09630bf92a89f3412021eeee9d5cd1519a3c65",
+  "license": "AGPL-3.0",
+  "license_sha256": "8486a10c4393cee1c25392769ddd3b2d6c242d6ec7928e1414efff7dfb2f07ef",
+  "modifications": "The function bytes are unchanged; attribution and a fixed function invocation are added outside it. get_route_mode and its 59.43-to-AS4809 rewrite are not included."
+}

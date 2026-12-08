@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -78,6 +79,10 @@ class UpgradeWorkerTests(unittest.TestCase):
             if native_exists or name != "collect_ip_quality.py":
                 (root / name).write_bytes(("# old " + name + "\n").encode())
                 (root / name).chmod(0o600)
+        for relative in ("netquality_route.py", "vendor/netquality/nexttrace_route.sh", "vendor/netquality/LICENSE", "vendor/netquality/UPSTREAM.json"):
+            destination = source / "scripts" / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / "scripts" / relative, destination)
         (source / "scripts" / "enroll_agent.py").write_text("ROUTE_WORKER_UNIT = " + repr(UNIT) + "\n", encoding="utf-8")
         (units / WORKER).write_text(UNIT + "# old unit\n", encoding="utf-8")
         (units / ROUTE).write_text("ExecStart=/usr/bin/python3 /opt/yunshao-route/detect_routes.py\n", encoding="utf-8")
@@ -113,6 +118,8 @@ class UpgradeWorkerTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "were restored"):
                 upgrade(source, root, units, config, systemd)
             self.assertFalse((root / "collect_ip_quality.py").exists())
+            self.assertFalse((root / "netquality_route.py").exists())
+            self.assertFalse((root / "vendor/netquality/nexttrace_route.sh").exists())
             self.assertTrue(systemd.services[WORKER]["active"])
 
     def test_incomplete_bundle_stops_before_any_service_change(self):
@@ -138,6 +145,8 @@ class UpgradeWorkerTests(unittest.TestCase):
             self.assertEqual((root / "nexttrace").read_bytes(), binary)
             self.assertTrue(systemd.services[WORKER]["active"])
             self.assertFalse(systemd.services[TIMER]["active"])
+            for relative in ("netquality_route.py", "vendor/netquality/nexttrace_route.sh", "vendor/netquality/LICENSE", "vendor/netquality/UPSTREAM.json"):
+                self.assertEqual((root / relative).read_bytes(), (source / "scripts" / relative).read_bytes())
             if os.name == "nt":
                 # Windows chmod does not expose POSIX executable permissions;
                 # the no-op permission check is validated on the Linux target.
@@ -146,6 +155,41 @@ class UpgradeWorkerTests(unittest.TestCase):
             self.assertIsNone(upgrade(source, root, units, config, systemd))
             self.assertTrue(all(call[0] in ("is-active", "is-enabled") for call in systemd.calls))
             self.assertEqual(len(list(root.glob("upgrade-backup-*"))), 1)
+
+    def test_source_check_validates_complete_vendor_without_service_changes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source, root, units, config = self.fixture(Path(directory))
+            systemd = FakeSystemd({})
+            self.assertIsNone(upgrade(source, root, units, config, systemd, source_check_only=True))
+            self.assertEqual(systemd.calls, [])
+            self.assertFalse((root / "vendor").exists())
+            self.assertEqual(list(root.glob("upgrade-backup-*")), [])
+
+    def test_changed_vendor_fails_before_stopping_services(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source, root, units, config = self.fixture(Path(directory))
+            (source / "scripts/vendor/netquality/nexttrace_route.sh").write_text("altered function")
+            systemd = FakeSystemd({})
+            with self.assertRaisesRegex(ValueError, "NetQuality source bundle is invalid"):
+                upgrade(source, root, units, config, systemd)
+            self.assertEqual(systemd.calls, [])
+
+    def test_upgrade_failure_restores_existing_nested_vendor_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source, root, units, config = self.fixture(Path(directory))
+            vendor = root / "vendor/netquality"
+            vendor.mkdir(parents=True)
+            (vendor / "nexttrace_route.sh").write_bytes(b"old reviewed vendor")
+            (vendor / "LICENSE").write_bytes(b"old license")
+            (vendor / "UPSTREAM.json").write_bytes(b"old provenance")
+            systemd = FakeSystemd({WORKER: {"enabled": "enabled", "active": True},
+                                  ROUTE: {"enabled": "disabled", "active": False},
+                                  TIMER: {"enabled": "disabled", "active": False}}, fail_start=True)
+            with self.assertRaisesRegex(RuntimeError, "were restored"):
+                upgrade(source, root, units, config, systemd)
+            self.assertEqual((vendor / "nexttrace_route.sh").read_bytes(), b"old reviewed vendor")
+            self.assertEqual((vendor / "LICENSE").read_bytes(), b"old license")
+            self.assertEqual((vendor / "UPSTREAM.json").read_bytes(), b"old provenance")
 
 
 if __name__ == "__main__":

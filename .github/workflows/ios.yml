@@ -44,6 +44,10 @@ jobs:
           xcrun simctl launch "$DEVICE_ID" com.ggb15075.servermonitor --demo-node-detail
           sleep 3
           xcrun simctl io "$DEVICE_ID" screenshot build/NetworkDiagnostics.png
+          xcrun simctl terminate "$DEVICE_ID" com.ggb15075.servermonitor
+          xcrun simctl launch "$DEVICE_ID" com.ggb15075.servermonitor --demo-cn2-evidence
+          sleep 3
+          xcrun simctl io "$DEVICE_ID" screenshot build/CN2Evidence.png
       - name: Build device application
         run: |
           set -euo pipefail
@@ -81,6 +85,7 @@ jobs:
             build/BUILD-INFO.txt
             build/Dashboard.png
             build/NetworkDiagnostics.png
+            build/CN2Evidence.png
           if-no-files-found: error
           retention-days: 30
       - uses: actions/upload-artifact@v4

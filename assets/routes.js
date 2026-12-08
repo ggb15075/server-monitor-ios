@@ -4,7 +4,7 @@
   if (window.YunShaoRoutes) return;
   const BACKBONES = Object.freeze({
     AS58807: ["中国移动", "CMIN2 / CMI2", "mobile"], AS58453: ["中国移动", "CMI", "mobile"],
-    AS4809: ["中国电信", "CN2（GT / GIA）", "telecom"], AS36678: ["中国电信", "CTGNet / CTG", "telecom"],
+    AS4809: ["中国电信", "CN2", "telecom"], AS36678: ["中国电信", "CTGNet / CTG", "telecom"],
     AS4134: ["中国电信", "163", "telecom"], AS9929: ["中国联通", "CUII / 9929", "unicom"],
     AS10099: ["中国联通", "CUG", "unicom"], AS4837: ["中国联通", "4837", "unicom"]
   });
@@ -12,8 +12,8 @@
     AS3257: "GTT", AS3491: "PCCW", AS6453: "Tata", AS6939: "Hurricane Electric",
     AS4847: "中国电信北京", AS4808: "北京联通", AS9808: "中国移动骨干网" });
   const DIRECTIONS = Object.freeze([
-    { key: "forward", title: "去程", caption: "国内测点 → VPS", marker: "yunshao-forward-v1" },
-    { key: "returnRoute", title: "回程", caption: "VPS → 国内目标", marker: "yunshao-route-v1" }
+    { key: "forward", title: "去程", caption: "所列国内测点 → VPS", marker: "yunshao-forward-v1" },
+    { key: "returnRoute", title: "回程", caption: "VPS 本机 → 国内目标", marker: "yunshao-route-v1" }
   ]);
   const ROOT_SELECTOR = "[data-ys-route-root]", OWN_SELECTOR = ROOT_SELECTOR + ", [data-ys-route-toolbar], [data-ys-route-modal]";
   const MAX_REMARK = 256 * 1024, ACTIVE = new Set(["queued", "running"]);
@@ -60,7 +60,8 @@
       const wire = JSON.parse(remark.slice(start + opening.length, end));
       if (!wire || wire.schema !== 1 || typeof wire.checked_at !== "string" || !Number.isFinite(Date.parse(wire.checked_at)) || !Array.isArray(wire.paths)) return null;
       const seen = new Set(), paths = [];
-      wire.paths.slice(0, 3).forEach(function (path) {
+      const detailed = wire.probe_mode === "detailed";
+      wire.paths.slice(0, detailed ? 4 : 3).forEach(function (path) {
         if (!path || typeof path !== "object" || typeof path.reached_target !== "boolean") return;
         const carrier = text(path.carrier, 32), target = text(path.target, 128);
         if (!carrier || !target || seen.has(carrier + "|" + target)) return;
@@ -69,12 +70,22 @@
         // Keep loops and distinct responders; collapse only neighbouring identical ASN annotations.
         const evidence = adjacent(hops.length ? hops.map(function (hop) { return hop.asn; }).filter(Boolean) :
           (Array.isArray(path.evidence) ? path.evidence.slice(0, 512).map(asn).filter(Boolean) : []));
+        const observedCN2 = evidence.includes("AS4809"), annotatedCN2 = !observedCN2 && hops.some(function (hop) {
+          return hop.success && !hop.asn && publicAddress(hop.ip) && /(^|[^A-Za-z0-9])CN2(?=$|[^A-Za-z0-9])/i.test(hop.organization);
+        }), inferredCN2 = !observedCN2 && !annotatedCN2 && hops.some(function (hop) {
+          return hop.success && !hop.asn && publicAddress(hop.ip) && hop.ip.startsWith("59.43.");
+        });
+        const cn2Evidence = observedCN2 ? "observed_asn" : annotatedCN2 ? "provider_annotation" : inferredCN2 ? "address_inferred" : "none";
         paths.push({ carrier: carrier, target: target, evidence: evidence, hops: hops, source: text(path.source, 256),
-          reached: path.reached_target, error: text(path.error, 512) });
+          reached: path.reached_target, error: text(path.error, 512), targetCity: text(path.target_city, 32),
+          targetHostname: text(path.target_hostname, 128), targetIP: text(path.target_ip, 64),
+          cn2Evidence: cn2Evidence, cn2Classification: observedCN2 ? "observed" : annotatedCN2 ? "annotated" : inferredCN2 ? "inferred" : "none" });
       });
       if (!paths.length) return null;
       return { checkedAt: Date.parse(wire.checked_at), ipVersion: /^(4|ipv4)$/i.test(wire.ip_version) ? "IPv4" :
-        /^(6|ipv6)$/i.test(wire.ip_version) ? "IPv6" : "协议未提供", paths: paths };
+        /^(6|ipv6)$/i.test(wire.ip_version) ? "IPv6" : "协议未提供", paths: paths,
+        probeMode: text(wire.probe_mode, 32), protocol: text(wire.protocol, 16), queries: Number.isInteger(wire.queries) ? wire.queries : null,
+        packetSize: Number.isInteger(wire.packet_size) ? wire.packet_size : null };
     } catch (_) { return null; }
   }
   function parseRemark(remark) {
@@ -136,12 +147,17 @@
     const stale = Date.now() - report.checkedAt > 48 * 60 * 60 * 1000;
     if (stale) panel.classList.add("ys-route-stale");
     paragraph(panel, "ys-route-meta", report.ipVersion + " · " + dateFormat.format(new Date(report.checkedAt)) + " 北京时间");
+    if (report.probeMode === "detailed") paragraph(panel, "ys-route-meta", "详细回程 · " + (report.protocol || "TCP") + " · " +
+      (report.queries || 8) + " 次/跳 · " + (report.packetSize || 1400) + " 字节");
     if (stale) paragraph(panel, "ys-route-warning", "超过 48 小时 · 待重测，下方为上次结果");
     report.paths.forEach(function (path, index) {
       const group = element("div", "ys-route-path");
-      paragraph(group, "ys-route-carrier", path.carrier + (direction.key === "forward" ? "测点" : "目标"));
-      paragraph(group, "ys-route-summary", path.evidence.length ? path.evidence.map(function (number) { return networkName(number, path); }).join(" → ") : "尚无可用 ASN，无法判断线路");
+      paragraph(group, "ys-route-carrier", (path.targetCity ? path.targetCity + " · " : "") + path.carrier + (direction.key === "forward" ? "测点" : "目标"));
+      paragraph(group, "ys-route-summary", pathSummary(path));
       if (path.evidence.length) paragraph(group, "ys-route-evidence", path.evidence.join(" → "));
+      if (path.cn2Evidence === "observed_asn") paragraph(group, "ys-route-evidence", "实测观察到 CN2（AS4809）");
+      else if (path.cn2Evidence === "provider_annotation") paragraph(group, "ys-route-warning", "CN2 数据源标注：响应跳的网络机构包含 CN2，ASN 未返回；未作为 AS4809 实测。");
+      else if (path.cn2Evidence === "address_inferred") paragraph(group, "ys-route-warning", "CN2 地址段推断（59.43.*），待 ASN 确认");
       const backbones = Array.from(new Set(path.evidence.filter(function (number) { return Object.hasOwn(BACKBONES, number); })));
       if (backbones.length) {
         const chips = element("div", "ys-route-backbones");
@@ -151,8 +167,9 @@
         });
         group.appendChild(chips);
       }
-      if (direction.key === "forward" || detailed || path.source) paragraph(group, "ys-route-meta", "来源：" + (path.source || (direction.key === "forward" ? "测点未提供" : "VPS 本机")));
-      paragraph(group, "ys-route-target", "目标：" + path.target);
+      paragraph(group, "ys-route-meta", "执行位置：" + (path.source || (direction.key === "forward" ? "测点未提供" : "VPS 本机")));
+      paragraph(group, "ys-route-target", "目标：" + (path.targetCity ? path.targetCity + " · " : "") + (path.targetHostname || path.target) +
+        (path.targetIP ? "（" + path.targetIP + "）" : ""));
       paragraph(group, path.reached ? "ys-route-reached" : "ys-route-warning", path.reached ? "已到达目标" : "未确认到达目标 · 已显示可见路径");
       if (path.error) paragraph(group, "ys-route-error", path.error);
       group.appendChild(hopDetails(path, direction.key + "-" + index)); panel.appendChild(group);
@@ -179,14 +196,24 @@
         if (uuid && waiting.length) return "采集服务未接入，等待节点升级。";
         if (!uuid && waiting.length === active.length) return waiting.length + " 台节点等待接入采集服务。";
       }
-      if (state.pollExpired) return "任务仍在后台执行，可稍后点刷新查看结果。";
+      const progress = active.map(jobProgress).filter(Boolean).join("；");
+      if (state.pollExpired) return "任务仍在后台执行，可稍后点刷新查看结果。" + (progress ? " " + progress : "");
       const running = active.filter(function (job) { return job.status === "running"; }).length;
-      return running ? "正在检测线路…" + (active.length > 1 ? "（" + running + " 项进行中，" + (active.length - running) + " 项等待）" : "") : "已加入检测队列，等待测点领取…";
+      return (running ? "正在检测线路…" + (active.length > 1 ? "（" + running + " 项进行中，" + (active.length - running) + " 项等待）" : "") : "已加入检测队列，等待测点领取…") + (progress ? " " + progress : "");
     }
     const recent = jobs.filter(function (job) { const time = Date.parse(job.finished_at || ""); return Number.isFinite(time) && Date.now() - time < 600000; });
     const failed = recent.find(function (job) { return job.status === "failed"; });
     if (failed) return "检测未完成" + (failed.error ? "：" + failed.error : "，请稍后重试");
     return recent.some(function (job) { return job.status === "succeeded"; }) ? "检测已完成，已更新线路结果。" : "";
+  }
+  function jobProgress(job) {
+    const stages = { queued: "等待领取", collecting: "节点采集中", upload_pending: "等待上传结果", completed: "已完成", interrupted: "执行中断", failed: "检测失败", timed_out: "已超时" };
+    if (!job.stage) return "";
+    const pieces = [job.direction === "return" ? "回程" : "去程", stages[job.stage] || "执行中"];
+    if (job.progress !== null) pieces.push(job.progress + "%");
+    if (job.elapsed_seconds !== null) pieces.push("已用 " + Math.floor(job.elapsed_seconds / 60) + " 分 " + job.elapsed_seconds % 60 + " 秒");
+    if (Number.isFinite(Date.parse(job.heartbeat_at))) pieces.push("最近心跳 " + dateFormat.format(new Date(job.heartbeat_at)) + " 北京时间");
+    return pieces.join(" · ");
   }
   function controls(uuid, detailed, toolbar) {
     const box = element("div", "ys-route-controls"), actions = element("div", "ys-route-actions");
@@ -208,7 +235,9 @@
     return box;
   }
   function pathSummary(path) {
-    return path.evidence.length ? path.evidence.map(function (number) { return networkName(number, path); }).join(" → ") : "尚无可用 ASN";
+    const chain = path.evidence.length ? path.evidence.map(function (number) { return number + " · " + networkName(number, path); }).join(" → ") : "尚无可用 ASN";
+    const cn2 = { observed_asn: "CN2（AS4809 实测）", provider_annotation: "CN2（数据源标注）", address_inferred: "CN2（地址段推断）" };
+    return Object.hasOwn(cn2, path.cn2Evidence) ? cn2[path.cn2Evidence] + "；已观测 ASN：" + chain : chain;
   }
   function qualitySource(value) {
     value = value && typeof value === "object" ? value : {};
@@ -376,11 +405,13 @@
       const row = element("div", "ys-route-mini-direction"), paths = report[direction.key] && report[direction.key].paths;
       row.appendChild(element("span", "ys-route-mini-label ys-route-mini-" + direction.key, direction.title));
       const values = element("div", "ys-route-mini-values");
+      values.appendChild(element("span", "ys-route-mini-empty", direction.caption));
       if (!paths) values.appendChild(element("span", "ys-route-mini-empty", "未检测"));
       else paths.forEach(function (path) {
         const line = element("div", "ys-route-mini-path");
-        if (direction.key === "returnRoute") line.appendChild(element("span", "ys-route-mini-carrier", path.carrier));
+        if (direction.key === "returnRoute") line.appendChild(element("span", "ys-route-mini-carrier", (path.targetCity ? path.targetCity + " · " : "") + path.carrier));
         const value = element("span", "ys-route-mini-value", pathSummary(path)); value.title = pathSummary(path); line.appendChild(value); values.appendChild(line);
+        if (direction.key === "forward") values.appendChild(element("span", "ys-route-mini-empty", "执行位置：" + (path.source || "测点未提供")));
       });
       row.appendChild(values); root.appendChild(row);
     });
@@ -581,7 +612,11 @@
   function normalizeJobs(jobs) {
     if (!Array.isArray(jobs)) return [];
     return jobs.slice(0, 2000).filter(function (job) { return job && typeof job.id === "string" && typeof job.uuid === "string" && ["forward", "return"].includes(job.direction) && ["queued", "running", "succeeded", "failed"].includes(job.status); }).map(function (job) {
-      return { id: text(job.id, 128), uuid: text(job.uuid, 128), direction: job.direction, status: job.status, created_at: text(job.created_at, 64), started_at: text(job.started_at, 64), finished_at: text(job.finished_at, 64), error: text(job.error, 512) };
+      return { id: text(job.id, 128), uuid: text(job.uuid, 128), direction: job.direction, status: job.status, created_at: text(job.created_at, 64), started_at: text(job.started_at, 64), finished_at: text(job.finished_at, 64), error: text(job.error, 512),
+        stage: ["queued", "collecting", "upload_pending", "completed", "interrupted", "failed", "timed_out"].includes(job.stage) ? job.stage : "",
+        progress: Number.isInteger(job.progress) && job.progress >= 0 && job.progress <= 100 ? job.progress : null,
+        heartbeat_at: text(job.heartbeat_at, 64), hard_deadline: text(job.hard_deadline, 64),
+        elapsed_seconds: Number.isInteger(job.elapsed_seconds) && job.elapsed_seconds >= 0 ? job.elapsed_seconds : null };
     });
   }
   function arrangePoll() {
