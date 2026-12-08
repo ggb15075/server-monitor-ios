@@ -3,8 +3,16 @@ import SwiftUI
 @main
 @MainActor
 struct ServerMonitorApp: App {
-    @StateObject private var store = MonitorStore()
+    @StateObject private var store: MonitorStore
     @Environment(\.scenePhase) private var scenePhase
+
+    init() {
+        let arguments = ProcessInfo.processInfo.arguments
+        let demo = ["--demo", "--demo-node-detail", "--demo-cn2-evidence", "--demo-route-report"]
+            .contains { arguments.contains($0) }
+        // Establish the preview connection before report views observe it.
+        _store = StateObject(wrappedValue: MonitorStore(demo: demo))
+    }
 
     var body: some Scene {
         WindowGroup {
@@ -44,7 +52,6 @@ struct ServerMonitorApp: App {
                 .environmentObject(store)
                 .tint(MonitorStyle.mint)
                 .onAppear {
-                    if ProcessInfo.processInfo.arguments.contains("--demo") || ProcessInfo.processInfo.arguments.contains("--demo-node-detail") || ProcessInfo.processInfo.arguments.contains("--demo-route-report") { store.useDemo() }
                     store.setActive(scenePhase == .active)
                 }
                 .onChange(of: scenePhase) { phase in

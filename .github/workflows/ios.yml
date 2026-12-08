@@ -52,8 +52,35 @@ jobs:
           xcrun simctl io "$DEVICE_ID" screenshot build/CN2Evidence.png
           xcrun simctl terminate "$DEVICE_ID" com.ggb15075.servermonitor
           xcrun simctl launch "$DEVICE_ID" com.ggb15075.servermonitor --demo-route-report
-          sleep 4
-          xcrun simctl io "$DEVICE_ID" screenshot build/RouteReport.png
+          cat > build/wait-for-report.swift <<'SWIFT'
+          import Foundation
+          import Vision
+
+          let device = CommandLine.arguments[1]
+          let screenshot = URL(fileURLWithPath: "build/RouteReport.png")
+          for attempt in 1...20 {
+              let capture = Process()
+              capture.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+              capture.arguments = ["simctl", "io", device, "screenshot", screenshot.path]
+              try capture.run()
+              capture.waitUntilExit()
+              guard capture.terminationStatus == 0 else { fatalError("Report screenshot failed") }
+              let request = VNRecognizeTextRequest()
+              request.recognitionLevel = .accurate
+              request.recognitionLanguages = ["zh-Hans", "en-US"]
+              request.usesLanguageCorrection = false
+              try VNImageRequestHandler(url: screenshot).perform([request])
+              let text = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }
+                  .joined().filter { !$0.isWhitespace }
+              if text.contains("回程线路报告") && text.contains("演示数据") {
+                  print("Report title and demo content visible on attempt \(attempt)")
+                  exit(0)
+              }
+              Thread.sleep(forTimeInterval: 1)
+          }
+          fatalError("Report title and demo HTML content did not become visible")
+          SWIFT
+          swift build/wait-for-report.swift "$DEVICE_ID"
       - name: Build device application
         run: |
           set -euo pipefail

@@ -19,8 +19,12 @@ final class MonitorStore: ObservableObject {
     private var generation = UUID()
     private var active = false
 
-    init(defaults: UserDefaults = .standard) {
+    init(defaults: UserDefaults = .standard, demo: Bool = false) {
         self.defaults = defaults
+        if demo {
+            useDemo()
+            return
+        }
         if let data = defaults.data(forKey: configKey),
            let saved = try? JSONDecoder().decode(PanelConfig.self, from: data),
            let url = try? saved.validatedURL() {
@@ -164,6 +168,7 @@ final class MonitorStore: ObservableObject {
     }
 
     func setActive(_ value: Bool) {
+        guard active != value else { return }
         active = value
         if value { startPolling() }
         else { stopCurrentRequests() }

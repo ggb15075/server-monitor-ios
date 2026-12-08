@@ -2,6 +2,28 @@ import XCTest
 @testable import ServerMonitor
 
 final class DiagnosticParsingTests: XCTestCase {
+    @MainActor
+    func testDemoReportConnectionIsReadyBeforeViewAndStableAcrossRepeatedSceneState() async throws {
+        let store = MonitorStore(demo: true)
+        XCTAssertTrue(store.isDemo)
+        XCTAssertFalse(store.nodes.isEmpty)
+        let connection = store.connectionID
+        store.setActive(false)
+        store.setActive(true)
+        store.setActive(true)
+        XCTAssertEqual(store.connectionID, connection)
+        let document = try await store.fetchRouteReport(job: DemoData.routeReportJob())
+        XCTAssertTrue(document.html.contains("回程线路报告"))
+        XCTAssertTrue(document.html.contains("演示数据"))
+        store.setActive(false)
+        XCTAssertNotEqual(store.connectionID, connection)
+        let inactiveConnection = store.connectionID
+        store.setActive(false)
+        XCTAssertEqual(store.connectionID, inactiveConnection)
+        store.disconnect()
+        XCTAssertNotEqual(store.connectionID, inactiveConnection)
+    }
+
     func testQualityResponseKeepsProviderEvidenceZeroFalseAndUnknownSeparate() throws {
         let response: IPQualityResponse = try diagnostic(qualityResponse)
         let node = try XCTUnwrap(response.nodes["ali"])
