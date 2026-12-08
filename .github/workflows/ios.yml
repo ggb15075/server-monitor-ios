@@ -17,7 +17,7 @@ concurrency:
 jobs:
   build:
     runs-on: macos-15-intel
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - name: Test route and IP quality collectors
@@ -39,32 +39,24 @@ jobs:
           xcrun simctl boot "$DEVICE_ID" || true
           xcrun simctl bootstatus "$DEVICE_ID" -b
           xcrun simctl install "$DEVICE_ID" build/simulator/Build/Products/Debug-iphonesimulator/ServerMonitor.app
-          xcrun simctl launch "$DEVICE_ID" com.ggb15075.servermonitor --demo
-          sleep 3
-          xcrun simctl io "$DEVICE_ID" screenshot build/Dashboard.png
-          xcrun simctl terminate "$DEVICE_ID" com.ggb15075.servermonitor
-          xcrun simctl launch "$DEVICE_ID" com.ggb15075.servermonitor --demo-node-detail
-          sleep 3
-          xcrun simctl io "$DEVICE_ID" screenshot build/NetworkDiagnostics.png
-          xcrun simctl terminate "$DEVICE_ID" com.ggb15075.servermonitor
-          xcrun simctl launch "$DEVICE_ID" com.ggb15075.servermonitor --demo-cn2-evidence
-          sleep 3
-          xcrun simctl io "$DEVICE_ID" screenshot build/CN2Evidence.png
-          xcrun simctl terminate "$DEVICE_ID" com.ggb15075.servermonitor
-          xcrun simctl launch "$DEVICE_ID" com.ggb15075.servermonitor --demo-route-report
-          cat > build/wait-for-report.swift <<'SWIFT'
+          cat > build/capture-ready.swift <<'SWIFT'
           import Foundation
           import Vision
 
           let device = CommandLine.arguments[1]
-          let screenshot = URL(fileURLWithPath: "build/RouteReport.png")
-          for attempt in 1...20 {
+          let screenshot = URL(fileURLWithPath: CommandLine.arguments[2])
+          let required = Array(CommandLine.arguments.dropFirst(3))
+          guard !required.isEmpty else { fatalError("Expected visible screenshot content is required") }
+          let deadline = Date().addingTimeInterval(180)
+          var attempt = 0
+          repeat {
+              attempt += 1
               let capture = Process()
               capture.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
               capture.arguments = ["simctl", "io", device, "screenshot", screenshot.path]
               try capture.run()
               capture.waitUntilExit()
-              guard capture.terminationStatus == 0 else { fatalError("Report screenshot failed") }
+              guard capture.terminationStatus == 0 else { fatalError("Screenshot capture failed") }
               let request = VNRecognizeTextRequest()
               request.recognitionLevel = .accurate
               request.recognitionLanguages = ["zh-Hans", "en-US"]
@@ -72,15 +64,37 @@ jobs:
               try VNImageRequestHandler(url: screenshot).perform([request])
               let text = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }
                   .joined().filter { !$0.isWhitespace }
-              if text.contains("完整检测报告") && text.contains("演示数据") {
-                  print("Report title and demo content visible on attempt \(attempt)")
+              let missing = required.filter { !text.contains($0) }
+              let linkCount = text.components(separatedBy: "查看完整检测报告").count - 1
+              let singleReportLink = screenshot.lastPathComponent != "NetworkDiagnostics.png" || linkCount == 1
+              let ready = missing.isEmpty && singleReportLink
+              let receipt: [String: Any] = ["screenshot": screenshot.lastPathComponent,
+                  "attempt": attempt, "required": required, "missing": missing,
+                  "complete_report_link_count": linkCount, "ready": ready, "recognized_text": text]
+              let receiptURL = screenshot.deletingPathExtension().appendingPathExtension("ocr.json")
+              try JSONSerialization.data(withJSONObject: receipt, options: [.prettyPrinted, .sortedKeys])
+                  .write(to: receiptURL, options: .atomic)
+              if ready {
+                  print("\(screenshot.lastPathComponent): required content visible on attempt \(attempt)")
                   exit(0)
               }
+              print("\(screenshot.lastPathComponent): waiting for \(missing), full report links=\(linkCount)")
               Thread.sleep(forTimeInterval: 1)
-          }
-          fatalError("Report title and demo HTML content did not become visible")
+          } while Date() < deadline
+          fatalError("\(screenshot.lastPathComponent): expected visible content did not become ready")
           SWIFT
-          swift build/wait-for-report.swift "$DEVICE_ID"
+          swiftc build/capture-ready.swift -o build/capture-ready
+          xcrun simctl launch "$DEVICE_ID" com.ggb15075.servermonitor --demo
+          build/capture-ready "$DEVICE_ID" build/Dashboard.png '云哨' '演示模式' 'HHost'
+          xcrun simctl terminate "$DEVICE_ID" com.ggb15075.servermonitor
+          xcrun simctl launch "$DEVICE_ID" com.ggb15075.servermonitor --demo-node-detail
+          build/capture-ready "$DEVICE_ID" build/NetworkDiagnostics.png '网络详情' '演示' '查看完整检测报告'
+          xcrun simctl terminate "$DEVICE_ID" com.ggb15075.servermonitor
+          xcrun simctl launch "$DEVICE_ID" com.ggb15075.servermonitor --demo-cn2-evidence
+          build/capture-ready "$DEVICE_ID" build/CN2Evidence.png 'CN2证据' '演示' 'AS4134'
+          xcrun simctl terminate "$DEVICE_ID" com.ggb15075.servermonitor
+          xcrun simctl launch "$DEVICE_ID" com.ggb15075.servermonitor --demo-route-report
+          build/capture-ready "$DEVICE_ID" build/RouteReport.png '完整检测报告' '演示数据' 'hardware_quality.json'
       - name: Build device application
         run: |
           set -euo pipefail
@@ -120,6 +134,7 @@ jobs:
             build/NetworkDiagnostics.png
             build/CN2Evidence.png
             build/RouteReport.png
+            build/*.ocr.json
           if-no-files-found: error
           retention-days: 30
       - uses: actions/upload-artifact@v4
