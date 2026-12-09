@@ -1,0 +1,39 @@
+name: Diagnose original screenshot Vision OCR
+
+on:
+  push:
+    branches: [diagnostic-ocr-v156-20261209]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  calibrate:
+    runs-on: macos-15-intel
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: ScreenshotDiagnostics
+          run-id: 48273448787
+          github-token: ${{ github.token }}
+          path: original
+      - name: Bind original pixels and calibrate Vision OCR
+        run: |
+          set -euo pipefail
+          shasum -a 256 original/RouteReport.png
+          swiftc diagnostics/calibrate.swift -o calibrate
+          ./calibrate original/RouteReport.png calibration > calibration.log 2>&1
+          cat calibration/calibration-results.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: OriginalScreenshotOCRCalibration
+          path: |
+            calibration/
+            calibration.log
+          if-no-files-found: error
+          retention-days: 7
