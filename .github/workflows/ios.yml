@@ -32,6 +32,9 @@ jobs:
           swift scripts/generate_icon.swift
           xcodegen generate
       - name: Run parser and state tests
+        env:
+          NODEQUALITY_REPORT_URL: https://nodequality.com/r/l7fuYmrcQhZXGEm6psdDECdrKABkHUlU
+          NODEQUALITY_REPORT_NODE_NAME: 3T · 已保存的官方报告
         run: |
           set -euo pipefail
           DEVICE_ID=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next(x["udid"] for a in d["devices"].values() for x in a if x["name"].startswith("iPhone")))')
@@ -67,10 +70,23 @@ jobs:
               let missing = required.filter { !text.contains($0) }
               let linkCount = text.components(separatedBy: "查看完整检测报告").count - 1
               let singleReportLink = screenshot.lastPathComponent != "NetworkDiagnostics.png" || linkCount == 1
-              let ready = missing.isEmpty && singleReportLink
-              let receipt: [String: Any] = ["screenshot": screenshot.lastPathComponent,
+              let isOfficialReport = screenshot.lastPathComponent == "RouteReport.png"
+              let bodyContentGroups = isOfficialReport ? [["BGP", "ARIN"], ["KVM", "Debian"]] : []
+              let bodyContentMatches = bodyContentGroups.filter { group in group.allSatisfy { text.contains($0) } }
+              let bodyContentReady = !isOfficialReport || !bodyContentMatches.isEmpty
+              let forbidden = isOfficialReport ? ["暂无完整检测报告", "官方报告暂时无法打开", "官方报告预览地址无效", "演示数据", "hardware_quality.json"] : []
+              let rejected = forbidden.filter { text.contains($0) }
+              let ready = missing.isEmpty && singleReportLink && bodyContentReady && rejected.isEmpty
+              var receipt: [String: Any] = ["screenshot": screenshot.lastPathComponent,
                   "attempt": attempt, "required": required, "missing": missing,
-                  "complete_report_link_count": linkCount, "ready": ready, "recognized_text": text]
+                  "complete_report_link_count": linkCount, "rejected": rejected,
+                  "body_content_required_groups": bodyContentGroups, "body_content_matches": bodyContentMatches,
+                  "source": isOfficialReport ? "original_official_webpage" : "explicit_demo",
+                  "ready": ready, "recognized_text": text]
+              if isOfficialReport {
+                  receipt["official_report_url"] = ProcessInfo.processInfo.environment["NODEQUALITY_REPORT_URL"] ?? ""
+                  receipt["launch_argument"] = "--official-report-preview"
+              }
               let receiptURL = screenshot.deletingPathExtension().appendingPathExtension("ocr.json")
               try JSONSerialization.data(withJSONObject: receipt, options: [.prettyPrinted, .sortedKeys])
                   .write(to: receiptURL, options: .atomic)
@@ -78,7 +94,7 @@ jobs:
                   print("\(screenshot.lastPathComponent): required content visible on attempt \(attempt)")
                   exit(0)
               }
-              print("\(screenshot.lastPathComponent): waiting for \(missing), full report links=\(linkCount)")
+              print("\(screenshot.lastPathComponent): waiting for \(missing), full report links=\(linkCount), official body ready=\(bodyContentReady), rejected=\(rejected)")
               Thread.sleep(forTimeInterval: 1)
           } while Date() < deadline
           fatalError("\(screenshot.lastPathComponent): expected visible content did not become ready")
@@ -93,8 +109,10 @@ jobs:
           xcrun simctl launch "$DEVICE_ID" com.ggb15075.servermonitor --demo-cn2-evidence
           build/capture-ready "$DEVICE_ID" build/CN2Evidence.png 'CN2证据' '演示' 'AS4134'
           xcrun simctl terminate "$DEVICE_ID" com.ggb15075.servermonitor
-          xcrun simctl launch "$DEVICE_ID" com.ggb15075.servermonitor --demo-route-report
-          build/capture-ready "$DEVICE_ID" build/RouteReport.png '完整检测报告' '演示数据' 'hardware_quality.json'
+          SIMCTL_CHILD_NODEQUALITY_REPORT_URL="$NODEQUALITY_REPORT_URL" \
+          SIMCTL_CHILD_NODEQUALITY_REPORT_NODE_NAME="$NODEQUALITY_REPORT_NODE_NAME" \
+            xcrun simctl launch "$DEVICE_ID" com.ggb15075.servermonitor --official-report-preview
+          build/capture-ready "$DEVICE_ID" build/RouteReport.png '完整检测报告' 'NodeQuality' '2026-12-08'
       - name: Build device application
         run: |
           set -euo pipefail
@@ -137,6 +155,15 @@ jobs:
             build/*.ocr.json
           if-no-files-found: error
           retention-days: 30
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ScreenshotDiagnostics
+          path: |
+            build/*.png
+            build/*.ocr.json
+          if-no-files-found: ignore
+          retention-days: 7
       - uses: actions/upload-artifact@v4
         if: always()
         with:

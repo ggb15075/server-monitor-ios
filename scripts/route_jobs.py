@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
+import re
 import secrets
 import sqlite3
 import threading
@@ -32,6 +33,13 @@ class ReportNotFound(LookupError):
 
 class ReportGone(LookupError):
     pass
+
+
+def official_report_url(value) -> str | None:
+    """Accept only an original NodeQuality report destination, never a redirect host."""
+    if isinstance(value, str) and re.fullmatch(r"https://nodequality\.com/r/[A-Za-z0-9]{32}", value):
+        return value
+    return None
 
 
 def stamp(now: datetime) -> str:
@@ -136,13 +144,21 @@ class RouteJobs:
         Old locators remain in the database so callers receive 410, while
         explicit report revocation blocks every locator for the same task.
         """
-        row = db.execute("SELECT status,report,report_revoked_at FROM route_jobs WHERE id=?", (job_id,)).fetchone()
+        row = db.execute("SELECT direction,status,report,report_revoked_at FROM route_jobs WHERE id=?", (job_id,)).fetchone()
         empty = {"report_id": None, "report_url": None, "report_data_url": None,
-                 "report_expires_at": None, "report_state": "unavailable"}
+                 "official_report_url": None, "report_expires_at": None, "report_state": "unavailable"}
         if row is None or row["status"] != "succeeded" or not row["report"]:
             return empty
         if row["report_revoked_at"]:
             return {**empty, "report_state": "revoked"}
+        official = None
+        if row["direction"] == "nodequality":
+            try:
+                stored = json.loads(row["report"])
+                if isinstance(stored, dict) and stored.get("kind") == "nodequality" and stored.get("schema") == 1:
+                    official = official_report_url(stored.get("official_report_url"))
+            except (TypeError, ValueError):
+                pass
         link = db.execute("SELECT * FROM route_report_links WHERE job_id=? AND revoked_at IS NULL "
                           "AND expires_at>? ORDER BY created_at DESC,id DESC LIMIT 1", (job_id, stamp(now))).fetchone()
         if link is None:
@@ -152,7 +168,7 @@ class RouteJobs:
             link = db.execute("SELECT * FROM route_report_links WHERE id=?", (identifier,)).fetchone()
         path = "/api/yunshao/routes/reports/" + link["id"]
         return {"report_id": link["id"], "report_url": path, "report_data_url": path + "/data",
-                "report_expires_at": link["expires_at"], "report_state": "available"}
+                "official_report_url": official, "report_expires_at": link["expires_at"], "report_state": "available"}
 
     def report(self, report_id: str, now: datetime, visible: set[str]) -> dict:
         with self.transaction() as db:
@@ -437,11 +453,14 @@ class RouteJobs:
                 reference.update(self._report_link(db, row["id"], now))
                 full_reports.append(reference)
             full_report = next((item for item in full_reports if success is not None and item["id"] == success["id"]), None)
+            full_report_job = self.public(latest, now) if latest is not None else None
+            if full_report_job is not None:
+                full_report_job.update(self._report_link(db, latest["id"], now))
             return {"schedule": schedule(now), "jobs": selected,
                     "nodequality_available": bool(self._capable(db, now, set(identifiers))),
                     "full_report": full_report,
                     "full_reports": full_reports,
-                    "full_report_job": self.public(latest, now) if latest is not None else None,
+                    "full_report_job": full_report_job,
                     "worker_last_seen": worker[0] if worker else None,
                     "workers": workers}
 

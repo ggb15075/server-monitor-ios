@@ -32,7 +32,7 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 import uuid
 
 import detect_routes as routes
-from route_jobs import RouteJobs, JobError, ReportGone, ReportNotFound
+from route_jobs import RouteJobs, JobError, ReportGone, ReportNotFound, official_report_url
 from ip_quality import IPQuality, QualityConfig, QualityError, NativeJobError, public_addresses
 
 
@@ -324,10 +324,7 @@ def validate_nodequality_report(value: Any, now: datetime) -> dict[str, Any]:
     if not isinstance(official, str):
         raise InvalidReport("Missing official NodeQuality report URL.")
     try:
-        url = urlsplit(official)
-        valid_url = (url.scheme == "https" and url.hostname == "nodequality.com" and url.port is None
-                     and not url.username and not url.password and not url.query and not url.fragment
-                     and re.fullmatch(r"/r/[A-Za-z0-9]{32}", url.path))
+        valid_url = official_report_url(official) is not None
         document = json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf8")
     except (ValueError, TypeError, RecursionError) as error:
         raise InvalidReport("Invalid NodeQuality report encoding.") from error
@@ -1088,6 +1085,18 @@ class RouteHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def redirect_official_report(self, value: Any) -> None:
+        destination = official_report_url(value)
+        if destination is None:
+            raise HubError("Stored official report URL is invalid.")
+        self.send_response(302)
+        self.send_header("Location", destination)
+        self.send_header("Content-Length", "0")
+        self.send_header("Cache-Control", "private, no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Connection", "close")
+        self.end_headers()
+
     def do_GET(self) -> None:
         if self.path == "/health":
             self.respond(200, {"status": "ok", "version": "1.5.0"})
@@ -1102,6 +1111,8 @@ class RouteHandler(BaseHTTPRequestHandler):
                 document = self.server.hub.route_report(report_match.group(1), self.headers)
                 if report_match.group(2):
                     self.respond(200, {"status": "success", "report": document})
+                elif document.get("kind") == "nodequality":
+                    self.redirect_official_report(document["report"].get("official_report_url"))
                 else:
                     self.respond_html(200, report_html(document))
             except Unauthorized:

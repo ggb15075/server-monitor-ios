@@ -103,7 +103,7 @@ struct NodeNetworkView: View {
                     timestamp(job.finishedAt == nil ? "提交" : "完成", job.finishedAt ?? job.createdAt)
                 }
             }
-            if let report = routes?.completeReport(nodeID: node.id) {
+            if let report = reportEntry {
                 Button { selectedReport = report } label: {
                     HStack {
                         Label("查看完整检测报告", systemImage: "doc.text.magnifyingglass")
@@ -117,6 +117,11 @@ struct NodeNetworkView: View {
             RouteDirectionPanel(direction: .returnRoute, measurement: node.routeReport?.returnRoute, detailed: true)
             note("实测 ASN、CN2 数据源标注和地址段推断分别展示；未返回 ASN 的标注不作为 AS4809 实测。去程由所列国内测点发起，回程由 VPS 本机发起，均仅代表所列目标。单凭 ASN 无法区分 GT 与 GIA。")
         }
+    }
+
+    private var reportEntry: RouteJob? {
+        if store.isDemo, let report = routes?.fullReport, report.uuid == node.id { return report }
+        return routes?.completeReport(nodeID: node.id)
     }
 
     private var latestJobs: [RouteJob] {

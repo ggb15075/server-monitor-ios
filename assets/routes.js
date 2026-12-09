@@ -195,19 +195,20 @@
       return url.pathname;
     } catch (_) { return null; }
   }
+  function safeOfficialReportURL(value) {
+    return typeof value === "string" && !/\s/.test(value) && /^https:\/\/nodequality\.com\/r\/[A-Za-z0-9]{32}$/.test(value) ? value : null;
+  }
   function reportLinks(uuid) {
     if (!uuid) return null;
     const job = state.jobs.find(function (item) { return item.uuid === uuid && item.direction === "nodequality" && item.status === "succeeded"; });
     if (!job) return null;
     const box = element("div", "ys-route-reports");
       const expired = job.report_expires_at && Date.parse(job.report_expires_at) <= Date.now();
-      const url = !expired && job.report_state === "available" ? safeReportURL(job.report_url) : null;
+      const url = job.report_state === "available" ? safeOfficialReportURL(job.official_report_url) : null;
       const label = "完整检测报告";
       if (url) {
         const link = element("a", "ys-route-report-link", "查看" + label);
-        link.href = url; link.setAttribute("aria-label", "查看" + label); box.appendChild(link);
-        const expiry = Date.parse(job.report_expires_at || "");
-        if (Number.isFinite(expiry)) box.appendChild(element("span", "ys-route-report-expiry", "有效期至 " + dateFormat.format(new Date(expiry))));
+        link.href = url; link.setAttribute("aria-label", "查看" + label); link.setAttribute("referrerpolicy", "no-referrer"); box.appendChild(link);
       } else if (job.report_state === "revoked") {
         box.appendChild(element("span", "ys-route-report-muted", label + "已撤销"));
       } else if (expired || job.report_state === "expired") {
@@ -650,6 +651,7 @@
         elapsed_seconds: Number.isInteger(job.elapsed_seconds) && job.elapsed_seconds >= 0 ? job.elapsed_seconds : null,
         report_id: typeof job.report_id === "string" && /^[A-Za-z0-9_-]{24,80}$/.test(job.report_id) ? job.report_id : null,
         report_url: safeReportURL(job.report_url), report_data_url: safeReportURL(job.report_data_url, true),
+        official_report_url: safeOfficialReportURL(job.official_report_url),
         report_expires_at: text(job.report_expires_at, 64),
         report_state: ["available", "expired", "revoked", "unavailable"].includes(job.report_state) ? job.report_state : "unavailable" };
     });

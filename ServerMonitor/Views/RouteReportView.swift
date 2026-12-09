@@ -7,38 +7,35 @@ struct RouteReportView: View {
     @Environment(\.dismiss) private var dismiss
     let job: RouteJob
     let nodeName: String
-    @State private var html: String?
-    @State private var error: String?
-    @State private var loading = false
+    @State private var reload = UUID()
+    @State private var loading = true
+    @State private var failed = false
 
     var body: some View {
         Group {
-            if let html {
-                RouteReportWebView(html: html)
-                    .ignoresSafeArea(.container, edges: .bottom)
-            } else if loading {
-                VStack(spacing: 12) {
-                    ProgressView()
-                    Text("正在读取检测报告…").font(.subheadline).foregroundColor(.secondary)
-                }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            if store.isDemo {
+                message("演示模式", detail: "演示数据没有官方报告。\n真实检测完成后，这里将直接显示 NodeQuality 官方原始网页。")
+            } else if job.hasFullReport, let url = job.officialReportURL {
+                ZStack {
+                    OfficialReportWebView(url: url, loading: $loading, failed: $failed)
+                        .id(reload).ignoresSafeArea(.container, edges: .bottom)
+                    if failed {
+                        message("官方报告暂时无法打开", detail: "请检查网络连接后重试。")
+                            .background(MonitorStyle.background)
+                    } else if loading {
+                        ProgressView("正在打开官方报告…")
+                            .padding(16).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+                    }
+                }
             } else {
-                VStack(spacing: 12) {
-                    Image(systemName: "doc.text.magnifyingglass").font(.system(size: 35, weight: .light)).foregroundColor(.secondary)
-                    Text(error ?? "暂无完整检测报告").font(.headline).multilineTextAlignment(.center)
-                    Text("请刷新线路状态后重试。\n报告只在面板授权的有效期内可读取。")
-                        .font(.subheadline).foregroundColor(.secondary).multilineTextAlignment(.center)
-                    Button("重新读取") { Task { await load() } }
-                        .buttonStyle(.borderedProminent).tint(MonitorStyle.mint)
-                }.padding(24).frame(maxWidth: .infinity, maxHeight: .infinity)
+                message("暂无完整检测报告", detail: "这条任务尚未提供有效的 NodeQuality 官方报告地址。")
             }
         }
         .background(MonitorStyle.background)
         .navigationTitle("完整检测报告")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .navigationBarLeading) {
-                Button("完成") { dismiss() }
-            }
+            ToolbarItem(placement: .navigationBarLeading) { Button("完成") { dismiss() } }
             ToolbarItem(placement: .principal) {
                 VStack(spacing: 1) {
                     Text("完整检测报告").font(.headline)
@@ -46,111 +43,84 @@ struct RouteReportView: View {
                 }
             }
             ToolbarItem(placement: .navigationBarTrailing) {
-                Button { Task { await load() } } label: { Image(systemName: "arrow.clockwise") }
-                    .accessibilityLabel("重新读取报告")
-                    .disabled(loading)
+                Button { refresh() } label: { Image(systemName: "arrow.clockwise") }
+                    .accessibilityLabel("重新打开官方报告")
+                    .disabled(store.isDemo || !job.hasFullReport)
             }
         }
-        .task(id: "\(job.id)-\(job.reportDataUrl ?? "")") { await load() }
         .onChange(of: store.connectionID) { _ in dismiss() }
     }
 
-    private func load() async {
-        guard !loading else { return }
-        loading = true
-        let connection = store.connectionID
-        defer { loading = false }
-        do {
-            guard job.hasFullReport else { throw MonitorError.http(404) }
-            let current: RouteJob
-            if job.isReportExpired() { current = try await refreshedJob() }
-            else { current = job }
-            let document: RouteReportDocument
-            do {
-                document = try await store.fetchRouteReport(job: current)
-            } catch MonitorError.http(410) {
-                // A status refresh grants a new short-lived link for retained
-                // reports; revoked or deleted reports are never resurrected.
-                let renewed = try await refreshedJob()
-                document = try await store.fetchRouteReport(job: renewed)
-            }
-            try Task.checkCancellation()
-            guard connection == store.connectionID else { return }
-            html = document.html
-            error = nil
-        } catch is CancellationError {
-            return
-        } catch let known as MonitorError {
-            guard !Task.isCancelled, connection == store.connectionID else { return }
-            html = nil
-            switch known {
-            case .unauthorized: error = "面板拒绝读取报告，请重新连接面板。"
-            case .http(404): error = "这条任务没有可读取的完整报告。"
-            case .http(410): error = "报告已过期或已被撤销，请重新检测。"
-            default: error = "报告暂时无法读取，请稍后重试。"
-            }
-        } catch {
-            guard !Task.isCancelled, connection == store.connectionID else { return }
-            html = nil
-            self.error = "报告暂时无法读取，请稍后重试。"
-        }
-    }
+    private func refresh() { loading = true; failed = false; reload = UUID() }
 
-    private func refreshedJob() async throws -> RouteJob {
-        let status = try await store.fetchRouteStatus(nodeID: job.uuid)
-        guard let refreshed = status.completeReport(nodeID: job.uuid), refreshed.id == job.id else { throw MonitorError.http(410) }
-        return refreshed
+    private func message(_ title: String, detail: String) -> some View {
+        VStack(spacing: 12) {
+            Image(systemName: "doc.text.magnifyingglass").font(.system(size: 35, weight: .light)).foregroundColor(.secondary)
+            Text(title).font(.headline)
+            Text(detail).font(.subheadline).foregroundColor(.secondary).multilineTextAlignment(.center)
+            if failed { Button("重试") { refresh() }.buttonStyle(.borderedProminent).tint(MonitorStyle.mint) }
+        }.padding(24).frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
-private struct RouteReportWebView: UIViewRepresentable {
-    let html: String
+/// The original public website receives no panel token, injected HTML or shared cookies.
+private struct OfficialReportWebView: UIViewRepresentable {
+    let url: URL
+    @Binding var loading: Bool
+    @Binding var failed: Bool
 
-    func makeCoordinator() -> Coordinator { Coordinator() }
+    func makeCoordinator() -> Coordinator { Coordinator(loading: $loading, failed: $failed) }
 
     func makeUIView(context: Context) -> WKWebView {
         let configuration = WKWebViewConfiguration()
-        configuration.defaultWebpagePreferences.allowsContentJavaScript = false
-        configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
         configuration.websiteDataStore = .nonPersistent()
+        configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
         let view = WKWebView(frame: .zero, configuration: configuration)
         view.navigationDelegate = context.coordinator
-        view.allowsLinkPreview = false
-        view.allowsBackForwardNavigationGestures = false
-        view.scrollView.alwaysBounceVertical = true
-        view.backgroundColor = .systemGroupedBackground
-        let secured = Self.secureHTML(html)
-        context.coordinator.lastHTML = secured
-        view.loadHTMLString(secured, baseURL: nil)
+        view.allowsBackForwardNavigationGestures = true
+        view.load(URLRequest(url: url))
         return view
     }
 
-    func updateUIView(_ view: WKWebView, context: Context) {
-        let secured = Self.secureHTML(html)
-        guard context.coordinator.lastHTML != secured else { return }
-        context.coordinator.lastHTML = secured
-        view.loadHTMLString(secured, baseURL: nil)
-    }
-
-    private static func secureHTML(_ html: String) -> String {
-        let policy = #"<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; script-src 'none'; connect-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'">"#
-        if let head = html.range(of: "<head", options: [.caseInsensitive]) {
-            guard let end = html.range(of: ">", range: head.upperBound..<html.endIndex) else { return policy + html }
-            return String(html[..<end.upperBound]) + policy + String(html[end.upperBound...])
-        }
-        return policy + html
-    }
+    func updateUIView(_ view: WKWebView, context: Context) {}
 
     final class Coordinator: NSObject, WKNavigationDelegate {
-        var lastHTML: String?
+        private var loading: Binding<Bool>
+        private var failed: Binding<Bool>
+        init(loading: Binding<Bool>, failed: Binding<Bool>) { self.loading = loading; self.failed = failed }
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { loading.wrappedValue = false }
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { finish(error) }
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { finish(error) }
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            loading.wrappedValue = false; failed.wrappedValue = true
+        }
+
+        func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse,
+                     decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+            if navigationResponse.isForMainFrame,
+               let response = navigationResponse.response as? HTTPURLResponse, response.statusCode >= 400 {
+                loading.wrappedValue = false; failed.wrappedValue = true
+                decisionHandler(.cancel); return
+            }
+            decisionHandler(.allow)
+        }
+
+        private func finish(_ error: Error) {
+            guard (error as? URLError)?.code != .cancelled else { return }
+            loading.wrappedValue = false; failed.wrappedValue = true
+        }
 
         func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
                      decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-            // Reports are self-contained HTML. Prevent links or redirects from
-            // turning this read-only surface into an arbitrary browser.
-            let url = navigationAction.request.url
-            let inlineDocument = url == nil || (url?.scheme == "about" && url?.absoluteString == "about:blank")
-            decisionHandler(navigationAction.navigationType == .other && inlineDocument ? .allow : .cancel)
+            // Preserve the official page's normal scripts, CSS, images and subframes.
+            if navigationAction.targetFrame?.isMainFrame == false { decisionHandler(.allow); return }
+            guard let url = navigationAction.request.url,
+                  let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+                  parts.scheme?.lowercased() == "https", parts.host?.lowercased() == "nodequality.com",
+                  parts.user == nil, parts.password == nil, parts.port == nil else {
+                decisionHandler(.cancel); return
+            }
+            decisionHandler(.allow)
         }
     }
 }

@@ -158,15 +158,6 @@ final class MonitorStore: ObservableObject {
         return result
     }
 
-    func fetchRouteReport(job: RouteJob) async throws -> RouteReportDocument {
-        if isDemo { return try NodeQualityReportRenderer.document(data: DemoData.fullReportJSON(job: job), job: job) }
-        guard let client else { throw MonitorError.invalidResponse }
-        let requestGeneration = generation
-        let result = try await client.routeReport(job)
-        guard requestGeneration == generation else { throw CancellationError() }
-        return result
-    }
-
     func setActive(_ value: Bool) {
         guard active != value else { return }
         active = value

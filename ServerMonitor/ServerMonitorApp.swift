@@ -8,6 +8,14 @@ struct ServerMonitorApp: App {
 
     init() {
         let arguments = ProcessInfo.processInfo.arguments
+#if DEBUG
+        if OfficialReportPreview.isRequested(arguments) {
+            // A fresh, non-demo connection keeps this read-only preview away from saved panels.
+            let defaults = UserDefaults(suiteName: "OfficialReportPreview-" + UUID().uuidString)!
+            _store = StateObject(wrappedValue: MonitorStore(defaults: defaults))
+            return
+        }
+#endif
         let demo = ["--demo", "--demo-node-detail", "--demo-cn2-evidence", "--demo-route-report"]
             .contains { arguments.contains($0) }
         // Establish the preview connection before report views observe it.
@@ -17,37 +25,22 @@ struct ServerMonitorApp: App {
     var body: some Scene {
         WindowGroup {
             Group {
-                if ProcessInfo.processInfo.arguments.contains("--demo-cn2-evidence") {
+#if DEBUG
+                if OfficialReportPreview.isRequested(ProcessInfo.processInfo.arguments) {
                     NavigationStack {
-                        ScrollView {
-                            VStack(alignment: .leading, spacing: 16) {
-                                MessageBanner(text: "演示模式 · CN2 数据源标注与实测 ASN 并列示例。", symbol: "sparkles", color: MonitorStyle.violet)
-                                RouteDirectionPanel(direction: .returnRoute, measurement: DemoData.cn2EvidenceMeasurement, detailed: true)
-                            }.padding(16).frame(maxWidth: 680).frame(maxWidth: .infinity)
+                        if let job = OfficialReportPreview.job(environment: ProcessInfo.processInfo.environment) {
+                            RouteReportView(job: job, nodeName: ProcessInfo.processInfo.environment["NODEQUALITY_REPORT_NODE_NAME"] ?? "已保存的官方报告")
+                        } else {
+                            Text("官方报告预览地址无效")
+                                .padding().navigationTitle("完整检测报告")
                         }
-                        .background(MonitorStyle.background)
-                        .navigationTitle("CN2 证据 · 演示")
-                        .navigationBarTitleDisplayMode(.inline)
-                    }
-                } else if ProcessInfo.processInfo.arguments.contains("--demo-node-detail") {
-                    NavigationStack {
-                        ScrollView {
-                            VStack(alignment: .leading, spacing: 16) {
-                                MessageBanner(text: "演示模式 · 以下为示例节点的网络详情。", symbol: "sparkles", color: MonitorStyle.violet)
-                                if let node = store.nodes.first { NodeNetworkView(node: node) }
-                            }.padding(16).frame(maxWidth: 680).frame(maxWidth: .infinity)
-                        }
-                        .background(MonitorStyle.background)
-                        .navigationTitle("网络详情 · 演示")
-                        .navigationBarTitleDisplayMode(.inline)
-                    }
-                } else if ProcessInfo.processInfo.arguments.contains("--demo-route-report") {
-                    NavigationStack {
-                        RouteReportView(job: DemoData.routeReportJob(), nodeName: "HHost.LA.China-Optimized")
                     }
                 } else {
-                    DashboardView()
+                    normalContent
                 }
+#else
+                normalContent
+#endif
             }
                 .environmentObject(store)
                 .tint(MonitorStyle.mint)
@@ -59,4 +52,54 @@ struct ServerMonitorApp: App {
                 }
         }
     }
+
+    @ViewBuilder
+    private var normalContent: some View {
+        if ProcessInfo.processInfo.arguments.contains("--demo-cn2-evidence") {
+            NavigationStack {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        MessageBanner(text: "演示模式 · CN2 数据源标注与实测 ASN 并列示例。", symbol: "sparkles", color: MonitorStyle.violet)
+                        RouteDirectionPanel(direction: .returnRoute, measurement: DemoData.cn2EvidenceMeasurement, detailed: true)
+                    }.padding(16).frame(maxWidth: 680).frame(maxWidth: .infinity)
+                }
+                .background(MonitorStyle.background)
+                .navigationTitle("CN2 证据 · 演示")
+                .navigationBarTitleDisplayMode(.inline)
+            }
+        } else if ProcessInfo.processInfo.arguments.contains("--demo-node-detail") {
+            NavigationStack {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        MessageBanner(text: "演示模式 · 以下为示例节点的网络详情。", symbol: "sparkles", color: MonitorStyle.violet)
+                        if let node = store.nodes.first { NodeNetworkView(node: node) }
+                    }.padding(16).frame(maxWidth: 680).frame(maxWidth: .infinity)
+                }
+                .background(MonitorStyle.background)
+                .navigationTitle("网络详情 · 演示")
+                .navigationBarTitleDisplayMode(.inline)
+            }
+        } else if ProcessInfo.processInfo.arguments.contains("--demo-route-report") {
+            NavigationStack {
+                RouteReportView(job: DemoData.routeReportJob(), nodeName: "HHost.LA.China-Optimized")
+            }
+        } else {
+            DashboardView()
+        }
+    }
 }
+
+#if DEBUG
+/// CI opens an existing public report. It never enqueues a measurement or uploads results.
+enum OfficialReportPreview {
+    static func isRequested(_ arguments: [String]) -> Bool {
+        arguments.contains("--official-report-preview")
+    }
+
+    static func job(environment: [String: String]) -> RouteJob? {
+        guard let url = OfficialNodeQualityReport.resolve(environment["NODEQUALITY_REPORT_URL"]) else { return nil }
+        return RouteJob(id: "official-report-preview", uuid: "official-report-preview", direction: "nodequality",
+                        status: "succeeded", officialReportUrl: url.absoluteString)
+    }
+}
+#endif

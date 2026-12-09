@@ -100,22 +100,6 @@ actor KomariClient {
         try await diagnostic("ip-quality/run", body: ["uuid": nodeID])
     }
 
-    func routeReport(_ job: RouteJob) async throws -> RouteReportDocument {
-        guard job.hasFullReport,
-              let endpoint = RouteReportLink.resolveData(job.reportDataUrl, reportURL: job.reportUrl, panelURL: panelURL)
-        else { throw MonitorError.invalidResponse }
-        var request = URLRequest(url: endpoint)
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        if !token.isEmpty { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
-        let (data, response) = try await session.data(for: request)
-        try Task.checkCancellation()
-        guard let response = response as? HTTPURLResponse else { throw MonitorError.invalidResponse }
-        if [401, 403].contains(response.statusCode) { throw MonitorError.unauthorized }
-        guard response.statusCode == 200 else { throw MonitorError.http(response.statusCode) }
-        guard response.mimeType?.lowercased() == "application/json" else { throw MonitorError.invalidResponse }
-        return try NodeQualityReportRenderer.document(data: data, job: job)
-    }
-
     private func diagnostic<T: Decodable>(_ path: String, nodeID: String? = nil,
                                           body: [String: Any]? = nil) async throws -> T {
         guard var parts = URLComponents(url: panelURL.appendingPathComponent("api/yunshao/routes/" + path),

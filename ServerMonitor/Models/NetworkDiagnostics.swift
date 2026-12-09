@@ -27,11 +27,15 @@ struct RouteJob: Decodable, Equatable, Identifiable {
     var reportUrl: String? = nil
     var reportDataUrl: String? = nil
     var reportExpiresAt: String? = nil
+    var officialReportUrl: String? = nil
 
     var isActive: Bool { status == "queued" || status == "running" }
     var hasReport: Bool { ["succeeded", "completed"].contains(status) && !(reportUrl?.isEmpty ?? true) }
     /// A route-only report is never presented as the complete NodeQuality result.
-    var hasFullReport: Bool { direction == "nodequality" && hasReport && !(reportDataUrl?.isEmpty ?? true) }
+    var officialReportURL: URL? { OfficialNodeQualityReport.resolve(officialReportUrl) }
+    var hasFullReport: Bool {
+        direction == "nodequality" && ["succeeded", "completed"].contains(status) && officialReportURL != nil
+    }
     func isReportExpired(at date: Date = Date()) -> Bool {
         KomariDate.parse(reportExpiresAt).map { $0 <= date } ?? false
     }
@@ -61,46 +65,21 @@ struct RouteJob: Decodable, Equatable, Identifiable {
     }
 }
 
-struct RouteReportDocument: Equatable {
-    var html: String
-    /// Original response bytes, including every module and fields unknown to this app.
-    var rawJSON: Data? = nil
-}
-
-/// A report is read through the authenticated panel client, never an arbitrary URL
-/// returned by a node. The key is not given to WebKit, query strings or redirects.
-enum RouteReportLink {
-    static func resolveData(_ text: String?, reportURL: String?, panelURL: URL) -> URL? {
-        guard let page = resolve(reportURL, panelURL: panelURL), let text, text.utf8.count <= 2_048,
-              let supplied = URL(string: text, relativeTo: panelURL.appendingPathComponent(""))?.absoluteURL,
-              supplied.absoluteString == page.appendingPathComponent("data").absoluteString else { return nil }
-        return supplied
-    }
-
-    static func resolve(_ text: String?, panelURL: URL) -> URL? {
-        guard let text, !text.isEmpty, text.utf8.count <= 2_048,
-              let base = URLComponents(url: panelURL, resolvingAgainstBaseURL: false),
-              let url = URL(string: text, relativeTo: panelURL.appendingPathComponent(""))?.absoluteURL,
-              let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
-              parts.scheme?.lowercased() == base.scheme?.lowercased(),
-              parts.host?.lowercased() == base.host?.lowercased(),
-              effectivePort(parts) == effectivePort(base),
-              parts.user == nil, parts.password == nil, parts.query == nil, parts.fragment == nil else { return nil }
-        let prefixes = [
-            panelURL.appendingPathComponent("api/yunshao/routes/reports").path + "/",
-            "/api/yunshao/routes/reports/"
-        ]
-        guard let prefix = prefixes.first(where: { parts.path.hasPrefix($0) }) else { return nil }
-        let identifier = String(parts.path.dropFirst(prefix.count))
-        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_")
-        guard (1...200).contains(identifier.utf8.count),
-              identifier.unicodeScalars.allSatisfy({ allowed.contains($0) }),
-              !parts.percentEncodedPath.contains("%") else { return nil }
-        return url
-    }
-
-    private static func effectivePort(_ parts: URLComponents) -> Int? {
-        parts.port ?? (parts.scheme?.lowercased() == "https" ? 443 : parts.scheme?.lowercased() == "http" ? 80 : nil)
+/// The saved official address is independent of the panel's expiring JSON API.
+/// Only NodeQuality's exact public report URL can enter the in-app browser.
+enum OfficialNodeQualityReport {
+    static func resolve(_ text: String?) -> URL? {
+        guard let text, text.utf8.count <= 2_048, text.hasPrefix("https://nodequality.com/r/"),
+              !text.unicodeScalars.contains(where: { CharacterSet.whitespacesAndNewlines.contains($0) || CharacterSet.controlCharacters.contains($0) }),
+              let parts = URLComponents(string: text), parts.scheme == "https",
+              parts.host == "nodequality.com", parts.port == nil,
+              parts.user == nil, parts.password == nil, parts.query == nil, parts.fragment == nil,
+              parts.percentEncodedPath == parts.path, parts.path.hasPrefix("/r/") else { return nil }
+        let identifier = String(parts.path.dropFirst(3))
+        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+        guard identifier.utf8.count == 32,
+              identifier.unicodeScalars.allSatisfy({ allowed.contains($0) }) else { return nil }
+        return parts.url
     }
 }
 

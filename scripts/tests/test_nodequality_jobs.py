@@ -1,6 +1,7 @@
 """Fixed NodeQuality capability integration, with synthetic reports only."""
 from datetime import datetime, timedelta, timezone
 import copy
+from http.client import HTTPConnection
 import json
 from pathlib import Path
 import sys
@@ -10,7 +11,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import route_hub as hub
 import route_worker as worker
-from route_jobs import RouteJobs, JobError, NODEQUALITY_RUNTIME
+from route_jobs import RouteJobs, JobError, NODEQUALITY_RUNTIME, official_report_url
 import test_route_jobs as legacy
 
 NODE, OTHER, TOKEN, NOW = legacy.NODE, legacy.OTHER, legacy.TOKEN, legacy.NOW
@@ -31,6 +32,33 @@ def full_report(now=NOW):
 
 
 class NodeQualityQueueTests(unittest.TestCase):
+    def test_official_destinations_are_exact_and_status_never_exposes_an_untrusted_url(self):
+        suffix = "/r/" + "T" * 32
+        value = "https://nodequality.com" + suffix
+        self.assertEqual(official_report_url(value), value)
+        unsafe = [None, 12, "http://nodequality.com" + suffix, "https://nodequality.com.evil.test" + suffix,
+                  "https://evil.test@nodequality.com" + suffix, "https://nodequality.com:443" + suffix,
+                  "https://nodequality.com" + suffix + "?redirect=https://evil.test",
+                  "https://nodequality.com" + suffix + "#fragment", "//nodequality.com" + suffix,
+                  "javascript:alert(1)", "https://nodequality.com/r/short",
+                  "https://nodequality.com" + suffix + "\r\nLocation: https://evil.test",
+                  "https://nodequality.com" + suffix + "\n"]
+        for value in unsafe:
+            self.assertIsNone(official_report_url(value))
+        jobs = RouteJobs()
+        self.addCleanup(jobs.close)
+        jobs.claim("nodequality", NOW, NODE, capabilities=["nodequality"])
+        task = jobs.enqueue({NODE: {}}, ["nodequality"], NOW)[0]
+        jobs.claim("nodequality", NOW, NODE, capabilities=["nodequality"])
+        jobs.finish(task["id"], NODE, "nodequality", NOW, report=full_report())
+        for value in unsafe:
+            with jobs.transaction() as db:
+                db.execute("UPDATE route_jobs SET report=? WHERE id=?",
+                           (json.dumps({**full_report(), "official_report_url": value}), task["id"]))
+            status = jobs.status(NOW, {NODE}, NODE)
+            for item in (status["full_report"], status["full_reports"][0], status["full_report_job"]):
+                self.assertIsNone(item["official_report_url"])
+
     def test_only_advertised_nodes_are_queued_and_daily_schedule_stays_route_only(self):
         jobs = RouteJobs()
         self.addCleanup(jobs.close)
@@ -84,7 +112,15 @@ class NodeQualityHTTPTests(unittest.TestCase):
     setUp = legacy.JobHTTPTests.setUp
     tearDown = legacy.JobHTTPTests.tearDown
     request = legacy.JobHTTPTests.request
-    raw_get = legacy.JobHTTPTests.raw_get
+    def raw_get(self, path, headers=None):
+        # Inspect the local compatibility redirect without visiting NodeQuality.
+        connection = HTTPConnection("127.0.0.1", self.server.server_port, timeout=3)
+        try:
+            connection.request("GET", path, headers=headers or {})
+            response = connection.getresponse()
+            return response.status, response.headers, response.read()
+        finally:
+            connection.close()
 
     def test_complete_original_report_survives_private_json_and_never_edits_route_remark(self):
         self.assertEqual(self.request("/poll", {"token": TOKEN, "capabilities": ["nodequality"]})[0], 200)
@@ -109,6 +145,9 @@ class NodeQualityHTTPTests(unittest.TestCase):
         self.assertEqual(self.rpc.edits, edits_before)
         status = self.request("/status?uuid=" + NODE, headers={"Cookie": "session_token=viewer-test"})[1]
         self.assertEqual(status["full_report"]["id"], task["id"])
+        self.assertEqual(status["full_report"]["official_report_url"], report["official_report_url"])
+        self.assertEqual(status["full_reports"][0]["official_report_url"], report["official_report_url"])
+        self.assertEqual(status["full_report_job"]["official_report_url"], report["official_report_url"])
         self.assertEqual([item["id"] for item in status["full_reports"]], [task["id"]])
         self.assertEqual(status["full_report_job"]["status"], "succeeded")
         self.assertEqual({item["direction"] for item in status["jobs"]}, {"return"})
@@ -120,14 +159,13 @@ class NodeQualityHTTPTests(unittest.TestCase):
         self.assertEqual(document["kind"], "nodequality")
         self.assertEqual(document["job"]["uuid"], NODE)
         self.assertEqual(document["report"], report)
-        code, _, html_bytes = self.raw_get(status["full_report"]["report_url"], {"Cookie": "session_token=viewer-test"})
-        self.assertEqual(code, 200)
-        page = html_bytes.decode()
-        self.assertIn("NodeQuality 完整检测报告", page)
-        self.assertIn("unknown_future_field", page)
-        self.assertIn("&lt;script&gt;", page)
-        self.assertNotIn("<script>", page)
-        self.assertNotIn("报告没有可展示的路径数据", page)
+        self.assertEqual(self.raw_get(status["full_report"]["report_url"])[0], 401)
+        code, headers, body = self.raw_get(status["full_report"]["report_url"], {"Cookie": "session_token=viewer-test"})
+        self.assertEqual(code, 302)
+        self.assertEqual(headers["Location"], report["official_report_url"])
+        self.assertEqual(headers["Referrer-Policy"], "no-referrer")
+        self.assertIn("no-store", headers["Cache-Control"])
+        self.assertEqual(body, b"")
 
         # A new attempt has independent progress while the previous complete
         # report remains available, and other-node viewers cannot retrieve it.

@@ -384,11 +384,11 @@ test("active route progress and heartbeat are visible while the previous report 
   assert.match(view.body.querySelector(".ys-route-summary").textContent, /AS4134 · 163/);
   assert.equal(view.body.querySelector(".ys-route-button").disabled, true);
 });
-test("completed jobs expose only safe same-origin report links in the details view", async () => {
+test("completed full reports expose one original official link and no converted-report destination", async () => {
   const future = new Date(Date.now() + 60 * 60 * 1000).toISOString();
   const view = await page({ home: true, fullReports: [
     { id: "report-full", uuid: "node-1", direction: "nodequality", status: "succeeded", created_at: "2026-12-08T07:00:00Z", finished_at: "2026-12-08T07:01:00Z",
-      report_id: "report_token_12345678901234567890", report_url: "/api/yunshao/routes/reports/report_token_12345678901234567890", report_data_url: "/api/yunshao/routes/reports/report_token_12345678901234567890/data", report_expires_at: future, report_state: "available" },
+      official_report_url: "https://nodequality.com/r/" + "T".repeat(32), report_id: "report_token_12345678901234567890", report_url: "/api/yunshao/routes/reports/report_token_12345678901234567890", report_data_url: "/api/yunshao/routes/reports/report_token_12345678901234567890/data", report_expires_at: future, report_state: "available" },
     { id: "report-forward", uuid: "node-1", direction: "forward", status: "succeeded", created_at: "2026-12-08T07:00:01Z", finished_at: "2026-12-08T07:01:01Z",
       report_url: "https://evil.example/api/yunshao/routes/reports/report_token_12345678901234567890", report_expires_at: future, report_state: "available" },
     { id: "legacy", uuid: "node-1", direction: "return", status: "succeeded", created_at: "2026-12-07T07:00:00Z", finished_at: "2026-12-07T07:01:00Z" }
@@ -396,10 +396,31 @@ test("completed jobs expose only safe same-origin report links in the details vi
   view.card.querySelector(".ys-route-details-button").click(); await view.flush();
   const dialog = view.body.querySelector("dialog"), links = dialog.querySelectorAll(".ys-route-report-link");
   assert.equal(links.length, 1);
-  assert.equal(links[0].getAttribute("href"), "/api/yunshao/routes/reports/report_token_12345678901234567890");
+  assert.equal(links[0].getAttribute("href"), "https://nodequality.com/r/" + "T".repeat(32));
+  assert.equal(links[0].getAttribute("referrerpolicy"), "no-referrer");
   assert.match(links[0].textContent, /完整检测报告/);
   assert.doesNotMatch(dialog.textContent, /evil\.example/);
   assert.doesNotMatch(dialog.textContent, /管理员|token/);
+});
+
+test("official links outlive local locator expiry and never fall back to a JSON report", async () => {
+  const past = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+  const suffix = "/r/" + "T".repeat(32);
+  for (const official of ["https://nodequality.com" + suffix]) {
+    const view = await page({ home: true, fullReports: [{ id: "original", uuid: "node-1", direction: "nodequality", status: "succeeded",
+      official_report_url: official, report_url: "/api/yunshao/routes/reports/report_token_12345678901234567890", report_expires_at: past, report_state: "available" }] });
+    view.card.querySelector(".ys-route-details-button").click(); await view.flush();
+    const links = view.body.querySelector("dialog").querySelectorAll(".ys-route-report-link");
+    assert.equal(links.length, 1); assert.equal(links[0].getAttribute("href"), official);
+  }
+  for (const official of [undefined, "http://nodequality.com" + suffix, "https://nodequality.com.evil.test" + suffix, "https://evil.test@nodequality.com" + suffix,
+    "https://nodequality.com:443" + suffix, "https://nodequality.com" + suffix + "?redirect=evil", "https://nodequality.com" + suffix + "#fragment",
+    "javascript:alert(1)", "https://nodequality.com/r/short", "https://nodequality.com" + suffix + "\n"]) {
+    const view = await page({ home: true, fullReports: [{ id: "unsafe", uuid: "node-1", direction: "nodequality", status: "succeeded",
+      official_report_url: official, report_url: "/api/yunshao/routes/reports/report_token_12345678901234567890", report_state: "available" }] });
+    view.card.querySelector(".ys-route-details-button").click(); await view.flush();
+    assert.equal(view.body.querySelector("dialog").querySelectorAll(".ys-route-report-link").length, 0);
+  }
 });
 test("expired and revoked reports remain explicit without rendering an unsafe link", async () => {
   const past = new Date(Date.now() - 60 * 60 * 1000).toISOString();

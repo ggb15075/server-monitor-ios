@@ -45,43 +45,6 @@ enum DemoData {
          "report_expires_at": ISO8601DateFormatter().string(from: Date().addingTimeInterval(86400))]
     }
 
-    /// Four explicitly synthetic modules exercise the complete report layout.
-    /// These are never used as a fallback for a failed real NodeQuality run.
-    static func fullReportJSON(job: RouteJob) throws -> Data {
-        let time = ISO8601DateFormatter().string(from: Date())
-        let modules: [String: Any] = [
-            "hardware_quality.json": ["demo": true, "status": "示例成功", "cpu": ["model": "演示 CPU", "cores": 2],
-                "memory": ["total_mb": 2048], "disk": [["test": "演示顺序读取", "mb_per_second": 123.4]],
-                "unknown_future_field": ["preserved": true, "samples": [0, 1, 2]]],
-            "ip_quality.json": ["demo": true, "status": "示例部分完成", "ip": "192.0.2.1",
-                "sources": ["example": ["risk": 0, "residential": false, "broadcast": NSNull()]],
-                "unavailable": ["status": "示例不可用", "reason": "演示上游未返回结果"]],
-            "net_quality.json": ["demo": true, "status": "示例成功",
-                "tests": [["server": "演示测点 A", "download_mbps": 123.4, "upload_mbps": 56.7, "latency_ms": 12.3],
-                          ["server": "演示测点 B", "status": "示例失败", "error": "演示连接超时"]]],
-            "backroute_trace.json": ["demo": true, "status": "示例成功",
-                "routes": [["target": "198.51.100.10", "hops": [["ttl": 1, "ip": "192.0.2.10", "rtt_ms": 2.1],
-                                                                  ["ttl": 2, "ip": NSNull(), "status": "示例无响应"]]]]]
-        ]
-        var moduleStatus: [String: Any] = [:]
-        var logs: [String: String] = ["header_info.log": "演示数据 · 仅供完整报告界面预览。\n不是实际运行结果。"]
-        for filename in modules.keys {
-            let log = filename.replacingOccurrences(of: ".json", with: ".log")
-            moduleStatus[filename] = ["status": "available", "log_file": log]
-            logs[log] = "演示数据 · \(filename)\n示例包含成功、失败和未知字段，不代表真实检测。"
-        }
-        let report: [String: Any] = ["schema": 1, "kind": "nodequality", "demo": true, "checked_at": time,
-            "script": ["url": "https://run.NodeQuality.com", "sha256": "demo-not-a-real-run"],
-            "official_report_url": NSNull(), "modules": modules, "module_status": moduleStatus,
-            "logs": logs, "archive_sha256": "demo-not-a-real-archive", "upload_response": "演示数据 · 未上传",
-            "unknown_collector_field": ["retained": true]]
-        let metadata: [String: Any] = ["id": job.id, "uuid": job.uuid, "direction": "nodequality",
-            "status": "succeeded", "finished_at": time]
-        let document: [String: Any] = ["schema": 1, "kind": "nodequality", "job": metadata,
-            "node": ["uuid": job.uuid, "name": "HHost.LA.China-Optimized · 演示"], "report": report]
-        return try JSONSerialization.data(withJSONObject: ["status": "success", "report": document], options: [.sortedKeys])
-    }
-
     static func routeReportJob(direction: String = "nodequality") -> RouteJob {
         // Retain the preview entry point; a complete report is never a return-route job.
         if let status = try? routeStatus(nodeID: "demo-los-angeles"), let job = status.fullReport { return job }

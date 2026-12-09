@@ -2,6 +2,20 @@ import XCTest
 @testable import ServerMonitor
 
 final class DiagnosticParsingTests: XCTestCase {
+#if DEBUG
+    func testOfficialReportPreviewRequiresExplicitFlagAndTrustedEnvironmentURL() throws {
+        XCTAssertFalse(OfficialReportPreview.isRequested(["ServerMonitor", "--demo-route-report"]))
+        XCTAssertTrue(OfficialReportPreview.isRequested(["ServerMonitor", "--official-report-preview"]))
+        let valid = "https://nodequality.com/r/0123456789abcdefghijklmnopqrstuv"
+        let job = try XCTUnwrap(OfficialReportPreview.job(environment: ["NODEQUALITY_REPORT_URL": valid]))
+        XCTAssertTrue(job.hasFullReport)
+        XCTAssertEqual(job.officialReportURL?.absoluteString, valid)
+        XCTAssertNil(job.reportDataUrl)
+        XCTAssertNil(OfficialReportPreview.job(environment: [:]))
+        XCTAssertNil(OfficialReportPreview.job(environment: ["NODEQUALITY_REPORT_URL": "https://evil.example/r/0123456789abcdefghijklmnopqrstuv"]))
+    }
+#endif
+
     @MainActor
     func testDemoReportConnectionIsReadyBeforeViewAndStableAcrossRepeatedSceneState() async throws {
         let suite = "NodeQualityTests-" + UUID().uuidString
@@ -15,10 +29,9 @@ final class DiagnosticParsingTests: XCTestCase {
         store.setActive(true)
         store.setActive(true)
         XCTAssertEqual(store.connectionID, connection)
-        let document = try await store.fetchRouteReport(job: DemoData.routeReportJob())
-        XCTAssertTrue(document.html.contains("完整检测报告"))
-        XCTAssertTrue(document.html.contains("演示数据"))
-        XCTAssertNotNil(document.rawJSON)
+        let demoJob = DemoData.routeReportJob()
+        XCTAssertNil(demoJob.officialReportURL)
+        XCTAssertFalse(demoJob.hasFullReport)
         store.setActive(false)
         XCTAssertNotEqual(store.connectionID, connection)
         let inactiveConnection = store.connectionID
@@ -29,7 +42,7 @@ final class DiagnosticParsingTests: XCTestCase {
     }
 
     func testCompleteReportReferenceIsSingleNodeQualityResultRatherThanRouteJobs() throws {
-        let full = #"{"id":"full","uuid":"ali","direction":"nodequality","status":"succeeded","report_url":"/api/yunshao/routes/reports/full","report_data_url":"/api/yunshao/routes/reports/full/data"}"#
+        let full = #"{"id":"full","uuid":"ali","direction":"nodequality","status":"succeeded","report_url":"/api/yunshao/routes/reports/full","official_report_url":"https://nodequality.com/r/0123456789abcdefghijklmnopqrstuv"}"#
         let response: RouteStatusResponse = try diagnostic(#"{"status":"success","can_run":true,"jobs":[{"id":"route","uuid":"ali","direction":"return","status":"succeeded","report_url":"/api/yunshao/routes/reports/route"}],"nodequality_available":true,"full_report": "# + full + "}")
         XCTAssertEqual(response.nodequalityAvailable, true)
         XCTAssertEqual(response.completeReport(nodeID: "ali")?.id, "full")
@@ -42,68 +55,37 @@ final class DiagnosticParsingTests: XCTestCase {
         XCTAssertEqual(response.jobs.first?.direction, "return")
     }
 
-    func testReportJSONEndpointMustExactlyMatchItsAuthenticatedReportReference() throws {
-        let panel = try XCTUnwrap(URL(string: "https://panel.example/komari"))
-        let page = "/komari/api/yunshao/routes/reports/full_123"
-        XCTAssertNotNil(RouteReportLink.resolveData(page + "/data", reportURL: page, panelURL: panel))
-        for endpoint in [page, page + "/data?token=secret", page + "/data/", page + "/%64ata",
-                         "/komari/api/yunshao/routes/reports/other/data",
-                         "https://evil.example" + page + "/data", "http://panel.example" + page + "/data"] {
-            XCTAssertNil(RouteReportLink.resolveData(endpoint, reportURL: page, panelURL: panel), endpoint)
+    func testOfficialReportURLRejectsLookalikesCredentialsAndNonReportPaths() throws {
+        let valid = "https://nodequality.com/r/0123456789abcdefghijklmnopqrstuv"
+        XCTAssertEqual(OfficialNodeQualityReport.resolve(valid)?.absoluteString, valid)
+        for invalid in ["http://nodequality.com/r/0123456789abcdefghijklmnopqrstuv",
+                        "HTTPS://nodequality.com/r/0123456789abcdefghijklmnopqrstuv",
+                        "https://NODEQUALITY.com/r/0123456789abcdefghijklmnopqrstuv",
+                        "https://nodequality.com.evil.example/r/0123456789abcdefghijklmnopqrstuv",
+                        "https://www.nodequality.com/r/0123456789abcdefghijklmnopqrstuv",
+                        "https://user:password@nodequality.com/r/0123456789abcdefghijklmnopqrstuv",
+                        "https://nodequality.com:443/r/0123456789abcdefghijklmnopqrstuv",
+                        valid + "?token=secret", valid + "#fragment", valid + "/",
+                        valid + "\n", " " + valid,
+                        "https://nodequality.com/r/short", "https://nodequality.com/r/0123456789abcdefghijklmnopqrstu_",
+                        "https://nodequality.com/r/%30123456789abcdefghijklmnopqrstuv",
+                        "/api/yunshao/routes/reports/full"] {
+            XCTAssertNil(OfficialNodeQualityReport.resolve(invalid), invalid)
         }
-        XCTAssertNil(RouteReportLink.resolveData(page + "/data", reportURL: "https://evil.example" + page, panelURL: panel))
     }
 
-    func testCompleteJSONKeepsAllModulesUnknownFieldsLogsAndOriginalBytes() throws {
-        let job = DemoData.routeReportJob()
-        var envelope = try XCTUnwrap(JSONSerialization.jsonObject(with: DemoData.fullReportJSON(job: job)) as? [String: Any])
-        var document = try XCTUnwrap(envelope["report"] as? [String: Any])
-        var report = try XCTUnwrap(document["report"] as? [String: Any])
-        report["future_module_metadata"] = ["false_value": false, "zero_value": 0, "null_value": NSNull(), "text": "unknown_kept"]
-        var modules = try XCTUnwrap(report["modules"] as? [String: Any])
-        modules["unknown-module.json"] = ["new_field": [["safe": "<script>alert('x')</script>", "extra_column": 0], ["safe": "row_two"]]]
-        modules["ip_quality.json"] = NSNull()
-        report["modules"] = modules
-        var status = try XCTUnwrap(report["module_status"] as? [String: Any])
-        status["ip_quality.json"] = ["status": "missing", "reason": "module_missing_real_reason"]
-        report["module_status"] = status
-        var logs = try XCTUnwrap(report["logs"] as? [String: Any])
-        logs["extra.log"] = "original_log_first\noriginal_log_last<script>"
-        report["logs"] = logs
-        document["report"] = report
-        document["extra_document"] = "document_unknown_kept"
-        envelope["report"] = document
-        envelope["extra_envelope"] = "envelope_unknown_kept"
-        let bytes = try JSONSerialization.data(withJSONObject: envelope, options: [.sortedKeys])
-        let rendered = try NodeQualityReportRenderer.document(data: bytes, job: job)
-        XCTAssertEqual(rendered.rawJSON, bytes)
-        for text in ["hardware_quality.json", "ip_quality.json", "net_quality.json", "backroute_trace.json", "unknown-module.json",
-                     "unknown_kept", "extra_column", "row_two", "module_missing_real_reason", "original_log_first", "original_log_last",
-                     "document_unknown_kept", "envelope_unknown_kept", "false_value", "null_value", "zero_value"] {
-            XCTAssertTrue(rendered.html.contains(text), text)
-        }
-        XCTAssertFalse(rendered.html.contains("<script>"))
-        XCTAssertTrue(rendered.html.contains("&lt;script&gt;"))
-        XCTAssertTrue(rendered.html.contains("table-scroll"))
-        XCTAssertTrue(rendered.html.contains("原始 JSON · 全部字段"))
-    }
-
-    func testCompleteReportRejectsRoutePayloadAndMismatchedNodeOrJob() throws {
-        let job = DemoData.routeReportJob()
-        let original = try XCTUnwrap(JSONSerialization.jsonObject(with: DemoData.fullReportJSON(job: job)) as? [String: Any])
-        for mutation in ["kind", "node", "job", "schema"] {
-            var envelope = original
-            var document = try XCTUnwrap(envelope["report"] as? [String: Any])
-            switch mutation {
-            case "kind": document["kind"] = "route"
-            case "node": document["node"] = ["uuid": "another-node"]
-            case "job": document["job"] = ["id": "another-job", "direction": "nodequality"]
-            default: document["schema"] = true
-            }
-            envelope["report"] = document
-            let bytes = try JSONSerialization.data(withJSONObject: envelope)
-            XCTAssertThrowsError(try NodeQualityReportRenderer.document(data: bytes, job: job), mutation)
-        }
+    func testOfficialReportAvailabilityIgnoresExpiredLocalJSONLink() throws {
+        var job: RouteJob = try plain(#"{"id":"full","uuid":"ali","direction":"nodequality","status":"succeeded","official_report_url":"https://nodequality.com/r/0123456789abcdefghijklmnopqrstuv","report_expires_at":"2000-01-01T00:00:00Z"}"#)
+        XCTAssertTrue(job.hasFullReport)
+        XCTAssertNil(job.reportDataUrl)
+        XCTAssertTrue(job.isReportExpired())
+        job.officialReportUrl = "https://evil.example/r/0123456789abcdefghijklmnopqrstuv"
+        XCTAssertFalse(job.hasFullReport)
+        job.officialReportUrl = "https://nodequality.com/r/0123456789abcdefghijklmnopqrstuv"
+        job.status = "failed"
+        XCTAssertFalse(job.hasFullReport)
+        job.status = "succeeded"; job.direction = "return"
+        XCTAssertFalse(job.hasFullReport)
     }
 
     func testQualityResponseKeepsProviderEvidenceZeroFalseAndUnknownSeparate() throws {
@@ -232,13 +214,6 @@ final class DiagnosticParsingTests: XCTestCase {
         XCTAssertTrue(job.isReportExpired(at: try date("2026-12-08T16:00:00Z")))
     }
 
-    func testReportLinkOnlyAllowsSameOriginReportPath() throws {
-        let panel = try XCTUnwrap(URL(string: "https://panel.example/komari"))
-        XCTAssertNotNil(RouteReportLink.resolve("/komari/api/yunshao/routes/reports/rpt_abc-123", panelURL: panel))
-        XCTAssertNil(RouteReportLink.resolve("https://evil.example/api/yunshao/routes/reports/rpt_abc-123", panelURL: panel))
-        XCTAssertNil(RouteReportLink.resolve("/komari/api/yunshao/routes/reports/rpt_abc-123?token=secret", panelURL: panel))
-        XCTAssertNil(RouteReportLink.resolve("/komari/api/yunshao/routes/other/rpt_abc-123", panelURL: panel))
-    }
 
     func testRouteJobsKeepDirectionStatusAndWorkerTimestampIndependent() throws {
         let response: RouteStatusResponse = try diagnostic(routeResponse)
