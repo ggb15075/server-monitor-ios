@@ -8,8 +8,8 @@ settings:
     SWIFT_VERSION: '5.0'
     IPHONEOS_DEPLOYMENT_TARGET: '16.0'
     TARGETED_DEVICE_FAMILY: '1,2'
-    MARKETING_VERSION: '1.5.5'
-    CURRENT_PROJECT_VERSION: '10'
+    MARKETING_VERSION: '1.5.6'
+    CURRENT_PROJECT_VERSION: '11'
     CODE_SIGNING_ALLOWED: NO
 targets:
   ServerMonitor:
@@ -48,12 +48,23 @@ targets:
     settings:
       base:
         GENERATE_INFOPLIST_FILE: YES
+  ServerMonitorUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - path: UITests
+    dependencies:
+      - target: ServerMonitor
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
 schemes:
   ServerMonitor:
     build:
       targets:
         ServerMonitor: all
         ServerMonitorTests: [test]
+        ServerMonitorUITests: [test]
     test:
-      targets: [ServerMonitorTests]
+      targets: [ServerMonitorTests, ServerMonitorUITests]
       gatherCoverageData: true
