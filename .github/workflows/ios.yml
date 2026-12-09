@@ -31,14 +31,14 @@ jobs:
           brew install xcodegen
           swift scripts/generate_icon.swift
           xcodegen generate
-      - name: Run parser and state tests
+      - name: Run parser, state, portrait fit and landscape scale tests
         env:
           NODEQUALITY_REPORT_URL: https://nodequality.com/r/l7fuYmrcQhZXGEm6psdDECdrKABkHUlU
           NODEQUALITY_REPORT_NODE_NAME: 3T · 已保存的官方报告
         run: |
           set -euo pipefail
           DEVICE_ID=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next(x["udid"] for a in d["devices"].values() for x in a if x["name"].startswith("iPhone")))')
-          xcodebuild test -project ServerMonitor.xcodeproj -scheme ServerMonitor -destination "platform=iOS Simulator,id=$DEVICE_ID" -derivedDataPath build/simulator -resultBundlePath build/TestResults.xcresult CODE_SIGNING_ALLOWED=NO
+          xcodebuild test -project ServerMonitor.xcodeproj -scheme ServerMonitor -only-testing:ServerMonitorTests -destination "platform=iOS Simulator,id=$DEVICE_ID" -derivedDataPath build/simulator -resultBundlePath build/TestResults.xcresult CODE_SIGNING_ALLOWED=NO
           xcrun simctl boot "$DEVICE_ID" || true
           xcrun simctl bootstatus "$DEVICE_ID" -b
           xcrun simctl install "$DEVICE_ID" build/simulator/Build/Products/Debug-iphonesimulator/ServerMonitor.app
@@ -49,17 +49,20 @@ jobs:
           let device = CommandLine.arguments[1]
           let screenshot = URL(fileURLWithPath: CommandLine.arguments[2])
           let required = Array(CommandLine.arguments.dropFirst(3))
+          let alreadyCaptured = ProcessInfo.processInfo.environment["SCREENSHOT_ALREADY_CAPTURED"] == "1"
           guard !required.isEmpty else { fatalError("Expected visible screenshot content is required") }
           let deadline = Date().addingTimeInterval(180)
           var attempt = 0
           repeat {
               attempt += 1
-              let capture = Process()
-              capture.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
-              capture.arguments = ["simctl", "io", device, "screenshot", screenshot.path]
-              try capture.run()
-              capture.waitUntilExit()
-              guard capture.terminationStatus == 0 else { fatalError("Screenshot capture failed") }
+              if !alreadyCaptured {
+                  let capture = Process()
+                  capture.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+                  capture.arguments = ["simctl", "io", device, "screenshot", screenshot.path]
+                  try capture.run()
+                  capture.waitUntilExit()
+                  guard capture.terminationStatus == 0 else { fatalError("Screenshot capture failed") }
+              }
               let request = VNRecognizeTextRequest()
               request.recognitionLevel = .accurate
               request.recognitionLanguages = ["zh-Hans", "en-US"]
@@ -70,10 +73,11 @@ jobs:
               let missing = required.filter { !text.contains($0) }
               let linkCount = text.components(separatedBy: "查看完整检测报告").count - 1
               let singleReportLink = screenshot.lastPathComponent != "NetworkDiagnostics.png" || linkCount == 1
-              let isOfficialReport = screenshot.lastPathComponent == "RouteReport.png"
-              let bodyContentGroups = isOfficialReport ? [["BGP", "ARIN"], ["KVM", "Debian"]] : []
+              let isOfficialReport = screenshot.lastPathComponent.hasPrefix("RouteReport")
+              let isPortraitReport = screenshot.lastPathComponent == "RouteReport.png"
+              let bodyContentGroups = isPortraitReport ? [["BGP", "ARIN"], ["KVM", "Debian"]] : []
               let bodyContentMatches = bodyContentGroups.filter { group in group.allSatisfy { text.contains($0) } }
-              let bodyContentReady = !isOfficialReport || !bodyContentMatches.isEmpty
+              let bodyContentReady = !isPortraitReport || !bodyContentMatches.isEmpty
               let forbidden = isOfficialReport ? ["暂无完整检测报告", "官方报告暂时无法打开", "官方报告预览地址无效", "演示数据", "hardware_quality.json"] : []
               let rejected = forbidden.filter { text.contains($0) }
               let ready = missing.isEmpty && singleReportLink && bodyContentReady && rejected.isEmpty
@@ -94,6 +98,7 @@ jobs:
                   print("\(screenshot.lastPathComponent): required content visible on attempt \(attempt)")
                   exit(0)
               }
+              if alreadyCaptured { break }
               print("\(screenshot.lastPathComponent): waiting for \(missing), full report links=\(linkCount), official body ready=\(bodyContentReady), rejected=\(rejected)")
               Thread.sleep(forTimeInterval: 1)
           } while Date() < deadline
@@ -109,10 +114,22 @@ jobs:
           xcrun simctl launch "$DEVICE_ID" com.ggb15075.servermonitor --demo-cn2-evidence
           build/capture-ready "$DEVICE_ID" build/CN2Evidence.png 'CN2证据' '演示' 'AS4134'
           xcrun simctl terminate "$DEVICE_ID" com.ggb15075.servermonitor
+          # The UI test opens the same saved URL in the actual App and rotates the
+          # same WKWebView. Its attachments capture each measured stage.
+          UI_STATUS=0
           SIMCTL_CHILD_NODEQUALITY_REPORT_URL="$NODEQUALITY_REPORT_URL" \
           SIMCTL_CHILD_NODEQUALITY_REPORT_NODE_NAME="$NODEQUALITY_REPORT_NODE_NAME" \
-            xcrun simctl launch "$DEVICE_ID" com.ggb15075.servermonitor --official-report-preview
-          build/capture-ready "$DEVICE_ID" build/RouteReport.png '完整检测报告' 'NodeQuality' '2026-12-08'
+            xcodebuild test -project ServerMonitor.xcodeproj -scheme ServerMonitor -only-testing:ServerMonitorUITests \
+              -destination "platform=iOS Simulator,id=$DEVICE_ID" -derivedDataPath build/simulator \
+              -resultBundlePath build/OfficialReportOrientation.xcresult CODE_SIGNING_ALLOWED=NO || UI_STATUS=$?
+          xcrun xcresulttool export attachments --path build/OfficialReportOrientation.xcresult --output-path build/official-report-attachments || true
+          APP_DATA=$(xcrun simctl get_app_container "$DEVICE_ID" com.ggb15075.servermonitor data)
+          cp "$APP_DATA"/Documents/OfficialReportScale-*.json build/ 2>/dev/null || true
+          if [ "$UI_STATUS" -ne 0 ]; then exit "$UI_STATUS"; fi
+          python3 scripts/verify_official_report_scale.py build/official-report-attachments build
+          SCREENSHOT_ALREADY_CAPTURED=1 build/capture-ready "$DEVICE_ID" build/RouteReport.png '完整检测报告' 'NodeQuality' '2026-12-08'
+          SCREENSHOT_ALREADY_CAPTURED=1 build/capture-ready "$DEVICE_ID" build/RouteReportLandscape.png '完整检测报告'
+          SCREENSHOT_ALREADY_CAPTURED=1 build/capture-ready "$DEVICE_ID" build/RouteReportLandscapeScrolled.png '完整检测报告'
       - name: Build device application
         run: |
           set -euo pipefail
@@ -152,6 +169,9 @@ jobs:
             build/NetworkDiagnostics.png
             build/CN2Evidence.png
             build/RouteReport.png
+            build/RouteReportLandscape.png
+            build/RouteReportLandscapeScrolled.png
+            build/OfficialReportScale*.json
             build/*.ocr.json
           if-no-files-found: error
           retention-days: 30
@@ -162,12 +182,16 @@ jobs:
           path: |
             build/*.png
             build/*.ocr.json
+            build/OfficialReportScale*.json
+            build/official-report-attachments
           if-no-files-found: ignore
           retention-days: 7
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: TestResults
-          path: build/TestResults.xcresult
+          path: |
+            build/TestResults.xcresult
+            build/OfficialReportOrientation.xcresult
           if-no-files-found: ignore
           retention-days: 7
