@@ -2,6 +2,26 @@ import XCTest
 @testable import ServerMonitor
 
 final class DiagnosticParsingTests: XCTestCase {
+    func testOfficialReportPageFitsPortraitAndRestoresNativeLandscapeScale() {
+        XCTAssertEqual(OfficialReportPageScale.factor(contentWidth: 1_000, viewportSize: CGSize(width: 390, height: 844)), 0.39, accuracy: 0.001)
+        XCTAssertEqual(OfficialReportPageScale.factor(contentWidth: 390, viewportSize: CGSize(width: 390, height: 844)), 1)
+        XCTAssertEqual(OfficialReportPageScale.factor(contentWidth: 300, viewportSize: CGSize(width: 390, height: 844)), 1)
+        XCTAssertEqual(OfficialReportPageScale.factor(contentWidth: 1_000, viewportSize: CGSize(width: 844, height: 390)), 1)
+        XCTAssertEqual(OfficialReportPageScale.factor(contentWidth: 0, viewportSize: CGSize(width: 390, height: 844)), 1)
+    }
+
+    func testOfficialReportPageScaleRejectsInvalidMeasurementsAndDoesNotEnlargeSquareViewport() {
+        let portrait = CGSize(width: 390, height: 844)
+        for width in [CGFloat(-1), .nan, .infinity] {
+            XCTAssertEqual(OfficialReportPageScale.factor(contentWidth: width, viewportSize: portrait), 1)
+        }
+        for size in [CGSize.zero, CGSize(width: 390, height: 0),
+                     CGSize(width: CGFloat.nan, height: 844), CGSize(width: 390, height: CGFloat.infinity)] {
+            XCTAssertEqual(OfficialReportPageScale.factor(contentWidth: 1_000, viewportSize: size), 1)
+        }
+        XCTAssertEqual(OfficialReportPageScale.factor(contentWidth: 1_000, viewportSize: CGSize(width: 600, height: 600)), 1)
+    }
+
 #if DEBUG
     func testOfficialReportPreviewRequiresExplicitFlagAndTrustedEnvironmentURL() throws {
         XCTAssertFalse(OfficialReportPreview.isRequested(["ServerMonitor", "--demo-route-report"]))
