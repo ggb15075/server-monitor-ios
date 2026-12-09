@@ -105,7 +105,7 @@ sudo python3 deploy/update-route-web.py --source-dir /path/to/server-monitor-ios
 
 NodeQuality 完整检测使用官方 `https://run.NodeQuality.com` 脚本的四个默认模块，不将其结果转换成自制回程路径。现有 worker 通过 `/poll` 上报固定 `capabilities:["nodequality"]`；旧 worker 的轮询协议继续可用。仅近 15 分钟以现有节点身份声明该能力的节点可领取 `direction:"nodequality"`。手动检测可附带 `include_nodequality:true`，主控按节点能力额外排队。08:00 双向线路日程保持原样，不新增自动全量检测。
 
-状态的 `jobs` 保留原去/回程任务；新增 `nodequality_available`、`full_report_job`、`full_report` 与 `full_reports`。`full_reports` 为可见节点各自最新成功完整报告引用；`full_report` 为当前节点或可见范围最新一份，`full_report_job` 则是最新任务状态，允许新任务进行时继续查看上一份完成报告。每份已完成报告的 `official_report_url` 提供其原始官方地址，严格限定 HTTPS、`nodequality.com` 和 `/r/` 后 32 位字母数字；无效地址不提供入口。网页现有完整报告入口直接跳转该地址，App 在内置网页中直接显示同一官方原始报告。官方链接不依赖本地 24 小时链接有效期；撤销报告后不再提供入口。展示原始网页时保留官网 JavaScript、样式和资源，不注入面板令牌。
+状态的 `jobs` 保留原去/回程任务；新增 `nodequality_available`、`full_report_job`、`full_report` 与 `full_reports`。`full_reports` 为可见节点各自最新成功完整报告引用；`full_report` 为当前节点或可见范围最新一份，`full_report_job` 则是最新任务状态，允许新任务进行时继续查看上一份完成报告。每份已完成报告的 `official_report_url` 提供其原始官方地址，严格限定 HTTPS、`nodequality.com` 和 `/r/` 后 32 位字母数字；无效地址不提供入口。网页现有完整报告入口直接跳转该地址，App 在内置网页中直接显示同一官方原始报告。App 竖屏先按报告完整宽度布局，再缩放原生网页视图以适配屏幕；横屏恢复原始比例并支持横向浏览。为避免桌面容器裁切，仅调整报告滚动容器的展示宽度，保留官网正文和交互。官方链接不依赖本地 24 小时链接有效期；撤销报告后不再提供入口。展示原始网页时保留官网 JavaScript、样式和资源，不注入面板令牌。
 
 节点仅向 POST `/api/yunshao/routes/nodequality/report` 上传 `{token,job_id,report}`。JSON响应仍为 `{status:"success",report:{schema:1,kind:"nodequality",job,node,report}}`，最内层 `report` 完整保存官方四个原JSON、原log、脚本/ZIP SHA、实际上传响应与官方链接，以及所有未知字段。`module_status` 只说明文件可用、缺失或无效，不代替模块原始检测结论。完整报告不会写入或覆盖现有 `public_remark` 线路摘要。旧本地 NodeQuality HTML 地址经鉴权、节点可见性、撤销与有效期校验后以 302 跳到官方原始报告；`/data` 继续供归档兼容，网页和 App 展示均直接使用官方网页。
 
