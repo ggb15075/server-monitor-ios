@@ -21,7 +21,8 @@ struct NodeDetailView: View {
                     if let error = store.errorMessage {
                         MessageBanner(text: "\(error) 当前显示上次成功获取的数据。", color: .red)
                     }
-                    ServerCard(node: node)
+                    ServerCard(node: node, tcpReport: store.tcpReports[node.id],
+                               tcpSummaryStale: store.tcpSummaryStale)
                     NodeNetworkView(node: node)
                     historySection
                     if !node.pings.isEmpty { networkSection(node) }

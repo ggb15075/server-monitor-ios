@@ -7,6 +7,29 @@ final class TCPQualityTests: XCTestCase {
         try KomariClient.decodeDiagnostic(RouteStatusResponse.self, data: Data(raw.utf8))
     }
 
+    func testDashboardRouteBadgesUseReturnLabelsOnlyAndRetainForwardEvidence() throws {
+        let date = try XCTUnwrap(KomariDate.parse("2026-12-13T12:00:00Z"))
+        let points = ["163", "Hidden", "163", "4837", "CMI", "unknown", "failed"].enumerated().map { i, name in
+            TCPQualityPoint(province: String(i), carrier: "电信", status: "ok", route: name, lossPct: 0, rttMs: 10)
+        }
+        let tcp = TCPQualityReport(checkedAt: "2026-12-13T12:00:00Z", rows: points)
+        let live = DashboardRouteSummary(report: nil, tcp: tcp, refreshFailed: false, now: date)
+        XCTAssertEqual(live.returnTitle, "回程 163 / 4837 / CMI · IPv4 三网")
+        XCTAssertNil(live.forwardTitle)
+        let old = RouteMeasurement(checkedAt: date.addingTimeInterval(-200000), direction: "去程", ipVersion: "IPv4", paths: [
+            RoutePath(carrier: "电信", label: "", evidence: ["AS4134"], target: "192.0.2.1", reachedTarget: true)
+        ])
+        let legacy = RouteReport(forward: old, returnRoute: old)
+        let cached = DashboardRouteSummary(report: legacy, tcp: tcp, refreshFailed: true, now: date)
+        XCTAssertEqual(cached.forwardTitle, "去程 163 · 过期")
+        XCTAssertEqual(cached.returnTitle, "回程 163 / 4837 / CMI · IPv4 三网 · 旧值")
+        let hidden = TCPQualityReport(checkedAt: tcp.checkedAt, rows: [points[1]])
+        XCTAssertEqual(DashboardRouteSummary(report: legacy, tcp: hidden, refreshFailed: false, now: date).returnTitle,
+                       "回程 163 · 过期")
+        XCTAssertEqual(DashboardRouteSummary(report: nil, tcp: hidden, refreshFailed: false).returnTitle, "回程未识别")
+        XCTAssertNil(DashboardRouteSummary(report: nil, tcp: nil, refreshFailed: false).returnTitle)
+    }
+
     func testOldSingleNodeStatusPreservesReportEvenWithoutTCPFields() throws {
         let result = try status(#"{"status":"success","can_run":false,"nodequality_available":true,"jobs":[],"full_report":{"id":"saved","direction":"nodequality","status":"succeeded","uuid":"node-1","official_report_url":"https://nodequality.com/r/0123456789abcdefghijklmnopqrstuv"}}"#)
         XCTAssertNil(result.tcpqualityAvailable)

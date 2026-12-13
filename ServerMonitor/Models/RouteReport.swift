@@ -54,6 +54,47 @@ struct RouteMeasurement: Equatable {
     }
 }
 
+/// TcpQuality measures IPv4 return paths only. Never use it as forward evidence.
+struct DashboardRouteSummary {
+    let returnTitle: String?
+    let forwardTitle: String?
+    let returnWarning: Bool
+    let forwardStale: Bool
+
+    init(report: RouteReport?, tcp: TCPQualityReport?, refreshFailed: Bool, now: Date = Date()) {
+        let legacy = report?.returnRoute
+        let forward = report?.forward
+        let staleForward = forward?.isStale(at: now) == true
+        forwardStale = staleForward
+        forwardTitle = forward.map { "去程 \($0.dashboardSummary)\(staleForward ? " · 过期" : "")" }
+
+        var seen = Set<String>()
+        let labels = (tcp?.rows ?? []).compactMap { point -> String? in
+            guard point.status == "ok", let raw = point.route else { return nil }
+            let label = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !["", "-", "hidden", "failed", "unknown", "未识别"].contains(label.lowercased()),
+                  seen.insert(label.uppercased()).inserted else { return nil }
+            return String(label.prefix(48))
+        }
+        let tcpDate = KomariDate.parse(tcp?.checkedAt)
+        let preferTCP = legacy == nil || legacy?.dashboardSummary == "待确认" ||
+            (tcpDate ?? .distantPast) >= (legacy?.checkedAt ?? .distantPast)
+        if let tcp, !labels.isEmpty, preferTCP {
+            let stale = tcp.isStale(at: now)
+            let suffix = stale ? " · 过期" : (refreshFailed ? " · 旧值" : "")
+            returnTitle = "回程 " + labels.joined(separator: " / ") + " · IPv4 三网" + suffix
+            returnWarning = true
+        } else if let legacy {
+            let stale = legacy.isStale(at: now)
+            returnTitle = "回程 \(legacy.dashboardSummary)\(stale ? " · 过期" : "")"
+            returnWarning = stale || legacy.hasAnnotatedCN2 || legacy.hasInferredCN2
+        } else {
+            returnTitle = tcp?.rows.isEmpty == false ? "回程未识别" : nil
+            returnWarning = true
+        }
+    }
+}
+
 enum RouteReportParser {
     static let openingMarker = "[yunshao-route-v1]"
     static let closingMarker = "[/yunshao-route-v1]"

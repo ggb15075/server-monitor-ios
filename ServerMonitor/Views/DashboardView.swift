@@ -51,7 +51,8 @@ struct DashboardView: View {
                                         NavigationLink {
                                             NodeDetailView(nodeID: node.id)
                                         } label: {
-                                            ServerCard(node: node)
+                                            ServerCard(node: node, tcpReport: store.tcpReports[node.id],
+                                                       tcpSummaryStale: store.tcpSummaryStale)
                                         }
                                         if let report = store.tcpReports[node.id], !report.rows.isEmpty {
                                             NavigationLink {

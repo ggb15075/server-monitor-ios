@@ -221,8 +221,31 @@ struct MessageBanner: View {
     }
 }
 
+private struct DashboardRouteBadges: View {
+    let report: RouteReport?
+    let tcp: TCPQualityReport?
+    let refreshFailed: Bool
+
+    var body: some View {
+        let badges = DashboardRouteSummary(report: report, tcp: tcp, refreshFailed: refreshFailed)
+        if let inbound = badges.returnTitle {
+            Pill(title: inbound, color: badges.returnWarning ? MonitorStyle.orange : MonitorStyle.mint)
+                .accessibilityIdentifier("dashboard-return-route")
+        }
+        if let outbound = badges.forwardTitle {
+            Pill(title: outbound, color: badges.forwardStale ? MonitorStyle.orange : MonitorStyle.blue)
+                .accessibilityIdentifier("dashboard-forward-route")
+        }
+        if badges.returnTitle == nil && badges.forwardTitle == nil {
+            Pill(title: "线路未检测")
+        }
+    }
+}
+
 struct ServerCard: View {
     let node: ServerNode
+    let tcpReport: TCPQualityReport?
+    let tcpSummaryStale: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 13) {
@@ -238,6 +261,7 @@ struct ServerCard: View {
                     if !node.os.isEmpty { Pill(title: node.os, color: .secondary) }
                     if node.ipv4 != nil { Pill(title: "IPv4", color: MonitorStyle.mint) }
                     if node.ipv6 != nil { Pill(title: "IPv6", color: MonitorStyle.mint) }
+                    DashboardRouteBadges(report: node.routeReport, tcp: tcpReport, refreshFailed: tcpSummaryStale)
                     ForEach(Array(node.tags.enumerated()), id: \.offset) { _, tag in
                         Pill(title: tag, color: MonitorStyle.violet)
                     }
