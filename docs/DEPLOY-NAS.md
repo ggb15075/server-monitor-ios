@@ -107,12 +107,12 @@ VPS 必须能主动连接面板；手机在外面也需要一条访问 NAS 的�
 
 ## 3. 新增 VPS 并一键接入
 
-新 VPS 可用固定版本的链接式安装命令注册为新节点，并安装 Komari Agent 和每日 VPS 回程线路检测。它适用于 Linux amd64 / arm64、使用 systemd 的主机，需要 root 权限和已安装的 `curl`，或受支持的 apt / dnf / yum 包管理器。
+使用已核验的 1.6.0 源码包，在源码根目录运行下列命令。安装器适用于使用 systemd 的 Linux amd64 / arm64 主机，需要 root 权限，安装 Komari Agent 和质量采集服务。若已有旧版云哨环境，请先阅读[升级说明](ROUTES.md#升级已有环境)。
 
 先在 Komari 管理后台设置中启用并复制**自动发现密钥**。这是用于创建新节点的专用密钥，不是管理员 API Key，也不能读取现有监控数据；它可以重复创建节点，因此应像其他管理凭据一样保密。执行下面命令时，替换面板地址和密钥：
 
 ```sh
-bash <(curl -fsSL https://raw.githubusercontent.com/ggb15075/server-monitor-ios/agent-v1.1.0/deploy/install.sh) \
+bash deploy/install.sh \
   --endpoint https://monitor.example.com \
   --auto-discovery 'YOUR_AUTO_DISCOVERY_KEY' \
   --name 'server-name'
@@ -120,13 +120,13 @@ bash <(curl -fsSL https://raw.githubusercontent.com/ggb15075/server-monitor-ios/
 
 `--name` 可省略，默认使用主机名；Komari 会在自动发现节点名称前加 `Auto-`。用 root SSH 登录后直接运行命令。面板地址必须从这台 VPS 实际可达；公网 NAS 地址使用有效 HTTPS 和可信证书。若你的 VPS 不能访问 NAS 的 IPv6 / 代理 / VPN 入口，请先打通路径，再安装。
 
-安装成功后，Komari 自动创建该 VPS 的节点凭据，Agent 首次上报后节点会出现在面板，云哨刷新即可读取。VPS 无需开放入站服务端口；Agent 主动连接面板。要让三网延迟任务也自动绑定新节点，请在面板将相应的 ICMP Ping 任务设为默认启用，并允许 VPS 发出 ICMP。线路检测首次异步运行，以后每天北京时间 04:30 至 04:45 之间自动更新。
+安装成功后，Agent 主动连接面板。首次上报后即可在云哨看到节点。若要自动绑定实时延迟任务，请在面板将相应的 ICMP Ping 任务设为默认启用，并允许 VPS 发出 ICMP。完整报告、三网质量和 IP 质量由[云哨主控](ROUTES.md)另行调度。
 
 同一台 VPS 对相同面板地址重复运行会复用本机保存的节点 Token，不会再创建节点或覆盖节点套餐、到期时间和其他元数据。已有节点若要在新主机上使用，可用该节点自己的 Agent Token 运行 `--token 'THIS_NODE_TOKEN'`；这不会调用管理员 API Key。注册请求若遇到连接中断而未确认结果，先检查面板是否已有新节点，不要连续重试，以免重复创建。
 
-使用已有节点 Token 且本机尚无备注前缀文件时，安装器会先运行指标采集、暂停线路上报，以保护该节点已有的公开备注。将要保留的公开备注保存到 `/opt/yunshao-route/remark-prefix.txt` 后，再运行相同安装命令启用线路检测；没有其他备注时，可创建空文件。
+使用已有节点 Token 时无需创建备注前缀文件。质量报告保存在主控数据库，已有公开备注保持原样。
 
-链接式命令会把注册密钥短暂传给本机 shell 和安装进程；命令也可能被 shell 历史记录。不要在多人共享或不可信的终端执行，也不要把含真实密钥的命令贴到聊天或公开记录。安装器仅将新生成的该节点 Token 保存在 root 可读的 `/opt/yunshao-agent/config.json`，不会把自动发现密钥或管理员 API Key 写入 VPS。
+注册密钥可能留在 shell 历史记录中。请在可信终端执行并保护本机历史记录，避免将含真实密钥的命令贴到公开记录。节点只保存自身的凭据。
 
 ### 已有 Agent 的手动配置
 

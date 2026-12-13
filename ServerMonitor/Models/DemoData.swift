@@ -2,39 +2,19 @@ import Foundation
 
 /// Used only after the user explicitly selects 演示模式. Never used as a network fallback.
 enum DemoData {
-    /// CI preview for the two independent evidence types; never used for live nodes.
-    static var cn2EvidenceMeasurement: RouteMeasurement? {
-        let time = ISO8601DateFormatter().string(from: Date())
-        let hops: [[String: Any]] = [
-            ["ttl": 6, "ip": "59.43.182.85", "organization": "中国电信/CN2", "success": true, "rtt_ms": 128.2],
-            ["ttl": 7, "ip": "202.97.1.1", "asn": "AS4134", "organization": "中国电信", "success": true, "rtt_ms": 132.1]
-        ]
-        let path: [String: Any] = [
-            "carrier": "电信（示例）", "target": "sh-ct-v4.ip.zstaticcdn.com", "target_city": "上海",
-            "target_hostname": "sh-ct-v4.ip.zstaticcdn.com", "reached_target": false,
-            "source": "VPS 本机 · 演示数据", "hops": hops
-        ]
-        let payload: [String: Any] = [
-            "schema": 1, "checked_at": time, "direction": "VPS → 中国大陆（回程）· 演示示例",
-            "ip_version": "IPv4", "probe_mode": "detailed", "protocol": "TCP", "queries": 8, "packet_size": 1400,
-            "paths": [path]
-        ]
-        guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return nil }
-        let block = RouteReportParser.openingMarker + String(decoding: data, as: UTF8.self) + RouteReportParser.closingMarker
-        return RouteReportParser.parse(block)?.returnRoute
-    }
-
     static func routeStatus(nodeID: String) throws -> RouteStatusResponse {
         let time = ISO8601DateFormatter().string(from: Date())
-        let jobs: [[String: Any]] = ["forward", "return"].map { direction in
-            ["id": "demo-\(direction)", "uuid": nodeID, "direction": direction, "status": "succeeded",
-             "trigger": "manual", "created_at": time, "finished_at": time]
-        }
         let full = fullReportReference(nodeID: nodeID, time: time)
-        let payload: [String: Any] = ["status": "success", "can_run": false, "jobs": jobs,
+        let payload: [String: Any] = ["status": "success", "can_run": false, "jobs": [[String: Any]](),
             "nodequality_available": true, "full_report": full, "full_report_job": full,
             "worker_last_seen": time, "schedule": ["timezone": "Asia/Shanghai", "daily_at": "08:00", "enabled": true]]
-        return try KomariClient.decodeDiagnostic(RouteStatusResponse.self, data: JSONSerialization.data(withJSONObject: payload))
+        var response = try KomariClient.decodeDiagnostic(RouteStatusResponse.self, data: JSONSerialization.data(withJSONObject: payload))
+        if nodeID == "demo-los-angeles" {
+            response.tcpqualityReports = [nodeID: tcpQuality]
+            response.tcpqualityAvailable = [nodeID]
+            response.tcpqualitySchedule = TCPQualitySchedule(dailyAt: ["09:00", "21:00"], enabled: true)
+        }
+        return response
     }
 
     private static func fullReportReference(nodeID: String, time: String) -> [String: Any] {
@@ -45,7 +25,7 @@ enum DemoData {
          "report_expires_at": ISO8601DateFormatter().string(from: Date().addingTimeInterval(86400))]
     }
 
-    static func routeReportJob(direction: String = "nodequality") -> RouteJob {
+    static func routeReportJob() -> RouteJob {
         // Retain the preview entry point; a complete report is never a return-route job.
         if let status = try? routeStatus(nodeID: "demo-los-angeles"), let job = status.fullReport { return job }
         return RouteJob(id: "demo-nodequality", uuid: "demo-los-angeles", direction: "nodequality", status: "failed")
@@ -82,21 +62,7 @@ enum DemoData {
                        ipv4: "192.0.2.1", ipv6: "2001:db8::1", price: 39, currency: "$", billingCycleDays: 365,
                        expiresAt: now.addingTimeInterval(352 * 86400), trafficLimitBytes: 400_000_000_000,
                        trafficLimitType: "sum", trafficUsedBytes: 2_797_000_000,
-                       pings: [ping(id: "ct", name: "电信", base: 159, loss: 0), ping(id: "cu", name: "联通", base: 140, loss: 1.7), ping(id: "cm", name: "移动", base: 137, loss: 0)],
-                       routeReport: RouteReport(
-                           forward: RouteMeasurement(checkedAt: now, direction: "国内测点 → VPS · 示例", ipVersion: "IPv4", paths: [
-                               RoutePath(carrier: "国内面板（示例）", label: "", evidence: ["AS4134", "AS4809"],
-                                         target: "192.0.2.1", reachedTarget: true, source: "国内面板服务器 · 演示数据", hops: [
-                                            RouteHop(ttl: 1, ip: "192.0.2.10", asn: "AS4134", organization: "演示电信测点", location: "中国 · 示例", success: true, rttMilliseconds: 2.1),
-                                            RouteHop(ttl: 2, ip: "192.0.2.11", asn: "AS4809", organization: "演示 CN2 网络", location: "示例节点", success: true, rttMilliseconds: 136.8),
-                                            RouteHop(ttl: 3, ip: "192.0.2.1", asn: nil, organization: nil, location: "美国 · 示例", success: true, rttMilliseconds: 159.2)
-                                         ])
-                           ]),
-                           returnRoute: RouteMeasurement(checkedAt: now, direction: "VPS → 中国大陆（回程）· 示例", ipVersion: "IPv4", paths: [
-                               cn2EvidenceMeasurement?.paths.first ?? RoutePath(carrier: "电信（示例）", label: "", evidence: [], target: "192.0.2.10", reachedTarget: false),
-                               RoutePath(carrier: "联通（示例）", label: "", evidence: ["AS10099", "AS9929", "AS4837"], target: "198.51.100.10", reachedTarget: true),
-                               RoutePath(carrier: "移动（示例）", label: "", evidence: ["AS58807"], target: "203.0.113.10", reachedTarget: true)
-                           ]))),
+                       pings: [ping(id: "ct", name: "电信", base: 159, loss: 0), ping(id: "cu", name: "联通", base: 140, loss: 1.7), ping(id: "cm", name: "移动", base: 137, loss: 0)]),
             ServerNode(id: "demo-tokyo", name: "Tokyo · Edge 01", region: "JP", os: "Ubuntu 24.04", cpuName: "AMD EPYC",
                        tags: ["东京", "1 Gbps"], cpuCores: 4, isOnline: true, lastSeen: now,
                        cpuPercent: 18.4, memoryPercent: 42, diskPercent: 28, load1: 0.31,

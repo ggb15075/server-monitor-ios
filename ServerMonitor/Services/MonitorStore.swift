@@ -10,6 +10,8 @@ final class MonitorStore: ObservableObject {
     @Published private(set) var warningMessage: String?
     @Published private(set) var lastUpdated: Date?
     @Published private(set) var isDemo = false
+    @Published private(set) var tcpReports: [String: TCPQualityReport] = [:]
+    @Published private(set) var tcpSummaryStale = false
 
     private let defaults: UserDefaults
     private let configKey = "monitor.panel.v1"
@@ -77,6 +79,8 @@ final class MonitorStore: ObservableObject {
             client = candidate
             config = normalized
             isDemo = false
+            tcpReports = [:]
+            tcpSummaryStale = false
             nodes = snapshot.nodes
             warningMessage = snapshot.pingWarning
             errorMessage = nil
@@ -124,12 +128,46 @@ final class MonitorStore: ObservableObject {
         return try await client.history(nodeID: nodeID)
     }
 
+    // Read all visible reports once per dashboard update, independently of live metrics.
+    func refreshTCPSummaries() async {
+        guard !isDemo, let client, !Task.isCancelled else { return }
+        let requestGeneration = generation
+        do {
+            let status = try await client.routeStatus()
+            guard generation == requestGeneration, !Task.isCancelled else { return }
+            tcpReports = status.tcpqualityReports ?? [:]
+            tcpSummaryStale = false
+        } catch {
+            guard generation == requestGeneration, !Task.isCancelled else { return }
+            if case MonitorError.unauthorized = error { tcpReports = [:] }
+            tcpSummaryStale = true
+        }
+    }
+
+    func runTCPQuality(nodeID: String) async throws -> RouteRunResponse {
+        guard !isDemo, let client else { throw MonitorError.invalidResponse }
+        let requestGeneration = generation
+        let result = try await client.runTCPQuality(nodeID: nodeID)
+        guard generation == requestGeneration else { throw CancellationError() }
+        return result
+    }
+
     func fetchRouteStatus(nodeID: String) async throws -> RouteStatusResponse {
         if isDemo { return try DemoData.routeStatus(nodeID: nodeID) }
         guard !isDemo, let client else { throw MonitorError.invalidResponse }
         let requestGeneration = generation
-        let result = try await client.routeStatus(nodeID: nodeID)
-        guard requestGeneration == generation else { throw CancellationError() }
+        let result: RouteStatusResponse
+        do {
+            result = try await client.routeStatus(nodeID: nodeID)
+        } catch {
+            guard requestGeneration == generation, !Task.isCancelled else { throw CancellationError() }
+            if case MonitorError.unauthorized = error { tcpReports[nodeID] = nil }
+            throw error
+        }
+        guard requestGeneration == generation, !Task.isCancelled else { throw CancellationError() }
+        if tcpReports[nodeID] != result.tcpqualityReports?[nodeID] {
+            tcpReports[nodeID] = result.tcpqualityReports?[nodeID]
+        }
         return result
     }
 
@@ -142,10 +180,10 @@ final class MonitorStore: ObservableObject {
         return result
     }
 
-    func runRoutes(nodeID: String, includeNodeQuality: Bool = false) async throws -> RouteRunResponse {
+    func runNodeQuality(nodeID: String) async throws -> RouteRunResponse {
         guard !isDemo, let client else { throw MonitorError.invalidResponse }
         let requestGeneration = generation
-        let result = try await client.runRoutes(nodeID: nodeID, includeNodeQuality: includeNodeQuality)
+        let result = try await client.runNodeQuality(nodeID: nodeID)
         guard requestGeneration == generation else { throw CancellationError() }
         return result
     }
@@ -169,6 +207,8 @@ final class MonitorStore: ObservableObject {
         stopCurrentRequests()
         isDemo = true
         nodes = DemoData.nodes
+        tcpSummaryStale = false
+        tcpReports = ["demo-los-angeles": DemoData.tcpQuality]
         errorMessage = nil
         warningMessage = nil
         lastUpdated = Date()
@@ -182,6 +222,8 @@ final class MonitorStore: ObservableObject {
         if let oldClient = oldClient { Task { await oldClient.cancel() } }
         config = PanelConfig()
         nodes = []
+        tcpReports = [:]
+        tcpSummaryStale = false
         isDemo = false
         errorMessage = nil
         warningMessage = nil

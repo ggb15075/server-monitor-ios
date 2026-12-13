@@ -2,8 +2,12 @@
 # Both endpoints stay on the same HTTPS origin as the existing Agent endpoint.
 @yunshao_routes path /api/yunshao/routes /api/yunshao/routes/*
 handle @yunshao_routes {
-    request_body {
+    @yunshao_small_requests not path /api/yunshao/routes/nodequality/report
+    request_body @yunshao_small_requests {
         max_size 2MB
+    }
+    request_body /api/yunshao/routes/nodequality/report {
+        max_size 33554432
     }
     reverse_proxy 127.0.0.1:25776
 }

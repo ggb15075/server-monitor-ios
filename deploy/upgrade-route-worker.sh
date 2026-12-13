@@ -8,15 +8,11 @@ TASK_SOURCE=''
 TASK_STAGE=''
 TASK_BASE_URL=''
 TASK_SOURCE_CHECK_ONLY=0
-TASK_ROUTES_SHA256='daf8049074f7b9d5e97c2026168e0c1bfad18f89a23efc12593dea9458dd9d9d'
-TASK_WORKER_SHA256='2af0bf2b215cfe42a575685ae16f5743686f8c022f24aca4e681f6e2f1bba6ed'
-TASK_ENROLL_SHA256='fa0eb5e594e8534820d2d27aba48e4695926f6bf74823eac4c38b6ac51af62cc'
+TASK_WORKER_SHA256='9148a87d455e08a95c120907210684506834e18835b919c8375e003c32348194'
+TASK_ENROLL_SHA256='d7de9bb20acdbc8b6ae3dd74dcaa4e50981cb7c44af8088dd96b6f82049e646f'
 TASK_NATIVE_SHA256='7507103892d494321ff5148312395050a3ab3eb3441acee453e3cf347c60043b'
 TASK_NODEQUALITY_SHA256='edc9f74576a365499133863c022d41b3ae9f277846a0866951c7788758871f86'
-TASK_ADAPTER_SHA256='2d1bd18d348dc5ac3233973cb700a9bc2380fdd84cc06e509948295b0715f4ef'
-TASK_VENDOR_SHA256='5a328631d2b979f4168421140e09630bf92a89f3412021eeee9d5cd1519a3c65'
-TASK_LICENSE_SHA256='8486a10c4393cee1c25392769ddd3b2d6c242d6ec7928e1414efff7dfb2f07ef'
-TASK_UPSTREAM_SHA256='4862110feea6515a4e3516573143e9c0b1cb5d0759adcf9b41600edd517a41a8'
+TASK_TCPQUALITY_SHA256='0d98ae2b9671b527b1d04ac1ca552984ec9d35ad9adc242c835b4ec1c8a9cf30'
 TASK_ROOT=/opt/yunshao-route
 TASK_CONFIG=/opt/yunshao-agent/config.json
 
@@ -24,11 +20,11 @@ task_usage() {
   cat <<'USAGE'
 YunShao route worker upgrade for an already enrolled Linux node, run as root.
   sh upgrade-route-worker.sh
-  sh upgrade-route-worker.sh --base-url https://monitor.example/yunshao-routes/worker-v154
+  sh upgrade-route-worker.sh --base-url https://monitor.example/yunshao-routes/worker-v160
   sh upgrade-route-worker.sh --source-dir /path/to/server-monitor-ios [--source-check-only]
 
-The HTTPS base URL must contain the versioned Python helpers and vendor/netquality assets.
-By default it uses this node's saved panel endpoint and worker-v154 assets.
+The HTTPS base URL must contain the versioned Python helpers.
+By default it uses this node's saved panel endpoint and worker-v160 assets.
 Downloaded helpers must match the fixed SHA-256 hashes in this upgrade script.
 --source-dir uses an operator-verified local repository without downloading.
 No registration key, node token or administrator credential is accepted.
@@ -50,7 +46,6 @@ command -v python3 >/dev/null
 command -v curl >/dev/null
 command -v systemctl >/dev/null
 test -r "$TASK_CONFIG" || { echo 'An existing YunShao Agent config is required; no registration was attempted.' >&2; exit 1; }
-test -x "$TASK_ROOT/nexttrace" || { echo 'An existing NextTrace installation is required.' >&2; exit 1; }
 
 if [ -n "$TASK_SOURCE" ]; then
   TASK_SOURCE=$(CDPATH= cd -- "$TASK_SOURCE" && pwd)
@@ -62,8 +57,8 @@ from urllib.parse import urlsplit
 value=json.load(open(sys.argv[1],encoding='utf-8')).get('endpoint','')
 parts=urlsplit(value)
 if parts.scheme!='https' or not parts.hostname or parts.username or parts.password or parts.query or parts.fragment:
-    raise SystemExit('Use --base-url with the current panel HTTPS worker-v154 assets.')
-print(parts.scheme+'://'+parts.netloc+'/yunshao-routes/worker-v154')
+    raise SystemExit('Use --base-url with the current panel HTTPS worker-v160 assets.')
+print(parts.scheme+'://'+parts.netloc+'/yunshao-routes/worker-v160')
 PY
 )
   fi
@@ -85,23 +80,19 @@ PY
 )
   TASK_STAGE=$(mktemp -d /tmp/yunshao-route-upgrade.XXXXXX)
   trap 'if [ -n "$TASK_STAGE" ]; then rm -rf -- "$TASK_STAGE"; fi' EXIT HUP INT TERM
-  mkdir -m 700 -p "$TASK_STAGE/scripts/vendor/netquality"
+  mkdir -m 700 -p "$TASK_STAGE/scripts"
   TASK_SOURCE=$TASK_STAGE
   command -v sha256sum >/dev/null
-  for TASK_HELPER in detect_routes.py route_worker.py enroll_agent.py collect_ip_quality.py nodequality_report.py netquality_route.py vendor/netquality/nexttrace_route.sh vendor/netquality/LICENSE vendor/netquality/UPSTREAM.json; do
-    curl --fail --location --silent --show-error --connect-timeout 15 --max-time 60 \
+  for TASK_HELPER in enroll_agent.py route_worker.py collect_ip_quality.py nodequality_report.py tcpquality_report.py; do
+    curl --disable --globoff --fail --location --silent --show-error --connect-timeout 15 --max-time 60 \
       --proto '=https' --proto-redir '=https' \
       "$TASK_BASE_URL/$TASK_HELPER" --output "$TASK_SOURCE/scripts/$TASK_HELPER"
   done
-  printf '%s  %s\n' "$TASK_ROUTES_SHA256" "$TASK_SOURCE/scripts/detect_routes.py" | sha256sum --check
   printf '%s  %s\n' "$TASK_WORKER_SHA256" "$TASK_SOURCE/scripts/route_worker.py" | sha256sum --check
   printf '%s  %s\n' "$TASK_ENROLL_SHA256" "$TASK_SOURCE/scripts/enroll_agent.py" | sha256sum --check
   printf '%s  %s\n' "$TASK_NATIVE_SHA256" "$TASK_SOURCE/scripts/collect_ip_quality.py" | sha256sum --check
   printf '%s  %s\n' "$TASK_NODEQUALITY_SHA256" "$TASK_SOURCE/scripts/nodequality_report.py" | sha256sum --check
-  printf '%s  %s\n' "$TASK_ADAPTER_SHA256" "$TASK_SOURCE/scripts/netquality_route.py" | sha256sum --check
-  printf '%s  %s\n' "$TASK_VENDOR_SHA256" "$TASK_SOURCE/scripts/vendor/netquality/nexttrace_route.sh" | sha256sum --check
-  printf '%s  %s\n' "$TASK_LICENSE_SHA256" "$TASK_SOURCE/scripts/vendor/netquality/LICENSE" | sha256sum --check
-  printf '%s  %s\n' "$TASK_UPSTREAM_SHA256" "$TASK_SOURCE/scripts/vendor/netquality/UPSTREAM.json" | sha256sum --check
+  printf '%s  %s\n' "$TASK_TCPQUALITY_SHA256" "$TASK_SOURCE/scripts/tcpquality_report.py" | sha256sum --check
 fi
 
 # Complete validation and backup before changing code or service state. Keeping
@@ -111,7 +102,6 @@ python3 - "$TASK_SOURCE" "$TASK_SOURCE_CHECK_ONLY" <<'PY'
 import ast
 from datetime import datetime, timezone
 import json
-import hashlib
 import os
 from pathlib import Path
 import stat
@@ -137,11 +127,9 @@ def replace(path, content, mode):
 def upgrade(source, root=Path('/opt/yunshao-route'), unit_root=Path('/etc/systemd/system'),
             config=Path('/opt/yunshao-agent/config.json'), runner=subprocess.run, source_check_only=False):
     source = Path(source)
-    helpers = ('detect_routes.py', 'route_worker.py', 'collect_ip_quality.py', 'nodequality_report.py',
-               'netquality_route.py', 'vendor/netquality/nexttrace_route.sh',
-               'vendor/netquality/LICENSE', 'vendor/netquality/UPSTREAM.json')
+    helpers = ('route_worker.py', 'collect_ip_quality.py', 'nodequality_report.py', 'tcpquality_report.py')
     units = ('yunshao-route-worker.service', 'yunshao-route.service', 'yunshao-route.timer')
-    for path in (root, root / 'state', root / 'vendor', root / 'vendor/netquality', config.parent, unit_root):
+    for path in (root, root / 'state', config.parent, unit_root):
         if path.is_symlink() or (path.exists() and not path.is_dir()):
             raise ValueError('Unexpected route upgrade directory; no services were changed.')
     for path in (config, root / 'nexttrace', *(root / name for name in helpers)):
@@ -165,13 +153,6 @@ def upgrade(source, root=Path('/opt/yunshao-route'), unit_root=Path('/etc/system
         if name.endswith('.py'):
             compile(content, name, 'exec')
         contents[name] = content
-    try:
-        provenance = json.loads(contents['vendor/netquality/UPSTREAM.json'])
-        for name, key in (('nexttrace_route.sh', 'vendored_file_sha256'), ('LICENSE', 'license_sha256')):
-            if hashlib.sha256(contents['vendor/netquality/' + name]).hexdigest() != provenance[key]:
-                raise ValueError('changed vendor')
-    except (ValueError, KeyError, TypeError):
-        raise ValueError('The pinned NetQuality source bundle is invalid.') from None
     tree = ast.parse(contents['enroll_agent.py'])
     unit = next((ast.literal_eval(node.value) for node in tree.body
                  if isinstance(node, ast.Assign)
@@ -199,16 +180,16 @@ def upgrade(source, root=Path('/opt/yunshao-route'), unit_root=Path('/etc/system
 
     previous = {name: service_state(name) for name in units}
     desired = (previous[units[0]]['enabled'] == 'enabled' and previous[units[0]]['active']
-               and not previous[units[1]]['active'] and not previous[units[2]]['active']
-               and previous[units[2]]['enabled'] not in ('enabled', 'enabled-runtime'))
+               and all(not (unit_root / name).exists() for name in units[1:]))
     if desired and all(path.is_file() and path.read_bytes() == content
                        and stat.S_IMODE(path.stat().st_mode) == mode
                        for path, (content, mode) in writes.items()):
         return None
 
+    root.mkdir(mode=0o700, exist_ok=True)
     backup = root / ('upgrade-backup-' + datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ'))
     backup.mkdir(mode=0o700)
-    # Record all related units, even though only the worker unit is replaced.
+    # Save old service and timer files as well as the replacement worker.
     paths = [*(root / name for name in helpers), *(unit_root / name for name in units)]
     snapshots = {}
     for path in paths:
@@ -236,24 +217,31 @@ def upgrade(source, root=Path('/opt/yunshao-route'), unit_root=Path('/etc/system
             systemctl('mask', *(['--runtime'] if target == 'masked-runtime' else []), name)
 
     try:
-        if previous[units[2]]['enabled'] in ('enabled', 'enabled-runtime'):
-            systemctl('disable', '--now', units[2])
-        elif previous[units[2]]['active']:
-            systemctl('stop', units[2])
-        for name in units[:2]:
-            if previous[name]['active']:
+        def retire(name):
+            if not snapshots[unit_root / name]['exists']:
+                return
+            if previous[name]['enabled'] in ('enabled', 'enabled-runtime'):
+                runtime = ['--runtime'] if previous[name]['enabled'] == 'enabled-runtime' else []
+                systemctl('disable', *runtime, '--now', name)
+            elif previous[name]['active']:
                 systemctl('stop', name)
-        state = root / 'state'
-        if not state.exists():
-            state.mkdir(mode=0o700)
-        for directory in (root / 'vendor', root / 'vendor/netquality'):
-            directory.mkdir(exist_ok=True, mode=0o700)
+            (unit_root / name).unlink()
+
+        # Block fresh legacy tasks first. Defer stopping the old oneshot
+        # until the replacement worker has passed its health check.
+        retire(units[2])
+        if previous[units[0]]['active']:
+            systemctl('stop', units[0])
+        (root / 'state').mkdir(mode=0o700, exist_ok=True)
         for path, (content, mode) in writes.items():
             replace(path, content, mode)
         systemctl('daemon-reload')
         systemctl('enable', units[0])
         systemctl('start', units[0])
         systemctl('is-active', '--quiet', units[0])
+        if snapshots[unit_root / units[1]]['exists']:
+            retire(units[1])
+            systemctl('daemon-reload')
         record['status'] = 'completed'
         replace(backup / 'upgrade-state.json', json.dumps(record, indent=2).encode('utf-8'), 0o600)
     except Exception as failure:
@@ -283,11 +271,16 @@ def upgrade(source, root=Path('/opt/yunshao-route'), unit_root=Path('/etc/system
         except Exception:
             rollback_errors.append('daemon-reload')
         for name, state in previous.items():
+            if name != units[0] and not snapshots[unit_root / name]['exists']:
+                continue
             try:
                 restore_enabled(name, state)
             except Exception:
                 rollback_errors.append('restore-enable:' + name)
-        for name in (units[1], units[0], units[2]):
+        # Never restart a legacy oneshot during rollback.
+        for name in (units[0], units[2]):
+            if name == units[2] and not snapshots[unit_root / name]['exists']:
+                continue
             try:
                 if previous[name]['active']:
                     systemctl('start', name)
@@ -320,5 +313,8 @@ if __name__ == '__main__':
     print('YUNSHAO_ROUTE_WORKER_UPGRADED' if backup else 'YUNSHAO_ROUTE_WORKER_ALREADY_CURRENT')
     if backup:
         print('Upgrade backup: ' + str(backup))
-    print('Route and IP quality worker ready. Agent identity, metric service, NextTrace binary and remote-control settings were preserved.')
+    print('Route and IP quality worker ready. Agent identity, metric service and remote-control settings were preserved.')
 PY
+if [ "$TASK_SOURCE_CHECK_ONLY" = 0 ]; then
+  python3 "$TASK_ROOT/tcpquality_report.py" --prepare-dependencies
+fi

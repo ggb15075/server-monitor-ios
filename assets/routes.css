@@ -1,4 +1,4 @@
-/* Isolated route display styles; inherits the Komari theme font and text color. */
+/* Isolated network details styles; inherits the Komari theme font and text color. */
 .ys-route-root {
   --ys-route-border: rgba(100, 116, 139, .2);
   --ys-route-muted: #64748b;
@@ -17,93 +17,39 @@
 }
 .ys-route-root *, .ys-route-root *::before, .ys-route-root *::after { box-sizing: border-box; }
 .ys-route-root p, .ys-route-root h2 { margin: 0; }
-.ys-route-controls { display: grid; gap: 5px; margin-bottom: 10px; }
 .ys-route-actions { display: flex; flex-wrap: wrap; gap: 7px; }
 .ys-route-button { appearance: none; min-height: 32px; padding: 5px 11px; border: 1px solid rgba(37, 99, 235, .35); border-radius: 7px; background: rgba(37, 99, 235, .09); color: inherit; font: inherit; font-size: 12px; font-weight: 650; cursor: pointer; }
 .ys-route-button:hover:not(:disabled) { background: rgba(37, 99, 235, .16); }
-.ys-route-button:focus-visible, .ys-route-hops summary:focus-visible, .ys-route-table-scroll:focus-visible { outline: 2px solid #3b82f6; outline-offset: 3px; }
+.ys-route-button:focus-visible { outline: 2px solid #3b82f6; outline-offset: 3px; }
 .ys-route-button:disabled { opacity: .5; cursor: default; }
 .ys-route-button-secondary { border-color: var(--ys-route-border); background: var(--ys-route-surface); font-weight: 500; }
 .ys-route-schedule { color: var(--ys-route-muted); font-size: 11px; }
 .ys-route-task-state { color: inherit; font-size: 12px; }
-.ys-route-reports { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 9px; margin-top: 3px; font-size: 11px; }
-.ys-route-report-link { color: #2563eb; font-weight: 650; text-decoration: underline; text-underline-offset: 2px; }
-.ys-route-report-expiry, .ys-route-report-muted { color: var(--ys-route-muted); font-size: 10px; }
 .ys-route-report-link:focus-visible { outline: 2px solid #3b82f6; outline-offset: 2px; border-radius: 3px; }
 .ys-route-toolbar { display: flex; align-items: flex-start; flex-wrap: wrap; gap: 10px 20px; margin: 12px 0; padding: 12px 14px; border: 1px solid var(--ys-route-border); border-radius: 10px; background: var(--ys-route-surface); }
 .ys-route-toolbar .ys-route-section-title { margin: 3px 0 0 !important; }
-.ys-route-toolbar .ys-route-controls { margin-bottom: 0; flex: 1 1 260px; }
-.ys-route-directions { display: grid; grid-template-columns: minmax(0, 1fr); gap: 9px; min-width: 0; }
-.ys-route-direction { min-width: 0; padding: 11px; border: 1px solid var(--ys-route-border); border-radius: 10px; background: var(--ys-route-surface); }
-.ys-route-forward { border-color: rgba(59, 130, 246, .24); }
-.ys-route-returnRoute { border-color: rgba(16, 185, 129, .24); }
-.ys-route-heading { display: flex; align-items: baseline; flex-wrap: wrap; gap: 5px 9px; margin-bottom: 5px; }
-.ys-route-title { font-size: 13px; font-weight: 750; }
-.ys-route-forward .ys-route-title { color: #2563eb; }
-.ys-route-returnRoute .ys-route-title { color: #059669; }
-.ys-route-caption, .ys-route-meta, .ys-route-note, .ys-route-owner { color: var(--ys-route-muted); font-size: 11px; }
-.ys-route-cn2 { color: var(--ys-route-muted); font-size: 12px; font-weight: 650; margin-top: 6px !important; }
-.ys-route-cn2-found { color: var(--ys-route-telecom); }
 .ys-route-warning { color: #b45309; font-size: 11px; margin-top: 4px !important; }
 .ys-route-empty { color: var(--ys-route-muted); font-size: 12px; margin-top: 5px !important; }
-.ys-route-path { display: grid; gap: 5px; margin-top: 9px; min-width: 0; }
-.ys-route-carrier { color: var(--ys-route-muted); font-size: 11px; font-weight: 650; }
-.ys-route-summary { font-size: 12px; font-weight: 700; line-height: 1.6; }
-.ys-route-backbones { display: flex; flex-wrap: wrap; gap: 4px; }
-.ys-route-chip { border: 1px solid currentColor; border-radius: 5px; padding: 2px 5px; font-size: 10px; line-height: 1.5; }
-.ys-route-reached { color: var(--ys-route-mobile); font-size: 11px; }
 .ys-route-error { color: #b91c1c; font-size: 11px; white-space: pre-wrap; }
-.ys-route-hops { min-width: 0; margin-top: 3px; border-top: 1px solid var(--ys-route-border); padding-top: 6px; }
-.ys-route-hops summary { width: fit-content; color: inherit; font-size: 11px; cursor: pointer; user-select: none; }
-.ys-route-table-scroll { width: 100%; max-width: 100%; overflow-x: auto; overscroll-behavior-inline: contain; margin-top: 7px; border: 1px solid var(--ys-route-border); border-radius: 6px; }
-.ys-route-table { width: 100%; min-width: 550px; border-collapse: collapse; font-size: 11px; line-height: 1.5; text-align: left; }
-.ys-route-root .ys-route-table th, .ys-route-root .ys-route-table td { padding: 7px; border-bottom: 1px solid var(--ys-route-border); vertical-align: top; }
-.ys-route-table th { color: var(--ys-route-muted); font-weight: 650; white-space: nowrap; background: var(--ys-route-surface); }
-.ys-route-table tr:last-child td { border-bottom: 0; }
-.ys-route-table td { overflow-wrap: anywhere; }
-.ys-route-hop-ttl, .ys-route-hop-ip, .ys-route-hop-asn, .ys-route-hop-rtt { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
-.ys-route-hop-ttl { width: 42px; }
-.ys-route-hop-rtt { white-space: nowrap; }
-.ys-route-hop-owner, .ys-route-hop-host { margin-top: 2px !important; color: var(--ys-route-muted); font-size: 10px; }
-.ys-route-hop-timeout { color: var(--ys-route-muted); }
-.ys-route-network { display: flex; align-items: flex-start; gap: 7px; min-width: 0; }
-.ys-route-identity { display: grid; gap: 1px; flex: 1 1 auto; min-width: 0; }
-.ys-route-name { font-size: 12px; font-weight: 700; white-space: normal; }
-.ys-route-telecom { color: var(--ys-route-telecom); }
-.ys-route-unicom { color: var(--ys-route-unicom); }
-.ys-route-mobile { color: var(--ys-route-mobile); }
-.ys-route-tier { flex: 0 0 auto; white-space: nowrap; font-size: 10px; font-weight: 650; padding: 2px 5px; border: 1px solid currentColor; border-radius: 5px; opacity: .85; }
-.ys-route-target, .ys-route-evidence { font: 11px/1.5 ui-monospace, SFMono-Regular, Consolas, monospace; color: var(--ys-route-muted); word-break: break-word; user-select: text; }
-.ys-route-stale .ys-route-network { color: var(--ys-route-muted); }
 .ys-route-detail { padding: 16px; margin: 16px 0; border: 1px solid var(--ys-route-border); border-radius: 13px; }
-.ys-route-detail .ys-route-directions { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .ys-route-section-title { margin-bottom: 12px !important; font-size: 16px; font-weight: 700; }
 .ys-route-note { margin-top: 10px !important; }
 
-/* The overview contains summaries only. Full paths never live inside a row. */
+/* The overview contains summaries only. Full reports never live inside a row. */
 .ys-route-compact { margin: 10px 0; padding: 10px 0 0; border-top: 1px solid var(--ys-route-border); }
 .ys-route-mini-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 8px; }
 .ys-route-mini-title { color: var(--ys-route-muted); font-size: 11px; font-weight: 600; }
 .ys-route-details-button { appearance: none; flex: 0 0 auto; min-height: 27px; padding: 3px 9px; border: 1px solid var(--ys-route-border); border-radius: 6px; background: transparent; color: inherit; font: inherit; font-size: 11px; line-height: 1.5; cursor: pointer; white-space: nowrap; }
 .ys-route-details-button:hover { background: var(--ys-route-surface); border-color: rgba(100, 116, 139, .45); }
 .ys-route-details-button:focus-visible, .ys-route-modal-close:focus-visible { outline: 2px solid #3b82f6; outline-offset: 2px; }
-.ys-route-mini-direction { display: grid; grid-template-columns: 30px minmax(0, 1fr); align-items: baseline; gap: 8px; margin-top: 6px; min-width: 0; font-size: 11px; line-height: 1.6; }
-.ys-route-mini-label { font-weight: 650; }
-.ys-route-mini-forward { color: #2563eb; }
-.ys-route-mini-returnRoute { color: #059669; }
-.ys-route-mini-values { display: grid; gap: 4px; min-width: 0; }
-.ys-route-mini-path { display: flex; align-items: baseline; gap: 7px; min-width: 0; }
-.ys-route-mini-carrier { flex: 0 0 25px; color: var(--ys-route-muted); font-size: 10px; }
-.ys-route-mini-value { display: block; flex: 1 1 auto; overflow: hidden; min-width: 0; text-overflow: ellipsis; white-space: nowrap; }
 .ys-route-mini-empty { color: var(--ys-route-muted); }
 .ys-route-root.ys-route-inline { display: flex; flex-wrap: wrap; gap: 5px; width: max-content; max-width: 100%; margin: 4px 0 0; padding: 0; }
 .ys-route-inline .ys-route-details-button { min-height: 24px; padding: 2px 8px; font-size: 10px; }
 .ys-route-toolbar { align-items: center; padding: 11px 14px; }
-.ys-route-toolbar .ys-route-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 16px; }
 .ys-route-toolbar .ys-route-section-title { margin: 0 !important; font-size: 13px; }
 .ys-route-toolbar .ys-route-task-state { flex-basis: 100%; color: var(--ys-route-muted); font-size: 11px; }
 
-/* Native modal keeps large hop tables outside both table and card layouts. */
+/* Network details render outside the host card and table layouts. */
 body.ys-route-modal-lock { overflow: hidden; }
 .ys-route-root.ys-route-modal { position: fixed; inset: 0; width: min(1080px, calc(100vw - 48px)); max-width: none; height: fit-content; max-height: calc(100dvh - 48px); margin: auto; padding: 0; overflow: hidden; border: 1px solid var(--ys-route-border); border-radius: 16px; background: var(--color-background, #fff); box-shadow: 0 24px 80px rgba(15, 23, 42, .2); }
 .ys-route-modal[open] { display: flex; flex-direction: column; }
@@ -116,12 +62,10 @@ body.ys-route-modal-lock { overflow: hidden; }
 .ys-route-tab { appearance: none; padding: 9px 15px; border: 0; border-bottom: 2px solid transparent; background: transparent; color: var(--ys-route-muted); font: inherit; font-size: 13px; font-weight: 650; cursor: pointer; }
 .ys-route-tab[aria-selected="true"] { border-bottom-color: #3b82f6; color: inherit; }
 .ys-route-tab:focus-visible, .ys-quality-config summary:focus-visible, .ys-quality-history summary:focus-visible, .ys-quality-key:focus-visible, .ys-quality-registration:focus-visible { outline: 2px solid #3b82f6; outline-offset: 2px; }
-.ys-route-detail-heading { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; margin-bottom: 12px; }
-.ys-route-detail-heading .ys-route-section-title { margin: 0 !important; }
 .ys-quality-mini { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; margin-top: 9px; padding-top: 8px; border-top: 1px solid var(--ys-route-border); font-size: 10px; }
 .ys-quality-mini > span { overflow: hidden; min-width: 0; text-overflow: ellipsis; white-space: nowrap; }
 .ys-quality-controls { display: grid; gap: 5px; margin-bottom: 14px; }
-.ys-route-toolbar .ys-quality-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; margin: 0; padding-left: 16px; border-left: 1px solid var(--ys-route-border); }
+.ys-route-toolbar .ys-quality-controls { display: grid; align-items: center; flex-wrap: wrap; gap: 6px 12px; margin: 0; padding-left: 16px; border-left: 1px solid var(--ys-route-border); }
 .ys-route-toolbar .ys-quality-controls .ys-route-task-state, .ys-route-toolbar .ys-quality-controls .ys-route-warning { flex-basis: 100%; }
 .ys-quality-node-status { color: var(--ys-route-muted); font-size: 12px; margin-bottom: 12px !important; }
 .ys-quality-address { margin-top: 16px; min-width: 0; }
@@ -143,14 +87,64 @@ body.ys-route-modal-lock { overflow: hidden; }
 .ys-quality-registration { color: #2563eb; text-decoration: underline; text-underline-offset: 2px; }
 .ys-quality-history ol { display: grid; gap: 8px; margin: 10px 0 0; padding-left: 22px; color: var(--ys-route-muted); }
 .ys-route-modal-content { margin: 0; }
-.ys-route-modal-content .ys-route-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 14px; margin-bottom: 16px; }
 .ys-route-modal-content .ys-route-task-state { flex-basis: 100%; }
-.ys-route-modal-content .ys-route-directions { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: start; gap: 16px; }
-.ys-route-modal-content .ys-route-direction { padding: 14px; }
-.ys-route-modal-content .ys-route-title { font-size: 14px; }
-.ys-route-modal-content .ys-route-table-scroll, .ys-route-detail .ys-route-table-scroll { max-height: 360px; overflow: auto; }
-.ys-route-modal-content .ys-route-table th, .ys-route-detail .ys-route-table th { position: sticky; top: 0; background: var(--color-background, #fff); }
-.ys-route-modal-content .ys-route-hops summary { min-height: 28px; padding: 4px 0; }
+
+/* TcpQuality only adds a small summary to each theme card. The matrix lives in the dialog. */
+.ys-tcp-mini { min-width: 0; }
+.ys-tcp-mini .ys-route-meta, .ys-tcp-mini .ys-route-warning { margin-top: 5px; }
+.ys-tcp-heading, .ys-tcp-footer, .ys-tcp-filters, .ys-tcp-bins { display: flex; align-items: center; flex-wrap: wrap; gap: 9px; }
+.ys-tcp-heading, .ys-tcp-footer { justify-content: space-between; }
+.ys-tcp-heading { margin-bottom: 6px; }
+.ys-tcp-title { font-size: 16px; }
+.ys-tcp .ys-route-meta, .ys-tcp .ys-route-schedule { font-size: 12px; margin-top: 4px; }
+.ys-tcp .ys-route-empty { padding: 22px 0; text-align: center; }
+.ys-tcp-controls { display: grid; gap: 5px; min-width: 0; max-width: 100%; }
+.ys-route-toolbar .ys-tcp-controls { padding-left: 16px; border-left: 1px solid var(--ys-route-border); }
+.ys-tcp-g0 { --ys-tcp-ink: var(--ys-route-mobile); --ys-tcp-tint: rgba(16, 185, 129, .095); }
+.ys-tcp-g1 { --ys-tcp-ink: #a7560c; --ys-tcp-tint: rgba(245, 158, 11, .115); }
+.ys-tcp-g2 { --ys-tcp-ink: var(--ys-route-telecom); --ys-tcp-tint: rgba(239, 68, 68, .095); }
+.ys-tcp-g3 { --ys-tcp-ink: var(--ys-route-muted); --ys-tcp-tint: var(--ys-route-surface); }
+.ys-tcp { font-variant-numeric: tabular-nums; container-type: inline-size; }
+.ys-tcp .ys-tcp-bins { margin: 14px 0; }
+.ys-tcp-bins > * { flex: 1 1 auto; display: flex; align-items: center; justify-content: space-between; gap: 4px; border: 0; border-radius: 9px; background: var(--ys-tcp-tint); color: var(--ys-tcp-ink); font: inherit; font-size: 13px; padding: 7px 13px; }
+.ys-tcp-bins > button { cursor: pointer; min-height: 42px; }
+.ys-tcp-bins > [hidden], .ys-route-tab[hidden] { display: none; }
+.ys-tcp-bins > button[aria-pressed="true"] { box-shadow: inset 0 0 0 1.5px currentColor; }
+.ys-tcp-bins strong { font-size: 20px; }
+.ys-tcp-mini .ys-tcp-bins { gap: 5px; }
+.ys-tcp-mini .ys-tcp-bins span { justify-content: center; border-radius: 6px; padding: 5px 6px; font-size: 11px; font-weight: 600; white-space: nowrap; }
+.ys-tcp-filters { margin-bottom: 10px; gap: 7px; }
+.ys-tcp-filters .ys-route-button[aria-pressed="true"] { background: rgba(37, 99, 235, .12); border-color: rgba(37, 99, 235, .5); font-weight: 650; }
+.ys-tcp-filters select.ys-route-button { appearance: auto; padding-right: 4px; }
+.ys-tcp-filters option { color: var(--gray-12, CanvasText); background: var(--color-background, Canvas); }
+.ys-tcp-filters .ys-tcp-carrier { margin-left: auto; }
+.ys-tcp-table { width: 100%; border-collapse: collapse; margin-top: 10px; font-size: 12px; table-layout: fixed; }
+.ys-tcp .ys-tcp-table :is(th, td) { padding: 10px 6px; border-bottom: 1px solid var(--ys-route-border); text-align: center; vertical-align: middle; }
+.ys-tcp-table thead th { background: var(--color-background, #fff); position: sticky; top: 0; color: var(--ys-route-muted); font-size: 13px; }
+.ys-tcp .ys-tcp-table tr th:first-child { width: 58px; text-align: left; }
+.ys-tcp-table tbody tr:hover { background: var(--ys-route-surface); }
+.ys-tcp-cell { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 6px; align-items: center; border-left: 1px solid var(--ys-route-border); padding-left: 8px; }
+.ys-tcp-cell .ys-tcp-carrier { display: none; }
+.ys-tcp-route { text-align: left; }
+.ys-tcp-rtt, .ys-tcp-loss { text-align: right; white-space: nowrap; }
+.ys-tcp-loss { font-weight: 650; color: var(--ys-tcp-ink); padding: 3px 5px; min-width: 40px; border-radius: 5px; }
+.ys-tcp-loss:not(.ys-tcp-g0) { background: var(--ys-tcp-tint); text-align: center; }
+.ys-tcp-footer { margin-top: 12px; }
+.ys-tcp-footer p { flex: 1 1 180px; }
+html.dark .ys-tcp-g1, html[data-theme="dark"] .ys-tcp-g1, body.dark .ys-tcp-g1 { --ys-tcp-ink: #fbbf24; }
+@media (prefers-color-scheme: dark) {
+  html:not(.light):not([data-theme="light"]) .ys-tcp-g1 { --ys-tcp-ink: #fbbf24; }
+}
+@container (max-width: 635px) {
+  .ys-tcp-filters .ys-tcp-carrier { margin-left: 0; }
+  .ys-tcp-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .ys-tcp-table, .ys-tcp-table tbody, .ys-tcp .ys-tcp-table tr { display: block; }
+  .ys-tcp .ys-tcp-table tr th:first-child { display: block; background: var(--ys-route-surface); width: 100%; padding: 7px; }
+  .ys-tcp .ys-tcp-table td { display: block; padding: 8px 2px; }
+  .ys-tcp-cell { grid-template-columns: auto minmax(0, 1fr) auto auto; padding-left: 0; border: 0; }
+  .ys-tcp-cell .ys-tcp-carrier { display: block; font-weight: 650; }
+  .ys-tcp-bins > button { flex-direction: column; font-size: 12px; padding: 7px; }
+}
 html.dark .ys-route-root, html[data-theme="dark"] .ys-route-root, body.dark .ys-route-root {
   --ys-route-muted: #a5afbd;
   --ys-route-border: rgba(148, 163, 184, .23);
@@ -162,8 +156,6 @@ html.dark .ys-route-root, html[data-theme="dark"] .ys-route-root, body.dark .ys-
 }
 html.dark .ys-route-warning, html[data-theme="dark"] .ys-route-warning, body.dark .ys-route-warning { color: #fbbf24; }
 html.dark .ys-route-error, html[data-theme="dark"] .ys-route-error, body.dark .ys-route-error { color: #fca5a5; }
-html.dark .ys-route-forward .ys-route-title, html[data-theme="dark"] .ys-route-forward .ys-route-title { color: #93c5fd; }
-html.dark .ys-route-returnRoute .ys-route-title, html[data-theme="dark"] .ys-route-returnRoute .ys-route-title { color: #6ee7b7; }
 @media (prefers-color-scheme: dark) {
   html:not(.light):not([data-theme="light"]) .ys-route-root {
     --ys-route-muted: #a5afbd;
@@ -174,15 +166,12 @@ html.dark .ys-route-returnRoute .ys-route-title, html[data-theme="dark"] .ys-rou
   }
 }
 @media (max-width: 760px) {
-  .ys-route-modal-content .ys-route-directions { grid-template-columns: minmax(0, 1fr); }
+  .ys-route-toolbar .ys-tcp-controls { flex-basis: 100%; padding-left: 0; padding-top: 8px; border-left: 0; border-top: 1px solid var(--ys-route-border); }
   .ys-quality-grid { grid-template-columns: minmax(0, 1fr); }
   .ys-route-toolbar .ys-quality-controls { flex-basis: 100%; padding-left: 0; padding-top: 8px; border-left: 0; border-top: 1px solid var(--ys-route-border); }
 }
 @media (max-width: 640px) {
   .ys-route-detail { padding: 11px; }
-  .ys-route-detail .ys-route-directions { grid-template-columns: minmax(0, 1fr); }
-  .ys-route-direction { padding: 9px; }
-  .ys-route-caption { font-size: 10px; }
   .ys-route-root.ys-route-modal { width: calc(100vw - 16px); max-height: calc(100dvh - 16px); border-radius: 12px; }
   .ys-route-modal-header { padding: 14px; gap: 12px; }
   .ys-route-modal-title { font-size: 15px; }
@@ -190,7 +179,41 @@ html.dark .ys-route-returnRoute .ys-route-title, html[data-theme="dark"] .ys-rou
   .ys-route-tabs { padding: 6px 14px 0; }
   .ys-quality-source { padding: 11px; }
   .ys-quality-fields { grid-template-columns: 76px minmax(0, 1fr); gap: 6px 9px; }
-  .ys-route-modal-content .ys-route-direction { padding: 11px; }
   .ys-route-toolbar { gap: 8px 12px; }
-  .ys-route-toolbar .ys-route-controls { gap: 6px 10px; }
 }
+
+.ys-route-meta, .ys-route-note { color: var(--ys-route-muted); font-size: 11px; }
+.ys-nodequality-strip, .ys-nodequality-actions { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 16px; min-width: 0; }
+.ys-nodequality-strip { flex-shrink: 0; margin: 16px 22px 6px; padding: 13px 16px; border-radius: 12px; background: rgba(16, 185, 129, .08); border: 1px solid rgba(16, 185, 129, .22); }
+.ys-nodequality-entry { display: grid; gap: 4px; flex: 1 1 316px; font-size: 15px; min-width: 0; }
+.ys-nodequality-entry .ys-route-meta { font-size: 12px; }
+.ys-nodequality-entry.ys-route-report-link { color: var(--ys-link, #04765e); text-decoration: none; }
+.ys-nodequality-entry.ys-route-report-link strong::after { content: " ↗"; }
+.ys-nodequality-entry.ys-route-report-link:hover strong { text-decoration: underline; text-underline-offset: 3px; }
+.ys-nodequality-actions { gap: 12px; flex-wrap: nowrap; max-width: 100%; }
+.ys-nodequality-actions .ys-route-task-state { font-size: 12px; color: var(--ys-route-muted); max-width: 335px; overflow: auto; max-height: 4.4em; }
+.ys-nodequality-actions .ys-nodequality-run { background: transparent; white-space: nowrap; border-color: rgba(16, 155, 119, .4); font-weight: 500; }
+.ys-nodequality-toolbar { display: grid; gap: 5px; }
+.ys-route-toolbar .ys-tcp-controls, .ys-route-toolbar .ys-nodequality-toolbar, .ys-route-toolbar .ys-quality-controls { min-width: 0; max-width: 100%; justify-items: start; }
+.ys-route-toolbar .ys-route-task-state { font-size: 11px; color: var(--ys-route-muted); }
+@media (max-width: 640px) {
+  .ys-nodequality-strip { margin: 10px 14px 4px; padding: 10px 12px; }
+  .ys-nodequality-actions { flex: 1 1 100%; }
+  .ys-nodequality-entry .ys-route-meta { font-size: 11px; }
+}
+@media (max-height: 600px) {
+  .ys-route-root.ys-route-modal { overflow: auto; }
+  .ys-route-modal-body { overflow: visible; flex: 0 0 auto; }
+}
+html.dark .ys-route-root, html[data-theme="dark"] .ys-route-root, body.dark .ys-route-root {
+  --ys-panel-bg: var(--color-background, #18232f);
+  --ys-link: #61e6bf;
+}
+@media (prefers-color-scheme: dark) {
+  html:not(.light):not([data-theme="light"]) .ys-route-root {
+    --ys-panel-bg: var(--color-background, #18232f);
+    --ys-link: #61e6bf;
+    color: var(--gray-12, #e2e8f0);
+  }
+}
+.ys-route-root.ys-route-modal, .ys-tcp-table thead th, .ys-route-root .ys-quality-key { background: var(--ys-panel-bg, var(--color-background, #fff)); }

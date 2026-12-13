@@ -93,7 +93,7 @@ jobs:
               }
               let fullRect = CGRect(x: 0, y: 0, width: CGFloat(pixels.width), height: CGFloat(pixels.height))
               try recognize("full_primary", rect: fullRect, languages: ["zh-Hans", "en-US"],
-                            minimumHeight: isOfficialReport ? 0.001 : 0.03125)
+                            minimumHeight: isOfficialReport ? 0.001 : 0.008)
               if isPortraitReport {
                   // Vision's default minimum is 1/32 of image height. A report
                   // fitted to portrait contains smaller text. Recognize fixed
@@ -120,7 +120,8 @@ jobs:
                   passTexts.contains { recognized in group.allSatisfy { recognized.contains($0) } }
               }
               let bodyContentReady = !isPortraitReport || !bodyContentMatches.isEmpty
-              let forbidden = isOfficialReport ? ["暂无完整检测报告", "官方报告暂时无法打开", "官方报告预览地址无效", "演示数据", "hardware_quality.json"] : []
+              let forbidden = isOfficialReport ? ["暂无完整检测报告", "官方报告暂时无法打开", "官方报告预览地址无效", "演示数据", "hardware_quality.json"] :
+                  ["线路实测", "立即检测去程和回程", "查看逐跳路由", "回程未检测", "去程未检测"]
               let rejected = forbidden.filter { text.contains($0) }
               let ready = missing.isEmpty && singleReportLink && bodyContentReady && rejected.isEmpty
               var receipt: [String: Any] = ["screenshot": screenshot.lastPathComponent,
@@ -154,10 +155,10 @@ jobs:
           build/capture-ready "$DEVICE_ID" build/Dashboard.png '云哨' '演示模式' 'HHost'
           xcrun simctl terminate "$DEVICE_ID" com.ggb15075.servermonitor
           xcrun simctl launch "$DEVICE_ID" com.ggb15075.servermonitor --demo-node-detail
-          build/capture-ready "$DEVICE_ID" build/NetworkDiagnostics.png '网络详情' '演示' '查看完整检测报告'
+          build/capture-ready "$DEVICE_ID" build/NetworkDiagnostics.png '网络详情' '演示' '查看完整检测报告' '三网质量' '天津'
           xcrun simctl terminate "$DEVICE_ID" com.ggb15075.servermonitor
-          xcrun simctl launch "$DEVICE_ID" com.ggb15075.servermonitor --demo-cn2-evidence
-          build/capture-ready "$DEVICE_ID" build/CN2Evidence.png 'CN2证据' '演示' 'AS4134'
+          xcrun simctl launch "$DEVICE_ID" com.ggb15075.servermonitor --demo-ip-quality
+          build/capture-ready "$DEVICE_ID" build/IPQuality.png '网络详情' '演示' '查看完整检测报告' '风险评分'
           xcrun simctl terminate "$DEVICE_ID" com.ggb15075.servermonitor
           # The UI test opens the same saved URL in the actual App and rotates the
           # same WKWebView. Its attachments capture each measured stage.
@@ -212,7 +213,7 @@ jobs:
             build/BUILD-INFO.txt
             build/Dashboard.png
             build/NetworkDiagnostics.png
-            build/CN2Evidence.png
+            build/IPQuality.png
             build/RouteReport.png
             build/RouteReportLandscape.png
             build/RouteReportLandscapeScrolled.png

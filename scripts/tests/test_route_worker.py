@@ -16,98 +16,99 @@ JOB_ID = "34b5009a-149d-4d74-afdf-b5f628e3b7b7"
 
 
 class RouteWorkerTests(unittest.TestCase):
-    def test_builtin_collector_uses_four_target_detailed_profile(self):
+    def test_retired_jobs_never_launch_a_probe_and_old_panel_lease_is_released(self):
         with tempfile.TemporaryDirectory() as directory:
             state = Path(directory)
-            probes = []
-            reports = []
+            for direction in ("forward", "return"):
+                with self.subTest(direction=direction):
+                    calls = []
+                    def request(config, suffix, payload):
+                        calls.append((suffix, payload))
+                        return {"status": "success", "job": {"id": JOB_ID, "direction": direction}}
+                    forbidden = mock.Mock(side_effect=AssertionError("No standalone route collection"))
+                    self.assertEqual(worker.run_once(state / "agent.json", "/nexttrace", state,
+                        requester=request, nodequality_collector=forbidden, tcpquality_collector=forbidden), "idle")
+                    forbidden.assert_not_called()
+                    self.assertEqual(calls[0], ("/poll", {"capabilities": ["nodequality", "tcpquality"]}))
+                    if direction == "return":
+                        self.assertEqual(calls[1][0], "/job-result")
+                        self.assertEqual(calls[1][1]["job_id"], JOB_ID)
+                    self.assertEqual(len(calls), 2 if direction == "return" else 1)
+                    self.assertFalse((state / "pending.json").exists())
+                    self.assertFalse((state / "active.json").exists())
 
-            def request(config, suffix, payload):
-                self.assertIn(suffix, ("/poll", "/heartbeat"))
-                if suffix == "/heartbeat":
-                    return {"status": "success"}
-                return {"status": "success", "job": {"id": JOB_ID, "direction": "return"}}
+    def test_capability_fallback_only_on_explicit_protocol_rejection(self):
+        # A timeout or server error could follow a successful claim. Retrying
+        # immediately under different capabilities could strand that task.
+        for code in (None, 400, 401, 409, 502):
+            with self.subTest(code=code), tempfile.TemporaryDirectory() as directory:
+                state = Path(directory)
+                polls = []
+                def request(config, suffix, payload, *, status_out=None):
+                    self.assertEqual(suffix, "/poll")
+                    polls.append(payload["capabilities"])
+                    if len(polls) == 1:
+                        if code is not None:
+                            status_out.append(code)
+                        return None
+                    return {"status": "success", "job": None}
+                forbidden = mock.Mock(side_effect=AssertionError("Unexpected collection"))
+                with mock.patch.object(worker, "request_json", request):
+                    outcome = worker.run_once(state / "config", "/nexttrace", state,
+                        requester=request, nodequality_collector=forbidden, tcpquality_collector=forbidden)
+                self.assertEqual(outcome, "idle" if code == 400 else "offline")
+                expected = [["nodequality", "tcpquality"]]
+                if code == 400:
+                    expected.append(["nodequality"])
+                self.assertEqual(polls, expected)
+                forbidden.assert_not_called()
 
-            def collect_target(binary, carrier, target, **kwargs):
-                probes.append((binary, carrier, target, kwargs["timeout"], kwargs))
-                return {"carrier": carrier, "target": target, "hops": [],
-                        "reached_target": False}, "{}", ""
-
-            def upload(report, config, **kwargs):
-                reports.append(report)
-                self.assertEqual(kwargs["job_id"], JOB_ID)
-                return True
-
-            # Exercise the real default collector rather than an injected
-            # replacement; only DNS and the external probes are simulated.
-            with mock.patch.object(worker.routes.netquality_route, "collect_target", side_effect=collect_target), \
-                    mock.patch.object(worker.routes.socket, "getaddrinfo", return_value=[]):
-                self.assertEqual(worker.run_once(state / "agent.json", "/nexttrace", state,
-                    requester=request, uploader=upload), "completed")
-            self.assertEqual(len(probes), 4)
-            self.assertEqual([probe[2] for probe in probes],
-                             [item["hostname"] for item in worker.routes.DETAILED_TARGETS])
-            self.assertTrue(all(probe[0] == "/nexttrace" and probe[3] == 600 for probe in probes))
-            self.assertEqual([probe[4]["index"] for probe in probes], [0, 1, 2, 3])
-            self.assertEqual(len(reports), 1)
-            self.assertEqual({key: reports[0][key] for key in worker.routes.DETAILED_PROFILE},
-                             {"probe_mode": "detailed", "protocol": "TCP",
-                              "queries": 8, "packet_size": 1400})
-            self.assertEqual(len(reports[0]["paths"]), 4)
-            self.assertEqual(reports[0]["collector"], worker.routes.DETAILED_COLLECTOR)
-            self.assertFalse((state / "pending.json").exists())
-
-    def test_claim_measure_upload_and_retry_without_repeating_probes(self):
+    def test_legacy_result_can_be_delivered_once_without_running_a_collector(self):
         with tempfile.TemporaryDirectory() as directory:
             state = Path(directory)
             calls = []
+            job = {"id": JOB_ID, "direction": "return"}
             report = {"schema": 1, "paths": [{"carrier": "电信", "hops": []}]}
+            worker.save_pending(state / "pending.json", {"job": job, "report": report})
             def request(config, suffix, payload):
-                calls.append(("request", suffix, payload))
-                return {"status": "success", "job": {"id": JOB_ID, "direction": "return",
-                        "command": "untrusted", "target": "untrusted"}}
-            def collect(binary, timeout, root):
-                calls.append(("collect", binary, timeout))
-                return report
-            def rejected(report, config, **kwargs):
-                calls.append(("upload", kwargs["job_id"]))
-                return False
-            self.assertEqual(worker.run_once(state / "agent.json", "/nexttrace", state,
-                requester=request, collector=collect, uploader=rejected), "upload_pending")
-            self.assertTrue((state / "pending.json").exists())
-            persisted = json.loads((state / "pending.json").read_text(encoding="utf-8"))
-            self.assertEqual(persisted["job"], {"id": JOB_ID, "direction": "return"})
-            def accepted(actual, config, **kwargs):
-                self.assertEqual(actual, report)
-                self.assertEqual(kwargs["job_id"], JOB_ID)
-                return True
-            self.assertEqual(worker.run_once(state / "agent.json", "/nexttrace", state,
-                requester=request, collector=collect, uploader=accepted), "completed")
-            self.assertFalse((state / "pending.json").exists())
-            self.assertEqual(len([call for call in calls if call[0] == "request" and call[1] == "/poll"]), 1)
-            self.assertEqual(len([call for call in calls if call[0] == "collect"]), 1)
+                calls.append((suffix, payload))
+                return {"status": "success"} if suffix == "/heartbeat" or len(calls) > 2 else None
+            forbidden = mock.Mock(side_effect=AssertionError("Must not probe a saved result"))
+            for expected in ("upload_pending", "completed"):
+                self.assertEqual(worker.run_once(state / "agent.json", "/nexttrace", state, requester=request,
+                    nodequality_collector=forbidden, tcpquality_collector=forbidden), expected)
+                self.assertEqual((state / "pending.json").exists(), expected == "upload_pending")
+            forbidden.assert_not_called()
+            self.assertEqual([suffix for suffix, _ in calls], ["/heartbeat", ""] * 2)
+            self.assertEqual(calls[1][1], {"job_id": JOB_ID, "report": report})
+            self.assertEqual(calls[1], calls[3])
 
-    def test_only_fixed_return_uuid_jobs_are_accepted(self):
-        for job in [None, {}, {"id": JOB_ID, "direction": "forward"},
-                    {"id": "$(touch /tmp/a)", "direction": "return"},
-                    {"id": 10, "direction": "return"}]:
+    def test_only_fixed_quality_uuid_jobs_are_accepted(self):
+        for direction in ("nodequality", "tcpquality"):
+            job = {"id": JOB_ID, "direction": direction}
+            self.assertEqual(worker.valid_job(dict(job, command="ignored", target="ignored")), job)
+        for job in [None, {}, {"id": JOB_ID, "direction": "forward"}, {"id": JOB_ID, "direction": "return"},
+                    {"id": "$(touch /tmp/a)", "direction": "nodequality"},
+                    {"id": 10, "direction": "tcpquality"}]:
             with self.subTest(job=job):
                 self.assertIsNone(worker.valid_job(job))
 
     def test_collection_failure_reports_generic_error_without_credentials(self):
-        with tempfile.TemporaryDirectory() as directory:
-            state = Path(directory)
-            calls = []
-            def request(config, suffix, payload):
-                calls.append((suffix, payload))
-                return {"status": "success", "job": {"id": JOB_ID, "direction": "return"}}
-            def fail(*args):
-                raise OSError("do not disclose node-secret")
-            self.assertEqual(worker.run_once(state / "agent.json", "/nexttrace", state,
-                requester=request, collector=fail), "failed")
-            self.assertEqual(calls[1][0], "/job-result")
-            self.assertEqual(calls[1][1]["job_id"], JOB_ID)
-            self.assertNotIn("node-secret", json.dumps(calls))
+        for direction in ("nodequality", "tcpquality"):
+            with self.subTest(direction=direction), tempfile.TemporaryDirectory() as directory:
+                state = Path(directory)
+                calls = []
+                def request(config, suffix, payload):
+                    calls.append((suffix, payload))
+                    return {"status": "success", "job": {"id": JOB_ID, "direction": direction}}
+                fail = mock.Mock(side_effect=OSError("do not disclose node-secret"))
+                self.assertEqual(worker.run_once(state / "agent.json", "/nexttrace", state,
+                    requester=request, nodequality_collector=fail, tcpquality_collector=fail), "failed")
+                fail.assert_called_once()
+                self.assertEqual(calls[1][0], "/job-result")
+                self.assertEqual(calls[1][1]["job_id"], JOB_ID)
+                self.assertEqual(calls[1][1]["direction"], direction)
+                self.assertNotIn("node-secret", json.dumps(calls))
 
     def test_poll_credentials_stay_in_stdin_and_redirects_are_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -136,7 +137,7 @@ class RouteWorkerTests(unittest.TestCase):
             def unexpected(*args, **kwargs):
                 self.fail("pending corruption must not cause another probe")
             self.assertEqual(worker.run_once(state / "agent.json", "/nexttrace", state,
-                requester=unexpected, collector=unexpected, uploader=unexpected), "pending_invalid")
+                requester=unexpected, nodequality_collector=unexpected, tcpquality_collector=unexpected), "pending_invalid")
 
     def test_expired_and_rejected_reports_are_cleared_so_next_manual_job_can_run(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -151,16 +152,24 @@ class RouteWorkerTests(unittest.TestCase):
             def unexpected(*args, **kwargs):
                 self.fail("old report must not be probed or uploaded again")
             self.assertEqual(worker.run_once(state / "agent.json", "/nexttrace", state,
-                requester=request, collector=unexpected, uploader=unexpected), "expired")
+                requester=request, nodequality_collector=unexpected, tcpquality_collector=unexpected), "expired")
             self.assertFalse((state / "pending.json").exists())
             self.assertEqual(calls[0][0], "/job-result")
-            worker.save_pending(state / "pending.json", {"job": job, "report": {"schema": 1}})
-            def rejected(report, config, **kwargs):
-                kwargs["status_out"].append(409)
-                return False
-            self.assertEqual(worker.run_once(state / "agent.json", "/nexttrace", state,
-                requester=request, collector=unexpected, uploader=rejected), "rejected")
-            self.assertFalse((state / "pending.json").exists())
+            for code in (400, 409):
+                with self.subTest(code=code):
+                    worker.save_pending(state / "pending.json", {"job": job, "report": {"schema": 1}})
+                    def rejected(config, suffix, payload, *, status_out=None):
+                        if suffix in ("/heartbeat", "/job-result"):
+                            return {"status": "success"}
+                        self.assertEqual(suffix, "")
+                        status_out.append(code)
+                        return None
+                    with mock.patch.object(worker, "request_json", rejected):
+                        self.assertEqual(worker.run_once(state / "agent.json", "/nexttrace", state,
+                            requester=rejected, nodequality_collector=unexpected,
+                            tcpquality_collector=unexpected), "rejected")
+                    self.assertFalse((state / "pending.json").exists())
+                    self.assertTrue(worker.load_active(state / "active.json")["failure_acknowledged"])
 
 
 if __name__ == "__main__":

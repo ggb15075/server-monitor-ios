@@ -175,21 +175,6 @@ struct NodeDetailView: View {
         .background(MonitorStyle.card, in: RoundedRectangle(cornerRadius: 17))
     }
 
-    private func routeSection(_ node: ServerNode) -> some View {
-        VStack(alignment: .leading, spacing: 13) {
-            Label("线路检测", systemImage: "point.topleft.down.to.point.bottomright.curvepath")
-                .font(.system(size: 14, weight: .semibold))
-            RouteDirectionPanel(direction: .forward, measurement: node.routeReport?.forward, detailed: true)
-            RouteDirectionPanel(direction: .returnRoute, measurement: node.routeReport?.returnRoute, detailed: true)
-            Text("按实际观察到的 ASN 展示网络，顺序为路径中的观察顺序。“精品 / 普通”表示该 ASN 的网络分类。AS4809 表示 CN2，单凭 ASN 无法区分 GT 与 GIA。")
-                .font(.system(size: 10)).foregroundColor(.secondary)
-            Text("去程仅代表所标注的国内测点，回程仅代表所列国内目标。线路可能随时间、目的地和协议变化；中间跳超时不等于链路丢包。")
-                .font(.system(size: 10)).foregroundColor(.secondary)
-        }
-        .padding(17)
-        .background(MonitorStyle.card, in: RoundedRectangle(cornerRadius: 17))
-    }
-
     private func informationRow(_ title: String, _ value: String) -> some View {
         HStack(alignment: .top, spacing: 14) {
             Text(title).foregroundColor(.secondary).frame(width: 60, alignment: .leading)

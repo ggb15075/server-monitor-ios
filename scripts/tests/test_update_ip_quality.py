@@ -17,6 +17,58 @@ updater = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(updater)
 
 
+web_spec = importlib.util.spec_from_file_location("web_updater", DEPLOY.with_name("update-route-web.py"))
+web = importlib.util.module_from_spec(web_spec)
+web_spec.loader.exec_module(web)
+
+
+class BundleTests(unittest.TestCase):
+    def test_web_and_ip_updates_use_identical_current_modules(self):
+        hub = {Path(key).name for key in updater.FILES if key.startswith("scripts/")}
+        worker = {Path(key).name for key in updater.FILES if key.startswith("worker/")}
+        self.assertEqual(hub, set(web.HUB_MODULES))
+        self.assertEqual(worker, set(web.WORKER_MODULES))
+        self.assertIn("tcpquality_report.py", hub & worker)
+        self.assertFalse((hub | worker) & {"detect_routes.py", "netquality_route.py", "nexttrace_route.sh"})
+        for relative in updater.FILES:
+            self.assertTrue((DEPLOY.parents[1] / updater.SOURCE_FILES.get(relative, relative)).is_file(), relative)
+
+    def test_web_service_restart_failure_restores_modules_configuration_and_assets(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            hub, asset, caddy = root / "hub.py", root / "new.js", root / "Caddyfile"
+            hub.write_bytes(b"old hub")
+            caddy.write_bytes(b"old config")
+            files = {hub: (b"new hub", 0o700), asset: (b"new asset", 0o644), caddy: (b"new config", 0o644)}
+            calls = []
+
+            def service(*args):
+                calls.append(args)
+                if args[1] == "is-active":
+                    raise RuntimeError("service failed")
+
+            with patch.object(web, "run", service), self.assertRaisesRegex(RuntimeError, "Previous files restored"):
+                web.install_files(files, caddy, root)
+            self.assertEqual(hub.read_bytes(), b"old hub")
+            self.assertEqual(caddy.read_bytes(), b"old config")
+            self.assertFalse(asset.exists())
+            self.assertEqual(calls[-2:], [("systemctl", "start", "yunshao-route-hub.service"),
+                                          ("systemctl", "reload", "caddy")])
+
+    def test_caddy_limit_only_changes_for_the_original_full_report(self):
+        template = DEPLOY.with_name("route-hub.caddy").read_text(encoding="utf-8")
+        start = template.index("    @yunshao_small_requests")
+        end = template.index("    reverse_proxy", start)
+        previous = template[:start] + "    request_body {\n        max_size 2MB\n    }\n" + template[end:]
+        self.assertEqual(web.upgrade_caddy(previous), template)
+        self.assertEqual(web.upgrade_caddy(template), template)
+        self.assertEqual(template.count("max_size 33554432"), 1)
+        self.assertEqual(template.count("max_size 2MB"), 2)
+        self.assertIn("request_body /api/yunshao/routes/nodequality/report {", template)
+        with self.assertRaisesRegex(ValueError, "Unrecognized"):
+            web.upgrade_caddy("handle /other { }")
+
+
 class DeploymentTests(unittest.TestCase):
     def scenario(self, *, current=False, fail_verify=False, concurrent=False, check_only=False):
         with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:

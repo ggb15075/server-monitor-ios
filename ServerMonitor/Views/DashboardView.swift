@@ -3,6 +3,7 @@ import SwiftUI
 @MainActor
 struct DashboardView: View {
     @EnvironmentObject private var store: MonitorStore
+    @Environment(\.scenePhase) private var scenePhase
     @State private var search = ""
     @State private var showSettings = false
     @State private var onlineOnly = false
@@ -46,11 +47,30 @@ struct DashboardView: View {
                         } else {
                             LazyVStack(spacing: 14) {
                                 ForEach(filteredNodes) { node in
-                                    NavigationLink {
-                                        NodeDetailView(nodeID: node.id)
-                                    } label: {
-                                        ServerCard(node: node)
+                                    VStack(spacing: 0) {
+                                        NavigationLink {
+                                            NodeDetailView(nodeID: node.id)
+                                        } label: {
+                                            ServerCard(node: node)
+                                        }
+                                        if let report = store.tcpReports[node.id], !report.rows.isEmpty {
+                                            NavigationLink {
+                                                ScrollView {
+                                                    if let current = store.nodes.first(where: { $0.id == node.id }) {
+                                                        NodeNetworkView(node: current)
+                                                            .padding(16).frame(maxWidth: 680)
+                                                    } else { Text("节点已移除") }
+                                                }
+                                                .background(MonitorStyle.background)
+                                                .navigationTitle(node.name)
+                                                .navigationBarTitleDisplayMode(.inline)
+                                            } label: {
+                                                TCPQualitySummary(report: report, demo: store.isDemo, stale: store.tcpSummaryStale)
+                                            }
+                                            .accessibilityIdentifier("tcp-summary-" + node.id)
+                                        }
                                     }
+                                    .background(MonitorStyle.card, in: RoundedRectangle(cornerRadius: 17))
                                     .buttonStyle(.plain)
                                 }
                             }
@@ -69,7 +89,7 @@ struct DashboardView: View {
             .navigationBarTitleDisplayMode(.large)
             .toolbar {
                 ToolbarItemGroup(placement: .navigationBarTrailing) {
-                    Button { Task { await store.refresh() } } label: {
+                    Button { Task { await refreshDashboard() } } label: {
                         Image(systemName: "arrow.clockwise")
                     }
                     .accessibilityLabel("刷新监控")
@@ -79,9 +99,22 @@ struct DashboardView: View {
                     }.accessibilityLabel("连接设置")
                 }
             }
-            .refreshable { await store.refresh() }
+            .refreshable { await refreshDashboard() }
+            .task(id: "\(store.connectionID)-\(scenePhase == .active)") {
+                guard scenePhase == .active, !store.isDemo else { return }
+                while !Task.isCancelled {
+                    await store.refreshTCPSummaries()
+                    do { try await Task.sleep(nanoseconds: 60_000_000_000) } catch { return }
+                }
+            }
             .sheet(isPresented: $showSettings) { ConnectionSettingsView() }
         }
+    }
+
+    private func refreshDashboard() async {
+        async let metrics: Void = store.refresh()
+        async let quality: Void = store.refreshTCPSummaries()
+        _ = await (metrics, quality)
     }
 
     private var header: some View {

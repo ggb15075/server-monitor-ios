@@ -28,19 +28,9 @@ NODE = "node-one"
 OTHER = "node-other"
 
 
-def report(evidence=None):
+def report():
     return {"schema": 1, "checked_at": hub_module.iso_time(NOW),
-            "direction": hub_module.RETURN_DIRECTION, "ip_version": "IPv4",
-            "paths": [{"carrier": "电信", "target": "202.96.134.133",
-                       "label": "untrusted CN2 GIA advertisement", "evidence": evidence or ["AS4809"],
-                       "reached_target": True}]}
-
-
-def forward_report():
-    return {"schema": 1, "checked_at": hub_module.iso_time(NOW),
-            "direction": hub_module.FORWARD_DIRECTION, "ip_version": "IPv4",
-            "paths": [{"carrier": "国内测点", "source": "国内面板", "target": "8.8.8.8",
-                       "label": "", "evidence": ["AS4134"], "reached_target": False}]}
+            "direction": "VPS → 中国大陆（回程）", "paths": []}
 
 
 class FakeRPC:
@@ -100,38 +90,15 @@ class HubHTTPTests(unittest.TestCase):
         except HTTPError as error:
             return error.code, json.loads(error.read())
 
-    def test_agent_can_only_update_its_own_remark_and_label_is_derived(self):
-        status, response = self.post({"token": TOKEN, "report": report()})
-        self.assertEqual((status, response), (200, {"status": "success"}))
-        self.assertEqual([item[0] for item in self.rpc.edits], [NODE])
-        updated = self.rpc.value[NODE]
-        self.assertEqual(updated["price"], 99)
-        self.assertIn("用户备注，不要覆盖", updated["public_remark"])
-        self.assertNotIn("advertisement", updated["public_remark"])
-        self.assertIn("AS4809", updated["public_remark"])
-        self.assertEqual(self.rpc.value[OTHER]["public_remark"], "另外的节点")
-        self.assertNotIn(TOKEN, json.dumps(response))
-        # Legacy fixed-IP reports have no target_ip metadata. Their advertised
-        # reachability must still be replaced by the actual successful hops.
-        for target in ("202.96.134.133", "219.141.140.10"):
-            for advertised, responder, expected in ((False, target, True),
-                                                      (True, "8.8.8.8", False)):
-                with self.subTest(target=target, advertised=advertised):
-                    legacy = report()
-                    legacy["paths"][0].update(target=target, reached_target=advertised,
-                        hops=[{"ttl": 1, "ip": responder, "asn": None, "success": True}])
-                    self.assertNotIn("target_ip", legacy["paths"][0])
-                    self.assertEqual(self.post({"token": TOKEN, "report": legacy})[0], 200)
-                    stored = hub_module.routes.extract_measurement(self.rpc.value[NODE]["public_remark"])
-                    self.assertIs(stored["paths"][0]["reached_target"], expected)
-
-    def test_invalid_and_missing_tokens_never_write(self):
-        for token in ["wrong", "", None, "x\r\nsecret"]:
-            with self.subTest(token=token):
-                status, response = self.post({"token": token, "report": report()})
-                self.assertEqual(status, 401)
-                self.assertNotIn("secret", json.dumps(response))
+    def test_retired_upload_cannot_write_even_with_a_valid_identity(self):
+        original = self.rpc.nodes()
+        for token in (TOKEN, "bad", None):
+            for extra in ({}, {"job_id": "old-job"}):
+                code, response = self.post({"token": token, "report": report(), **extra})
+                self.assertEqual(code, 400)
+                self.assertNotIn(TOKEN, json.dumps(response))
         self.assertEqual(self.rpc.edits, [])
+        self.assertEqual(self.rpc.nodes(), original)
 
     def test_large_request_is_rejected_before_panel_access(self):
         self.rpc.fail_nodes = True
@@ -150,125 +117,6 @@ class HubHTTPTests(unittest.TestCase):
             connection.close()
         self.assertEqual(self.rpc.edits, [])
 
-    def test_invalid_direction_target_time_and_evidence_are_rejected(self):
-        invalid = []
-        item = report(); item["direction"] = hub_module.FORWARD_DIRECTION; invalid.append(item)
-        item = report(); item["ip_version"] = "IPv6"; invalid.append(item)
-        item = report(); item["schema"] = True; invalid.append(item)
-        item = report(); item["checked_at"] = hub_module.iso_time(NOW - timedelta(hours=2)); invalid.append(item)
-        item = report(); item["paths"][0]["target"] = "1.1.1.1"; invalid.append(item)
-        item = report(); item["paths"][0]["evidence"] = ["CN2 GIA AS4809"]; invalid.append(item)
-        item = report(); item["paths"][0]["evidence"] = ["AS4294967296"]; invalid.append(item)
-        item = report(); item["paths"][0]["evidence"] = [f"AS{x}" for x in range(1, 92)]; invalid.append(item)
-        item = report(); item["paths"][0]["reached_target"] = "true"; invalid.append(item)
-        item = report(); item["paths"][0]["source"] = "<script>"; invalid.append(item)
-        item = report(); item["paths"] *= 4; invalid.append(item)
-        for item in invalid:
-            with self.subTest(report=item):
-                self.assertEqual(self.post({"token": TOKEN, "report": item})[0], 400)
-        self.assertEqual(self.rpc.edits, [])
-
-    def test_detailed_tcp_profile_derives_observed_and_address_inferred_cn2(self):
-        detailed = {
-            "schema": 1, "checked_at": hub_module.iso_time(NOW),
-            "direction": hub_module.RETURN_DIRECTION, "ip_version": "IPv4",
-            "probe_mode": "detailed", "protocol": "TCP", "queries": 8, "packet_size": 1400,
-            "paths": [
-                {"carrier": "电信", "target": "bj-ct-v4.ip.zstaticcdn.com",
-                 "target_city": "北京", "target_hostname": "bj-ct-v4.ip.zstaticcdn.com",
-                 "target_ip": "219.141.140.10", "label": "CN2 GIA", "evidence": [],
-                 "reached_target": True, "hops": [
-                     {"ttl": 5, "ip": "59.43.1.1", "asn": None, "success": True,
-                      "organization": "CN2-BackBone", "location": "上海", "hostname": "", "rtt_ms": 120.0}
-                 ]},
-                {"carrier": "联通", "target": "bj-cu-v4.ip.zstaticcdn.com",
-                 "target_city": "北京", "target_hostname": "bj-cu-v4.ip.zstaticcdn.com",
-                 "target_ip": "202.106.195.68", "label": "", "evidence": [],
-                 "reached_target": True, "hops": [
-                     {"ttl": 6, "ip": "59.43.2.2", "asn": "AS4809", "success": True,
-                      "organization": "China Telecom", "location": "上海", "hostname": "", "rtt_ms": 130.0}
-                 ]}
-            ]
-        }
-        detailed["collector"] = dict(hub_module.routes.DETAILED_COLLECTOR)
-        normalized = hub_module.normalize_return_report(detailed, NOW)
-        self.assertEqual(normalized["collector"], hub_module.routes.DETAILED_COLLECTOR)
-        for field, wrong in (("upstream_commit", "0" * 40), ("vendor_sha256", "0" * 64),
-                             ("protocol", "UDP"), ("port", 443), ("adapter_version", True),
-                             ("target_timeout_seconds", 601), ("unreviewed_argument", "--unsafe")):
-            changed = copy.deepcopy(detailed)
-            changed["collector"][field] = wrong
-            with self.subTest(collector_field=field), self.assertRaises(hub_module.InvalidReport):
-                hub_module.normalize_return_report(changed, NOW)
-        changed = copy.deepcopy(detailed)
-        del changed["collector"]["function_sha256"]
-        with self.assertRaises(hub_module.InvalidReport):
-            hub_module.normalize_return_report(changed, NOW)
-        legacy = report()
-        legacy["collector"] = dict(hub_module.routes.DETAILED_COLLECTOR)
-        with self.assertRaises(hub_module.InvalidReport):
-            hub_module.normalize_return_report(legacy, NOW)
-        del detailed["collector"]
-        self.assertNotIn("collector", hub_module.normalize_return_report(detailed, NOW))
-        self.assertEqual(normalized["probe_mode"], "detailed")
-        self.assertEqual(normalized["paths"][0]["cn2_evidence"], "provider_annotation")
-        self.assertEqual(normalized["paths"][0]["cn2_classification"], "annotated")
-        self.assertIn("数据源标注", normalized["paths"][0]["label"])
-        self.assertEqual(normalized["paths"][1]["cn2_evidence"], "observed_asn")
-        self.assertEqual(normalized["paths"][1]["cn2_classification"], "observed")
-        detailed["paths"][0]["hops"][0]["asn"] = "AS4134"
-        normalized = hub_module.normalize_return_report(detailed, NOW)
-        self.assertEqual(normalized["paths"][0]["cn2_evidence"], "none")
-        self.assertEqual(normalized["paths"][0]["evidence"], ["AS4134"])
-        sample = detailed["paths"][0]["hops"][0]
-        detailed["paths"][0]["hops"] = [dict(sample, ttl=ttl) for ttl in range(1, 31) for _ in range(8)]
-        normalized = hub_module.normalize_return_report(detailed, NOW)
-        self.assertEqual(len(normalized["paths"][0]["hops"]), 240)
-        detailed["paths"][0]["hops"].append(dict(sample, ttl=30))
-        with self.assertRaises(hub_module.InvalidReport):
-            hub_module.normalize_return_report(detailed, NOW)
-
-    def test_hub_rederives_provider_evidence_and_preserves_observed_163(self):
-        sample = report(["AS4809"])
-        path = sample["paths"][0]
-        path.update(cn2_evidence="observed_asn", cn2_classification="observed",
-                    hops=[{"ttl": 1, "ip": "59.43.182.85", "asn": None, "success": True,
-                           "organization": "中国电信/CN2"},
-                          {"ttl": 2, "ip": "202.96.134.133", "asn": "AS4134", "success": True}])
-        normalized = hub_module.normalize_return_report(sample, NOW)["paths"][0]
-        self.assertEqual(normalized["cn2_evidence"], "provider_annotation")
-        self.assertEqual(normalized["cn2_classification"], "annotated")
-        self.assertEqual(normalized["evidence"], ["AS4134"])
-        self.assertIn("CN2（数据源标注，ASN 未返回）", normalized["label"])
-        self.assertIn("AS4134", normalized["label"])
-        path["hops"][0]["organization"] = "CN20"
-        normalized = hub_module.normalize_return_report(sample, NOW)["paths"][0]
-        self.assertEqual(normalized["cn2_evidence"], "address_inferred")
-        path["hops"][0].update(asn="AS4134", organization="CN2")
-        normalized = hub_module.normalize_return_report(sample, NOW)["paths"][0]
-        self.assertEqual(normalized["cn2_evidence"], "none")
-
-    def test_update_merges_latest_remark_and_keeps_both_directions(self):
-        current = hub_module.routes.replace_measurement("第一份用户备注", forward_report(), forward=True)
-        self.rpc.value[NODE]["public_remark"] = current + "\n用户刚修改的新备注"
-        self.assertEqual(self.post({"token": TOKEN, "report": report()})[0], 200)
-        updated = self.rpc.value[NODE]["public_remark"]
-        self.assertIn("用户刚修改的新备注", updated)
-        self.assertIn("第一份用户备注", updated)
-        self.assertEqual(updated.count("[yunshao-route-v1]"), 1)
-        self.assertEqual(updated.count("[yunshao-forward-v1]"), 1)
-
-    def test_cannot_read_current_remark_or_cannot_write_is_not_success(self):
-        self.rpc.fail_nodes = True
-        self.assertEqual(self.post({"token": TOKEN, "report": report()})[0], 502)
-        self.rpc.fail_nodes = False
-        self.rpc.value[NODE]["public_remark"] = None
-        self.assertEqual(self.post({"token": TOKEN, "report": report()})[0], 502)
-        self.assertEqual(self.rpc.edits, [])
-        self.rpc.value[NODE]["public_remark"] = ""
-        self.rpc.fail_edit = True
-        self.assertEqual(self.post({"token": TOKEN, "report": report()})[0], 502)
-
     def test_normal_agent_metrics_are_relayed_byte_for_byte(self):
         raw = b'{ "jsonrpc": "2.0", "id": 42, "token": "other-secret", "method": "agent.report", "params": { "cpu": 2.5 } }'
         status, response = self.post(raw, hub_module.AGENT_PATH)
@@ -283,39 +131,38 @@ class HubHTTPTests(unittest.TestCase):
                     "os": "Linux", "public_remark": "过期的前缀\n[yunshao-route-v1]\n"
                     + json.dumps(report()) + "\n[/yunshao-route-v1]"}}}
 
-    def test_legacy_upload_removes_stale_remark_and_preserves_other_rpc_fields(self):
-        self.rpc.value[NODE]["public_remark"] = hub_module.routes.replace_measurement(
-            "最新网页备注", forward_report(), forward=True)
-        status, response = self.post(self.legacy(), hub_module.AGENT_PATH)
-        self.assertEqual(status, 200)
-        self.assertEqual(response["id"], "legacy-original-id")
-        proxied = json.loads(self.rpc.relays[0])
-        self.assertEqual(proxied["params"]["info"], {"os": "Linux"})
-        self.assertEqual(proxied["token"], TOKEN)
-        updated = self.rpc.value[NODE]["public_remark"]
-        self.assertNotIn("过期的前缀", updated)
-        self.assertIn("最新网页备注", updated)
-        self.assertIn("[yunshao-forward-v1]", updated)
-        self.assertIn("[yunshao-route-v1]", updated)
-
-    def test_legacy_identity_and_upstream_failure_do_not_write(self):
-        body = self.legacy(); body["token"] = "wrong"
-        self.assertEqual(self.post(body, hub_module.AGENT_PATH)[0], 401)
-        self.assertEqual(self.rpc.relays, [])
-        self.rpc.fail_relay = True
-        self.assertEqual(self.post(self.legacy(), hub_module.AGENT_PATH)[0], 502)
+    def test_legacy_upload_strips_stale_notes_without_touching_metrics(self):
+        original = self.rpc.nodes()
+        for marker in ("[yunshao-route-v1]", "[yunshao-forward-v1]"):
+            request = self.legacy()
+            request["params"]["info"]["public_remark"] = "stale " + marker + " old data"
+            status, response = self.post(request, hub_module.AGENT_PATH)
+            self.assertEqual((status, response["id"]), (200, request["id"]))
+            del request["params"]["info"]["public_remark"]
+            self.assertEqual(json.loads(self.rpc.relays[-1]), request)
+        self.assertEqual(self.rpc.nodes(), original)
         self.assertEqual(self.rpc.edits, [])
 
-    def test_legacy_write_failure_does_not_return_agent_success(self):
-        self.rpc.fail_edit = True
-        self.assertEqual(self.post(self.legacy(), hub_module.AGENT_PATH)[0], 502)
+    def test_ordinary_remark_is_relayed_byte_for_byte(self):
+        request = self.legacy()
+        request["params"]["info"]["public_remark"] = "备注"
+        raw = json.dumps(request).encode()
+        self.assertEqual(self.post(raw, hub_module.AGENT_PATH)[0], 200)
+        self.assertEqual(self.rpc.relays, [raw])
+
+    def test_legacy_relay_does_not_turn_upstream_rejection_into_success(self):
+        self.rpc.fail_relay = True
+        code, response = self.post(self.legacy(), hub_module.AGENT_PATH)
+        self.assertEqual(code, 200)
+        self.assertIn("error", response)
+        self.assertEqual(self.rpc.edits, [])
 
     def test_duplicate_json_keys_and_nan_are_rejected(self):
         for raw in [b'{"token":"wrong","token":"right"}', b'{"report":NaN}', b'{bad']:
-            self.assertEqual(self.post(raw)[0], 400)
+            self.assertEqual(self.post(raw, hub_module.AGENT_PATH)[0], 400)
 
 
-class DatabaseAndForwardTests(unittest.TestCase):
+class DatabaseAndSchedulerTests(unittest.TestCase):
     def test_database_is_read_only_and_uses_current_node_token(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "komari.db"
@@ -347,110 +194,18 @@ class DatabaseAndForwardTests(unittest.TestCase):
             with self.assertRaises(hub_module.HubError):
                 hub_module.TokenDatabase(path).authenticate(TOKEN)
 
-    def test_forward_measurement_is_real_independent_and_cache_survives_restart(self):
+    def test_scheduler_dispatches_both_due_slots_without_scanning_nodes(self):
         rpc = FakeRPC()
-        rpc.value[NODE]["public_remark"] = hub_module.routes.replace_measurement("用户备注", report())
-        calls = []
-
-        def collector(binary, carrier, target, timeout):
-            calls.append((binary, carrier, target, timeout))
-            # The panel's actual outward path differs from the VPS return path.
-            raw = json.dumps({"Hops": [[{"Success": True, "Address": {"IP": "1.1.1.1"},
-                                            "Geo": {"ip": "1.1.1.1", "asnumber": "4134"}}],
-                                       [{"Success": True, "Address": {"IP": target},
-                                         "Geo": {"ip": target, "asnumber": "15169"}}]]})
-            return hub_module.routes.parse_trace(raw, carrier, target), raw, ""
-
-        with tempfile.TemporaryDirectory() as directory:
-            cache_path = Path(directory) / "checked.json"
-            cache = hub_module.CheckedCache(cache_path)
-            hub = hub_module.RouteHub(rpc, nexttrace="/opt/nexttrace", cache=cache,
-                                      source="国内面板 · 单测点", clock=lambda: NOW, collector=collector)
-            self.assertEqual(hub.collect_forward(), 1)
-            self.assertEqual(calls, [("/opt/nexttrace", "国内", "8.8.8.8", 150)])
-            updated = rpc.value[NODE]["public_remark"]
-            document = updated.split("[yunshao-forward-v1]", 1)[1].split("[/yunshao-forward-v1]", 1)[0]
-            forward = json.loads(document)
-            self.assertEqual(forward["direction"], hub_module.FORWARD_DIRECTION)
-            self.assertEqual(forward["paths"][0]["evidence"], ["AS4134", "AS15169"])
-            self.assertEqual(forward["paths"][0]["source"], "国内面板 · 单测点")
-            self.assertTrue(forward["paths"][0]["reached_target"])
-            self.assertIn("[yunshao-route-v1]", updated)
-            restarted = hub_module.RouteHub(rpc, cache=hub_module.CheckedCache(cache_path),
-                                            clock=lambda: NOW, collector=collector)
-            self.assertEqual(restarted.collect_forward(), 0)
-            self.assertEqual(len(calls), 1)
-            restarted.clock = lambda: NOW + timedelta(hours=24)
-            self.assertEqual(restarted.collect_forward(), 1)
-            self.assertEqual(len(calls), 2)
-
-    def test_measurement_does_not_hold_writer_lock_and_keeps_concurrent_return(self):
-        rpc = FakeRPC()
-        entered = threading.Event()
-        release = threading.Event()
-
-        def collector(binary, carrier, target, timeout):
-            entered.set()
-            if not release.wait(3):
-                raise AssertionError("Return writer was blocked by NextTrace")
-            return {"carrier": carrier, "target": target, "label": "", "evidence": ["AS4134"],
-                    "reached_target": False}, "", ""
-
-        hub = hub_module.RouteHub(rpc, clock=lambda: NOW, collector=collector)
-        worker = threading.Thread(target=hub.collect_forward)
-        worker.start()
-        try:
-            self.assertTrue(entered.wait(2))
-            hub.receive({"token": TOKEN, "report": report()})
-        finally:
-            release.set()
-            worker.join(4)
-        self.assertFalse(worker.is_alive())
-        current = rpc.value[NODE]["public_remark"]
-        self.assertIn("[yunshao-route-v1]", current)
-        self.assertIn("[yunshao-forward-v1]", current)
-        self.assertEqual(len(rpc.edits), 2)
-
-    def test_changed_target_during_measurement_is_not_saved(self):
-        rpc = FakeRPC()
-
-        def collector(binary, carrier, target, timeout):
-            rpc.value[NODE]["ipv4"] = "1.1.1.1"
-            return {"carrier": carrier, "target": target, "label": "", "evidence": [],
-                    "reached_target": False}, "", ""
-
-        hub = hub_module.RouteHub(rpc, clock=lambda: NOW, collector=collector)
-        self.assertEqual(hub.collect_forward(), 0)
+        service = hub_module.RouteHub(rpc, clock=lambda: NOW.replace(hour=1))
+        self.addCleanup(service.jobs.close)
+        self.assertIsNone(service.poll({"token": TOKEN, "capabilities": ["nodequality", "tcpquality"]})["job"])
+        with patch.object(service.stop, "wait", side_effect=lambda _: service.stop.set()):
+            service.scheduler_loop()
+        scheduled = service.jobs.db.execute("SELECT direction, trigger FROM route_jobs ORDER BY rowid").fetchall()
+        self.assertEqual([tuple(row) for row in scheduled], [("nodequality", "automatic"), ("tcpquality", "automatic")])
         self.assertEqual(rpc.edits, [])
-
-    def test_bad_node_remark_does_not_stop_other_forward_measurements(self):
-        rpc = FakeRPC()
-        rpc.value[NODE]["public_remark"] = "malformed managed markers"
-        rpc.value[OTHER]["ipv4"] = "1.1.1.1"
-        original = hub_module.routes.replace_measurement
-
-        def merge(remark, report, forward=False):
-            if remark == "malformed managed markers":
-                raise ValueError("Invalid managed route marker")
-            return original(remark, report, forward=forward)
-
-        def collector(binary, carrier, target, timeout):
-            return {"carrier": carrier, "target": target, "label": "", "evidence": [],
-                    "reached_target": False}, "", ""
-
-        hub = hub_module.RouteHub(rpc, clock=lambda: NOW, collector=collector)
-        with patch.object(hub_module.routes, "replace_measurement", side_effect=merge):
-            self.assertEqual(hub.collect_forward(), 1)
-        self.assertEqual(hub.forward_failures, 1)
-        self.assertEqual([identifier for identifier, _ in rpc.edits], [OTHER])
-        self.assertEqual(rpc.value[NODE]["public_remark"], "malformed managed markers")
-
-    def test_only_real_public_ipv4_addresses_are_targets(self):
-        for value in ["192.168.1.1", "127.0.0.1", "169.254.1.1", "100.64.0.1", "0.0.0.0",
-                      "224.0.0.1", "255.255.255.255",
-                      "2001:4860:4860::8888", "1.2.*.*", "8.8.8.8/masked", "8.8.8.8/99", None]:
-            self.assertIsNone(hub_module.public_ipv4(value), value)
-        self.assertEqual(hub_module.public_ipv4("8.8.8.8/24"), "8.8.8.8")
+        self.assertFalse(hasattr(service, "process_forward_job"))
+        self.assertFalse(hasattr(service, "collect_forward"))
 
     def test_binding_to_external_interface_is_rejected(self):
         with self.assertRaises(hub_module.HubError):

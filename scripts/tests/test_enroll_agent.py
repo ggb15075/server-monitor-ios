@@ -212,19 +212,19 @@ class EnrollmentHelperTests(unittest.TestCase):
             config_path = agent_root / "config.json"
             original = json.dumps(config).encode()
             config_path.write_bytes(original)
-            (source / "detect_routes.py").write_text("# collector\n")
+            (unit_root / "yunshao-route.timer").write_text("Unit=yunshao-route.service\n")
+            (unit_root / "yunshao-route.service").write_text(
+                "ExecStart=/usr/bin/python3 /opt/yunshao-route/detect_routes.py\n")
             (source / "route_worker.py").write_text("# worker\n")
             (source / "collect_ip_quality.py").write_text("# IPPure collector\n")
             (source / "nodequality_report.py").write_text("# official full report collector\n")
-            for relative in ("netquality_route.py", "vendor/netquality/nexttrace_route.sh", "vendor/netquality/LICENSE", "vendor/netquality/UPSTREAM.json"):
-                destination = source / relative
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(MODULE_PATH.parent / relative, destination)
+            shutil.copyfile(MODULE_PATH.parent / "tcpquality_report.py", source / "tcpquality_report.py")
             operations = []
             requests = []
             def systemctl(*args, **kwargs):
                 operations.append(args)
-                return subprocess.CompletedProcess(args, 0, "active" if args[0] == "is-active" else "", "")
+                output = {"is-active": "active", "is-enabled": "enabled"}.get(args[0], "")
+                return subprocess.CompletedProcess(args, 0, output, "")
             def download(url, destination, expected):
                 destination.write_bytes(b"verified-binary")
             def request(endpoint, path, body=None, **kwargs):
@@ -242,9 +242,18 @@ class EnrollmentHelperTests(unittest.TestCase):
             self.assertEqual((route_root / "route_worker.py").read_bytes(), (source / "route_worker.py").read_bytes())
             self.assertEqual((route_root / "collect_ip_quality.py").read_bytes(), (source / "collect_ip_quality.py").read_bytes())
             self.assertEqual((route_root / "nodequality_report.py").read_bytes(), (source / "nodequality_report.py").read_bytes())
+            self.assertEqual((route_root / "tcpquality_report.py").read_bytes(), (source / "tcpquality_report.py").read_bytes())
             self.assertTrue((route_root / "state").is_dir())
             self.assertFalse((route_root / "remark-prefix.txt").exists())
             self.assertFalse((unit_root / "yunshao-route.timer").exists())
+            self.assertFalse((unit_root / "yunshao-route.service").exists())
+            self.assertFalse((route_root / "detect_routes.py").exists())
+            self.assertEqual((route_root / "nexttrace").read_bytes(), b"verified-binary")
+            backup, = route_root.glob("retired-units-*")
+            self.assertTrue((backup / "yunshao-route.timer").is_file())
+            self.assertIn(("disable", "--now", "yunshao-route.service"), operations)
+            self.assertLess(operations.index(("is-active", "yunshao-route-worker.service")),
+                            operations.index(("disable", "--now", "yunshao-route.timer")))
             self.assertIn(("disable", "--now", "yunshao-route.timer"), operations)
             self.assertIn(("restart", "yunshao-route-worker.service"), operations)
             self.assertNotIn(("start", "--no-block", "yunshao-route.service"), operations)
@@ -257,7 +266,6 @@ class EnrollmentHelperTests(unittest.TestCase):
             source.mkdir()
             saved = b'{"endpoint":"https://monitor.example","token":"saved-node-token"}'
             (agent_root / "config.json").write_bytes(saved)
-            (source / "detect_routes.py").write_text("# route collector\n")
             (source / "route_worker.py").write_text("# requires collect_ip_quality\n")
             def systemctl(*args, **kwargs):
                 self.assertEqual(args[0], "show")
@@ -277,23 +285,49 @@ class EnrollmentHelperTests(unittest.TestCase):
             self.assertEqual((agent_root / "config.json").read_bytes(), saved)
             self.assertFalse(route_root.exists())
 
-    def test_public_bootstraps_pin_all_python_and_vendor_dependencies(self):
+    def test_retirement_rollback_restores_timer_but_never_restarts_oneshot(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            timer, oneshot = root / "yunshao-route.timer", root / "yunshao-route.service"
+            timer.write_text("Unit=yunshao-route.service")
+            oneshot.write_text("ExecStart=/usr/bin/python3 /opt/yunshao-route/detect_routes.py")
+            calls = []
+
+            def systemctl(*args, **kwargs):
+                calls.append(args)
+                if args == ("daemon-reload",) and calls.count(args) == 1:
+                    raise RuntimeError("failed reload")
+                output = {"is-enabled": "enabled-runtime", "is-active": "active"}.get(args[0], "")
+                return subprocess.CompletedProcess(args, 0, output, "")
+
+            with patch.object(enroll, "UNIT_ROOT", root), patch.object(enroll, "ROUTE_ROOT", root), \
+                    patch.object(enroll, "run_systemctl", systemctl), self.assertRaisesRegex(RuntimeError, "failed reload"):
+                enroll.retire_legacy_units()
+            self.assertTrue(timer.exists() and oneshot.exists())
+            self.assertIn(("disable", "--runtime", "--now", timer.name), calls)
+            self.assertIn(("enable", "--runtime", timer.name), calls)
+            self.assertIn(("start", timer.name), calls)
+            self.assertNotIn(("start", oneshot.name), calls)
+
+    def test_public_bootstraps_pin_exact_worker_dependencies(self):
         root = MODULE_PATH.parents[1]
         for filename in ("deploy/install.sh", "deploy/upgrade-route-worker.sh"):
             self.check_bootstrap_pins(root, filename)
 
     def check_bootstrap_pins(self, root, filename):
         bootstrap = (root / filename).read_text(encoding="utf-8")
-        self.assertIn("worker-v154", bootstrap)
+        self.assertIn("worker-v160", bootstrap)
+        batch = re.search(r"for TASK_HELPER in ([^;]+); do", bootstrap)
+        self.assertIsNotNone(batch)
+        self.assertCountEqual(batch.group(1).split(), ("enroll_agent.py", *enroll.ROUTE_ASSETS))
+        self.assertNotIn("vendor/netquality", bootstrap)
         for variable, name in (("TASK_ENROLL_SHA256", "enroll_agent.py"),
-                               ("TASK_ROUTES_SHA256", "detect_routes.py"),
                                ("TASK_WORKER_SHA256", "route_worker.py"),
                                ("TASK_NATIVE_SHA256", "collect_ip_quality.py"),
                                ("TASK_NODEQUALITY_SHA256", "nodequality_report.py"),
-                               ("TASK_ADAPTER_SHA256", "netquality_route.py"),
-                               ("TASK_VENDOR_SHA256", "vendor/netquality/nexttrace_route.sh"),
-                               ("TASK_LICENSE_SHA256", "vendor/netquality/LICENSE"),
-                               ("TASK_UPSTREAM_SHA256", "vendor/netquality/UPSTREAM.json")):
+                               ("TASK_TCPQUALITY_SHA256", "tcpquality_report.py")):
+            self.assertIn(f'"${variable}"', bootstrap)
+            self.assertIn('/' + name + '" | sha256sum --check', bootstrap)
             expected = re.search(variable + r"='([0-9a-f]{64})'", bootstrap)
             self.assertIsNotNone(expected, variable)
             actual = hashlib.sha256((root / "scripts" / name).read_bytes()).hexdigest()

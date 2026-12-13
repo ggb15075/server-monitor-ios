@@ -7,15 +7,6 @@ struct RouteReport: Equatable {
     var returnRoute: RouteMeasurement?
 }
 
-enum RouteDirection: Equatable {
-    case forward
-    case returnRoute
-
-    var title: String { self == .forward ? "去程" : "回程" }
-    var caption: String { self == .forward ? "所列国内测点 → VPS" : "VPS 本机 → 国内目标" }
-    var symbol: String { self == .forward ? "arrow.up.right" : "arrow.down.left" }
-}
-
 struct RouteMeasurement: Equatable {
     var checkedAt: Date
     var direction: String

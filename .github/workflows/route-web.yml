@@ -37,4 +37,4 @@ jobs:
           bash -n deploy/install.sh
           sh -n deploy/install-route-detector.sh
           sh -n deploy/upgrade-route-worker.sh
-          python3 -m py_compile scripts/route_hub.py scripts/route_jobs.py scripts/route_worker.py scripts/ip_quality.py scripts/native_quality.py scripts/collect_ip_quality.py deploy/update-route-web.py deploy/update-ip-quality.py
+          python3 -m py_compile scripts/route_hub.py scripts/route_jobs.py scripts/route_worker.py scripts/tcpquality_report.py scripts/ip_quality.py scripts/native_quality.py scripts/collect_ip_quality.py deploy/update-route-web.py deploy/update-ip-quality.py

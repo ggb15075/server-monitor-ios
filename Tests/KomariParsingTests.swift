@@ -293,3 +293,27 @@ final class KomariParsingTests: XCTestCase {
         try KomariClient.decode(T.self, data: Data(text.utf8))
     }
 }
+
+private extension DemoData {
+    /// Legacy parser fixture only. No route summary is presented in the app.
+    static var cn2EvidenceMeasurement: RouteMeasurement? {
+        let time = ISO8601DateFormatter().string(from: Date())
+        let hops: [[String: Any]] = [
+            ["ttl": 6, "ip": "59.43.182.85", "organization": "中国电信/CN2", "success": true, "rtt_ms": 128.2],
+            ["ttl": 7, "ip": "202.97.1.1", "asn": "AS4134", "organization": "中国电信", "success": true, "rtt_ms": 132.1]
+        ]
+        let path: [String: Any] = [
+            "carrier": "电信（示例）", "target": "sh-ct-v4.ip.zstaticcdn.com", "target_city": "上海",
+            "target_hostname": "sh-ct-v4.ip.zstaticcdn.com", "reached_target": false,
+            "source": "VPS 本机 · 演示数据", "hops": hops
+        ]
+        let payload: [String: Any] = [
+            "schema": 1, "checked_at": time, "direction": "VPS → 中国大陆（回程）· 演示示例",
+            "ip_version": "IPv4", "probe_mode": "detailed", "protocol": "TCP", "queries": 8, "packet_size": 1400,
+            "paths": [path]
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return nil }
+        let block = RouteReportParser.openingMarker + String(decoding: data, as: UTF8.self) + RouteReportParser.closingMarker
+        return RouteReportParser.parse(block)?.returnRoute
+    }
+}

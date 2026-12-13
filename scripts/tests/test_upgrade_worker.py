@@ -3,7 +3,6 @@ import json
 import os
 from pathlib import Path
 import stat
-import shutil
 import subprocess
 import tempfile
 import unittest
@@ -74,15 +73,11 @@ class UpgradeWorkerTests(unittest.TestCase):
         config = agent / "config.json"
         config.write_bytes(b'{"token":"unchanged-node-identity"}')
         (root / "nexttrace").write_bytes(b"unchanged-nexttrace")
-        for name in ("detect_routes.py", "route_worker.py", "collect_ip_quality.py", "nodequality_report.py"):
+        for name in ("route_worker.py", "collect_ip_quality.py", "nodequality_report.py", "tcpquality_report.py"):
             (source / "scripts" / name).write_bytes(("# new " + name + "\n").encode())
             if native_exists or name != "collect_ip_quality.py":
                 (root / name).write_bytes(("# old " + name + "\n").encode())
                 (root / name).chmod(0o600)
-        for relative in ("netquality_route.py", "vendor/netquality/nexttrace_route.sh", "vendor/netquality/LICENSE", "vendor/netquality/UPSTREAM.json"):
-            destination = source / "scripts" / relative
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(ROOT / "scripts" / relative, destination)
         (source / "scripts" / "enroll_agent.py").write_text("ROUTE_WORKER_UNIT = " + repr(UNIT) + "\n", encoding="utf-8")
         (units / WORKER).write_text(UNIT + "# old unit\n", encoding="utf-8")
         (units / ROUTE).write_text("ExecStart=/usr/bin/python3 /opt/yunshao-route/detect_routes.py\n", encoding="utf-8")
@@ -136,7 +131,7 @@ class UpgradeWorkerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             source, root, units, config = self.fixture(Path(directory).resolve())
             systemd = FakeSystemd({WORKER: {"enabled": "enabled", "active": True},
-                                  ROUTE: {"enabled": "disabled", "active": False},
+                                  ROUTE: {"enabled": "disabled", "active": True},
                                   TIMER: {"enabled": "enabled", "active": True}})
             identity, binary = config.read_bytes(), (root / "nexttrace").read_bytes()
             backup = upgrade(source, root, units, config, systemd)
@@ -145,7 +140,13 @@ class UpgradeWorkerTests(unittest.TestCase):
             self.assertEqual((root / "nexttrace").read_bytes(), binary)
             self.assertTrue(systemd.services[WORKER]["active"])
             self.assertFalse(systemd.services[TIMER]["active"])
-            for relative in ("netquality_route.py", "vendor/netquality/nexttrace_route.sh", "vendor/netquality/LICENSE", "vendor/netquality/UPSTREAM.json"):
+            self.assertFalse(systemd.services[ROUTE]["active"])
+            self.assertLess(systemd.calls.index(["is-active", "--quiet", WORKER]), systemd.calls.index(["stop", ROUTE]))
+            self.assertFalse((units / TIMER).exists())
+            self.assertFalse((units / ROUTE).exists())
+            self.assertFalse((root / "detect_routes.py").exists())
+            self.assertFalse((root / "vendor").exists())
+            for relative in ("route_worker.py", "nodequality_report.py", "tcpquality_report.py", "collect_ip_quality.py"):
                 self.assertEqual((root / relative).read_bytes(), (source / "scripts" / relative).read_bytes())
             if os.name == "nt":
                 # Windows chmod does not expose POSIX executable permissions;
@@ -156,7 +157,7 @@ class UpgradeWorkerTests(unittest.TestCase):
             self.assertTrue(all(call[0] in ("is-active", "is-enabled") for call in systemd.calls))
             self.assertEqual(len(list(root.glob("upgrade-backup-*"))), 1)
 
-    def test_source_check_validates_complete_vendor_without_service_changes(self):
+    def test_source_check_validates_current_bundle_without_service_changes(self):
         with tempfile.TemporaryDirectory() as directory:
             source, root, units, config = self.fixture(Path(directory).resolve())
             systemd = FakeSystemd({})
@@ -165,12 +166,12 @@ class UpgradeWorkerTests(unittest.TestCase):
             self.assertFalse((root / "vendor").exists())
             self.assertEqual(list(root.glob("upgrade-backup-*")), [])
 
-    def test_changed_vendor_fails_before_stopping_services(self):
+    def test_invalid_tcpquality_module_fails_before_stopping_services(self):
         with tempfile.TemporaryDirectory() as directory:
             source, root, units, config = self.fixture(Path(directory).resolve())
-            (source / "scripts/vendor/netquality/nexttrace_route.sh").write_text("altered function")
+            (source / "scripts/tcpquality_report.py").write_text("invalid python")
             systemd = FakeSystemd({})
-            with self.assertRaisesRegex(ValueError, "NetQuality source bundle is invalid"):
+            with self.assertRaises(SyntaxError):
                 upgrade(source, root, units, config, systemd)
             self.assertEqual(systemd.calls, [])
 

@@ -5,53 +5,72 @@ struct NodeNetworkView: View {
     @EnvironmentObject private var store: MonitorStore
     @Environment(\.scenePhase) private var scenePhase
     let node: ServerNode
-    @State private var tab = 0
+    @State private var tab: Int
     @State private var routes: RouteStatusResponse?
     @State private var quality: IPQualityResponse?
     @State private var routeError: String?
     @State private var qualityError: String?
-    @State private var routeMessage: String?
+    @State private var reportMessage: String?
     @State private var qualityMessage: String?
-    @State private var submittingRoute = false
+    @State private var submittingReport = false
     @State private var submittingQuality = false
     @State private var loading = false
     @State private var loadedConnection = ""
-    @State private var routeOperation: Task<Void, Never>?
+    @State private var reportOperation: Task<Void, Never>?
     @State private var qualityOperation: Task<Void, Never>?
     @State private var selectedReport: RouteJob?
+    @State private var routeRequestID = UUID()
+    @State private var qualityRequestID = UUID()
+    @State private var tcpOperation: Task<Void, Never>?
+    @State private var tcpMessage: String?
+    @State private var submittingTCP = false
+
+    init(node: ServerNode, showIPQuality: Bool = false) {
+        self.node = node
+        _tab = State(initialValue: showIPQuality ? 1 : 0)
+    }
 
     private var qualityNode: IPQualityNode? { quality?.nodes[node.id] }
-    private var routeBusy: Bool {
-        let fullReportBusy = routes?.fullReportJob?.uuid == node.id && routes?.fullReportJob?.isActive == true
-        return submittingRoute || (routes?.jobs.contains { $0.uuid == node.id && $0.isActive } ?? false) || fullReportBusy
+    private var reportJob: RouteJob? { routes?.nodeQualityJob(for: node.id) }
+    private var reportBusy: Bool { submittingReport || reportJob?.isActive == true }
+    private var reportEnabled: Bool {
+        !store.isDemo && !reportBusy && routeError == nil &&
+        routes?.canRun == true && routes?.supportsNodeQuality(node.id) == true
     }
     private var qualityBusy: Bool { submittingQuality || qualityNode?.isBusy == true }
     private var taskID: String { "\(store.connectionID)-\(node.id)-\(scenePhase == .active)" }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 15) {
-            HStack {
-                Label("网络详情", systemImage: "network")
-                    .font(.system(size: 14, weight: .semibold))
-                Spacer()
-                if loading { ProgressView().scaleEffect(0.75) }
-                Button { Task { await refresh() } } label: { Image(systemName: "arrow.clockwise") }
-                    .accessibilityLabel("刷新线路和 IP 质量结果")
-                    .disabled(loading)
+        VStack(alignment: .leading, spacing: 14) {
+            reportBar
+            VStack(alignment: .leading, spacing: 15) {
+                HStack {
+                    Label("网络详情", systemImage: "network")
+                        .font(.system(size: 14, weight: .semibold))
+                    Spacer()
+                    if loading { ProgressView().scaleEffect(0.75) }
+                    Button { Task { await refresh() } } label: { Image(systemName: "arrow.clockwise") }
+                        .accessibilityLabel("刷新检测报告、三网质量和 IP 质量")
+                        .disabled(loading)
+                }
+                Picker("网络详情类别", selection: $tab) {
+                    Text("三网质量").tag(0)
+                    Text("IP 质量").tag(1)
+                }.pickerStyle(.segmented)
+                if tab == 0 {
+                    TCPQualityPanel(nodeID: node.id, status: routes, demo: store.isDemo,
+                                    submitting: submittingTCP, error: routeError, message: tcpMessage, run: runTCP)
+                } else { qualityContent }
             }
-            Picker("网络详情类别", selection: $tab) {
-                Text("线路实测").tag(0)
-                Text("IP 质量").tag(1)
-            }.pickerStyle(.segmented)
-            if tab == 0 { routeContent } else { qualityContent }
+            .padding(17)
+            .background(MonitorStyle.card, in: RoundedRectangle(cornerRadius: 17))
         }
-        .padding(17)
-        .background(MonitorStyle.card, in: RoundedRectangle(cornerRadius: 17))
         .task(id: taskID) {
             guard scenePhase == .active else { return }
             if loadedConnection != store.connectionID {
                 routes = nil; quality = nil; routeError = nil; qualityError = nil
-                routeMessage = nil; qualityMessage = nil
+                reportMessage = nil; qualityMessage = nil; tcpMessage = nil
+                selectedReport = nil
                 loadedConnection = store.connectionID
             }
             await refresh()
@@ -64,59 +83,69 @@ struct NodeNetworkView: View {
                 await refresh()
             }
         }
-        .onDisappear { routeOperation?.cancel(); qualityOperation?.cancel() }
+        .onDisappear { reportOperation?.cancel(); qualityOperation?.cancel(); tcpOperation?.cancel() }
         .sheet(item: $selectedReport) { job in
             NavigationStack { RouteReportView(job: job, nodeName: node.name) }
                 .environmentObject(store)
         }
     }
 
-    private var routeContent: some View {
-        VStack(alignment: .leading, spacing: 13) {
-            actionButton(routeBusy ? "线路检测中…" : "立即检测去程和回程", symbol: "point.topleft.down.to.point.bottomright.curvepath",
-                         disabled: routeBusy || routes?.canRun != true || routeError != nil || store.isDemo) { runRoutes() }
-            if store.isDemo {
-                note("双向线路、任务状态及 IP 数据均为演示示例。")
-            } else if routes?.canRun == false {
-                note("使用面板管理员 API Token 连接后可手动检测。")
-            }
-            if let routeMessage { note(routeMessage, color: MonitorStyle.mint) }
-            if let routeError { note(routeError, color: .orange) }
-            note("自动检测：每天北京时间 08:00")
-            if let next = routes?.schedule?.nextRunAt { timestamp("下次", next) }
-            ForEach(latestJobs) { job in
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        Text(job.directionTitle).fontWeight(.medium)
-                        Spacer()
-                        if job.isActive { ProgressView().scaleEffect(0.65) }
-                        Text(job.statusTitle).foregroundColor(job.status == "failed" ? .orange : .secondary)
-                    }.font(.system(size: 11))
-                    if let stage = job.stageTitle {
-                        note([stage, job.progressTitle, job.elapsedTitle].compactMap { $0 }.joined(separator: " · "))
+    private var reportBar: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 12) {
+                Button {
+                    if let report = reportEntry { selectedReport = report }
+                } label: {
+                    HStack(spacing: 9) {
+                        Image(systemName: "doc.text.magnifyingglass")
+                            .font(.system(size: 19)).foregroundColor(MonitorStyle.mint)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(reportEntry == nil ? "完整检测报告" : "查看完整检测报告")
+                                .font(.system(size: 14, weight: .semibold))
+                            Text("NodeQuality · 每天北京时间 08:00")
+                                .font(.system(size: 10)).foregroundColor(.secondary)
+                        }
+                        Spacer(minLength: 0)
+                        if reportEntry != nil {
+                            Image(systemName: "chevron.right").font(.caption).foregroundColor(MonitorStyle.mint)
+                        }
                     }
-                    if job.isActive {
-                        timestamp("最近心跳", job.heartbeatAt)
-                        note("检测在节点后台继续；下方保留上次成功结果，完成后更新。")
-                    }
-                    if let error = job.error, !error.isEmpty { note(error, color: .orange) }
-                    timestamp(job.finishedAt == nil ? "提交" : "完成", job.finishedAt ?? job.createdAt)
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain).disabled(reportEntry == nil)
+                .accessibilityIdentifier("nodequality-report")
+                Button(reportBusy ? "检测中" : reportEntry == nil ? "检测" : "重测", action: runReport)
+                    .buttonStyle(.bordered).tint(MonitorStyle.mint).font(.system(size: 12, weight: .medium))
+                    .disabled(!reportEnabled).accessibilityIdentifier("nodequality-run")
+            }
+            if let job = reportJob, job.isActive {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    note([job.stageTitle ?? job.statusTitle, job.progressTitle, job.elapsedTitle]
+                        .compactMap { $0 }.joined(separator: " · "))
+                }
+            } else if let job = reportJob, ["failed", "error", "timed_out", "interrupted"].contains(job.status) {
+                note(job.statusTitle + (job.error.map { " · " + $0 } ?? ""), color: .orange)
             }
             if let report = reportEntry {
-                Button { selectedReport = report } label: {
-                    HStack {
-                        Label("查看完整检测报告", systemImage: "doc.text.magnifyingglass")
-                        Spacer()
-                        Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold))
-                    }.font(.system(size: 12, weight: .medium)).padding(.vertical, 6)
-                }.buttonStyle(.bordered).tint(MonitorStyle.mint)
+                timestamp("上次完成", report.finishedAt ?? report.createdAt)
+            } else if routes != nil && !reportBusy {
+                note("暂无可用的官方报告。")
             }
-            if let seen = routes?.workerLastSeen { timestamp("节点采集服务最近连接", seen) }
-            RouteDirectionPanel(direction: .forward, measurement: node.routeReport?.forward, detailed: true)
-            RouteDirectionPanel(direction: .returnRoute, measurement: node.routeReport?.returnRoute, detailed: true)
-            note("实测 ASN、CN2 数据源标注和地址段推断分别展示；未返回 ASN 的标注不作为 AS4809 实测。去程由所列国内测点发起，回程由 VPS 本机发起，均仅代表所列目标。单凭 ASN 无法区分 GT 与 GIA。")
+            if let reportMessage { note(reportMessage) }
+            if let routeError {
+                if tab == 1 { note(routeError, color: .orange) }
+            } else if let routes, !store.isDemo {
+                if !routes.supportsNodeQuality(node.id) {
+                    note("节点未接入完整检测或暂时离线。")
+                } else if !routes.canRun {
+                    note("仅管理员可发起检测。")
+                }
+            }
         }
+        .padding(.horizontal, 17).padding(.vertical, 11)
+        .background(MonitorStyle.card, in: RoundedRectangle(cornerRadius: 17))
     }
 
     private var reportEntry: RouteJob? {
@@ -124,21 +153,11 @@ struct NodeNetworkView: View {
         return routes?.completeReport(nodeID: node.id)
     }
 
-    private var latestJobs: [RouteJob] {
-        var directions = Set<String>()
-        var latest = Array((routes?.jobs ?? []).filter {
-            $0.uuid == node.id && ["forward", "return"].contains($0.direction) && directions.insert($0.direction).inserted
-        }.prefix(2))
-        if let reportJob = routes?.fullReportJob, reportJob.uuid == node.id, reportJob.direction == "nodequality" {
-            latest.append(reportJob)
-        }
-        return latest
-    }
-
     private var qualityContent: some View {
         VStack(alignment: .leading, spacing: 13) {
             actionButton(qualityBusy ? "IP 检测中…" : "立即检测 IP", symbol: "checkmark.shield",
                          disabled: qualityBusy || quality?.canRun != true || qualityError != nil || store.isDemo) { runQuality() }
+                .accessibilityIdentifier("ip-quality-run")
             note("自动检测：每小时北京时间整点")
             if let next = quality?.schedule?.nextRunAt { timestamp("下次", next) }
             if store.isDemo { note("演示数据 · 分数及地址仅供预览。", color: MonitorStyle.violet) }
@@ -312,23 +331,33 @@ struct NodeNetworkView: View {
     }
 
     private func refreshRoutes() async {
+        // A poll started before a manual submission must not replace its newer status.
+        let requestID = UUID()
+        routeRequestID = requestID
         do {
             let result = try await store.fetchRouteStatus(nodeID: node.id)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, requestID == routeRequestID else { return }
             routes = result; routeError = nil
+            if !store.isDemo, reportEntry == nil { selectedReport = nil }
+            if result.tcpJob(for: node.id)?.isActive == true { tcpMessage = nil }
+            if result.nodeQualityJob(for: node.id)?.isActive == true { reportMessage = nil }
         } catch {
-            guard !Task.isCancelled, !(error is CancellationError) else { return }
-            routeError = diagnosticError(error, name: "线路")
+            guard !Task.isCancelled, requestID == routeRequestID, !(error is CancellationError) else { return }
+            if case MonitorError.unauthorized = error { routes = nil; selectedReport = nil }
+            routeError = diagnosticError(error, name: "网络检测")
         }
     }
 
     private func refreshQuality() async {
+        let requestID = UUID()
+        qualityRequestID = requestID
         do {
             let result = try await store.fetchIPQuality(nodeID: node.id)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, requestID == qualityRequestID else { return }
             quality = result; qualityError = nil
         } catch {
-            guard !Task.isCancelled, !(error is CancellationError) else { return }
+            guard !Task.isCancelled, requestID == qualityRequestID, !(error is CancellationError) else { return }
+            if case MonitorError.unauthorized = error { quality = nil; qualityMessage = nil }
             qualityError = diagnosticError(error, name: "IP 质量")
         }
     }
@@ -344,22 +373,42 @@ struct NodeNetworkView: View {
         return "\(name)服务暂时无法连接，保留上次读取结果；页面显示期间会自动重试。"
     }
 
-    private func runRoutes() {
-        guard !routeBusy, routes?.canRun == true, !store.isDemo else { return }
-        submittingRoute = true; routeMessage = nil
-        routeOperation = Task {
-            defer { submittingRoute = false }
+    private func runReport() {
+        guard reportEnabled else { return }
+        submittingReport = true
+        reportMessage = nil
+        reportOperation = Task {
+            defer { submittingReport = false }
             do {
-                let result = try await store.runRoutes(nodeID: node.id, includeNodeQuality: routes?.nodequalityAvailable == true)
+                let result = try await store.runNodeQuality(nodeID: node.id)
                 guard !Task.isCancelled else { return }
-                routeMessage = result.jobs.isEmpty ? "任务已存在，正在刷新状态。" : "双向线路任务已提交，等待测点和节点完成。"
-                await refreshRoutes()
-                await store.refresh()
+                reportMessage = result.accepted(nodeID: node.id, direction: "nodequality")
+                    ? "已提交，等待节点领取任务。" : "没有可提交的完整检测任务，请检查节点状态。"
             } catch {
                 guard !Task.isCancelled, !(error is CancellationError) else { return }
-                routeMessage = "提交结果暂未确认，后台任务可能已建立；正在读取状态，请勿重复提交。"
-                await refreshRoutes()
+                reportMessage = "提交结果尚未确认，请刷新状态后再试。"
             }
+            await refreshRoutes()
+        }
+    }
+
+    private func runTCP() {
+        guard !submittingTCP, !store.isDemo, routeError == nil, routes?.canRun == true,
+              routes?.tcpqualityAvailable?.contains(node.id) == true, routes?.tcpJob(for: node.id)?.isActive != true else { return }
+        submittingTCP = true
+        tcpMessage = nil
+        tcpOperation = Task {
+            defer { submittingTCP = false }
+            do {
+                let result = try await store.runTCPQuality(nodeID: node.id)
+                guard !Task.isCancelled else { return }
+                tcpMessage = result.accepted(nodeID: node.id, direction: "tcpquality")
+                    ? "已提交，等待节点领取任务。" : "没有可提交的三网检测任务，请检查节点状态。"
+            } catch {
+                guard !Task.isCancelled, !(error is CancellationError) else { return }
+                tcpMessage = "提交结果尚未确认，请刷新状态后再试。"
+            }
+            await refreshRoutes()
         }
     }
 

@@ -6,7 +6,6 @@ reuses existing local credentials, and never changes metric-agent settings.
 """
 from datetime import datetime, timezone
 import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -15,6 +14,8 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
+import stat
 
 
 def run(*args):
@@ -29,6 +30,66 @@ def write(path, value, mode=0o600):
     temporary.replace(path)
 
 
+HUB_MODULES = ('route_hub.py', 'route_jobs.py', 'ip_quality.py', 'native_quality.py', 'tcpquality_report.py')
+WORKER_MODULES = ('route_worker.py', 'enroll_agent.py', 'collect_ip_quality.py',
+                  'nodequality_report.py', 'tcpquality_report.py')
+
+
+def upgrade_caddy(old):
+    """Adjust the old 2 MB limit only for the authenticated full report path."""
+    if 'handle /api/yunshao/routes {' in old:
+        old = old.replace('handle /api/yunshao/routes {',
+            '@yunshao_routes path /api/yunshao/routes /api/yunshao/routes/*\n    handle @yunshao_routes {', 1)
+    if 'handle @yunshao_routes {' not in old:
+        raise ValueError('Unrecognized existing Caddy route-hub configuration')
+    pattern = (r'(?m)(^[ \t]*handle @yunshao_routes \{\s*\n)([ \t]*)'
+               r'request_body\s*\{\s*max_size\s+2MB\s*\}')
+    def replace(match):
+        prefix, indent = match.groups()
+        return prefix + indent + ('@yunshao_small_requests not path /api/yunshao/routes/nodequality/report\n'
+            + indent + 'request_body @yunshao_small_requests {\n'
+            + indent + '    max_size 2MB\n' + indent + '}\n'
+            + indent + 'request_body /api/yunshao/routes/nodequality/report {\n'
+            + indent + '    max_size 33554432\n' + indent + '}')
+    return re.sub(pattern, replace, old, count=1)
+
+
+def install_files(files, caddy, backup):
+    """Replace only the reviewed files and restore them on service failure."""
+    previous = {}
+    for path in files:
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise ValueError('Unexpected installation path: ' + path.name)
+        previous[path] = (path.read_bytes(), stat.S_IMODE(path.stat().st_mode)) if path.exists() else None
+    hub = 'yunshao-route-hub.service'
+    written = []
+    run('systemctl', 'stop', hub)
+    try:
+        for path, (data, mode) in files.items():
+            write(path, data, mode)
+            written.append(path)
+        run('systemctl', 'daemon-reload')
+        run('systemctl', 'start', hub)
+        run('systemctl', 'is-active', '--quiet', hub)
+        if caddy in files:
+            run('systemctl', 'reload', 'caddy')
+    except Exception as failure:
+        try:
+            run('systemctl', 'stop', hub)
+            for path in reversed(written):
+                if previous[path] is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    write(path, *previous[path])
+            run('systemctl', 'daemon-reload')
+            run('systemctl', 'start', hub)
+            if caddy in written:
+                run('systemctl', 'reload', 'caddy')
+        except Exception as rollback:
+            raise RuntimeError('Restore the previous installation from ' + str(backup)) from rollback
+        raise RuntimeError('Service update failed. Previous files restored from ' + str(backup)) from failure
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--source-dir', type=Path, default=Path(__file__).resolve().parents[1])
@@ -36,35 +97,39 @@ def main():
     source = args.source_dir.resolve()
     if os.geteuid() != 0:
         parser.error('Run as root on the existing VPS panel.')
-    required = ['scripts/route_hub.py', 'scripts/route_jobs.py', 'scripts/ip_quality.py', 'scripts/native_quality.py', 'scripts/collect_ip_quality.py', 'scripts/detect_routes.py',
-                'scripts/route_worker.py', 'scripts/nodequality_report.py', 'scripts/enroll_agent.py', 'scripts/netquality_route.py',
-                'scripts/vendor/netquality/nexttrace_route.sh', 'scripts/vendor/netquality/LICENSE',
-                'scripts/vendor/netquality/UPSTREAM.json', 'assets/routes.js',
-                'assets/routes.css', 'deploy/route-hub.caddy', 'deploy/yunshao-route-hub.service',
-                'deploy/upgrade-route-worker.sh']
+    required = ['scripts/' + name for name in set(HUB_MODULES + WORKER_MODULES)]
+    required += ['assets/routes.js', 'assets/routes.css', 'deploy/route-hub.caddy',
+                 'deploy/yunshao-route-hub.service', 'deploy/upgrade-route-worker.sh', 'deploy/install.sh']
     if any(not (source / name).is_file() for name in required):
         parser.error('The reviewed source tree is incomplete.')
     # Published versioned assets are immutable. Check every candidate before
     # touching service state, aliases or the web UI.
-    public = Path('/srv/yunshao-web/yunshao-routes/worker-v154')
-    public_sources = {name: source / 'scripts' / name for name in (
-        'detect_routes.py', 'route_worker.py', 'enroll_agent.py', 'collect_ip_quality.py', 'nodequality_report.py',
-        'netquality_route.py', 'vendor/netquality/nexttrace_route.sh',
-        'vendor/netquality/LICENSE', 'vendor/netquality/UPSTREAM.json')}
+    public = Path('/srv/yunshao-web/yunshao-routes/worker-v160')
+    public_sources = {name: source / 'scripts' / name for name in WORKER_MODULES}
     public_sources.update({'upgrade.sh': source / 'deploy/upgrade-route-worker.sh',
                            'install.sh': source / 'deploy/install.sh'})
     for relative, origin in public_sources.items():
         target = public / relative
         if target.exists() and target.read_bytes() != origin.read_bytes():
-            raise ValueError('Versioned worker-v154 assets already exist with different bytes; publish a new version.')
+            raise ValueError('Versioned worker-v160 assets already exist with different bytes; publish a new version.')
     credentials = Path('/etc/yunshao-route-hub/credentials.json')
     caddy = Path('/etc/caddy/Caddyfile')
-    if not credentials.is_file() or not caddy.is_file() or not Path('/opt/yunshao-route/nexttrace').is_file():
-        parser.error('The existing YunShao panel and NextTrace are required.')
-    for filename in ['route_hub.py', 'route_jobs.py', 'ip_quality.py', 'native_quality.py', 'collect_ip_quality.py', 'nodequality_report.py', 'detect_routes.py', 'route_worker.py', 'netquality_route.py']:
+    if not credentials.is_file() or not caddy.is_file():
+        parser.error('An existing YunShao panel is required.')
+    original_caddy = caddy.read_text(encoding='utf8')
+    updated = upgrade_caddy(original_caddy)
+    # Validate beside the real Caddyfile to preserve relative import paths.
+    # A rejected configuration must leave the running service untouched.
+    if updated != original_caddy:
+        with tempfile.NamedTemporaryFile(dir=caddy.parent, mode='w', encoding='utf8') as candidate:
+            candidate.write(updated)
+            candidate.flush()
+            run('caddy', 'validate', '--config', candidate.name, '--adapter', 'caddyfile')
+    for filename in set(HUB_MODULES + WORKER_MODULES):
         compile((source/'scripts'/filename).read_text(encoding='utf8'), filename, 'exec')
-    run('bash', '-n', str(source/'deploy/upgrade-route-worker.sh'))
-    backup = Path('/var/backups/yunshao-routes') / datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ-web-v154')
+    run('sh', '-n', str(source/'deploy/upgrade-route-worker.sh'))
+    run('bash', '-n', str(source/'deploy/install.sh'))
+    backup = Path('/var/backups/yunshao-routes') / datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ-web-v160')
     backup.mkdir(parents=True, mode=0o700)
     snapshots = [caddy, Path('/opt/yunshao-route-hub'), Path('/srv/yunshao-web/yunshao-routes'),
                  Path('/etc/systemd/system/yunshao-route-hub.service')]
@@ -85,60 +150,37 @@ def main():
     custom = json.loads(row[0]) if row else ''
     if not isinstance(custom, str): raise ValueError('Invalid existing custom_body')
     write(backup/'custom-body-before.json', json.dumps(custom, ensure_ascii=False))
-    run('systemctl', 'stop', 'yunshao-route-hub.service')
-    for name in ['route_hub.py', 'route_jobs.py', 'ip_quality.py', 'native_quality.py', 'detect_routes.py', 'netquality_route.py',
-                 'vendor/netquality/nexttrace_route.sh', 'vendor/netquality/LICENSE', 'vendor/netquality/UPSTREAM.json']:
-        write(Path('/opt/yunshao-route-hub')/name, (source/'scripts'/name).read_bytes(), 0o700)
-    web = Path('/srv/yunshao-web/yunshao-routes')
-    web.mkdir(parents=True, exist_ok=True, mode=0o755)
+    Path('/var/lib/yunshao-route-hub').mkdir(parents=True, exist_ok=True, mode=0o700)
+    if caddy.read_text(encoding='utf8') != original_caddy:
+        raise ValueError('The Caddy configuration changed during installation.')
+    files = {Path('/opt/yunshao-route-hub')/name: ((source/'scripts'/name).read_bytes(), 0o700)
+             for name in HUB_MODULES}
+    web = public.parent
+    public.mkdir(parents=True, exist_ok=True, mode=0o755)
+    public.chmod(0o755)
     for name in ['routes.js', 'routes.css']:
-        write(web/name, (source/'assets'/name).read_bytes(), 0o644)
-    # Public assets contain code and pinned checksums only, never registration
-    # keys or the hub's administrator identity.
-    worker_script = (source/'deploy/upgrade-route-worker.sh').read_text(encoding='utf8')
-    worker_script = worker_script.replace('__YUNSHAO_ASSET_BASE__', '/yunshao-routes/worker-v154')
-    write(web/'upgrade-route-worker.sh', worker_script, 0o644)
-    bundle = web/'worker-v154'
-    bundle.mkdir(exist_ok=True, mode=0o755)
-    for name in ['detect_routes.py', 'route_worker.py', 'enroll_agent.py', 'collect_ip_quality.py', 'nodequality_report.py', 'netquality_route.py',
-                 'vendor/netquality/nexttrace_route.sh', 'vendor/netquality/LICENSE', 'vendor/netquality/UPSTREAM.json']:
-        write(bundle/name, (source/'scripts'/name).read_bytes(), 0o644)
-        for directory in (bundle/name).parents:
-            if directory == web: break
-            directory.chmod(0o755)
-    write(bundle/'upgrade.sh', worker_script, 0o644)
-    write(bundle/'install.sh', (source/'deploy/install.sh').read_bytes(), 0o644)
-    old = caddy.read_text(encoding='utf8')
-    if 'handle /api/yunshao/routes {' in old:
-        updated = old.replace('handle /api/yunshao/routes {',
-            '@yunshao_routes path /api/yunshao/routes /api/yunshao/routes/*\n    handle @yunshao_routes {', 1)
-    elif 'handle @yunshao_routes {' in old:
-        updated = old
-    else:
-        raise ValueError('Unrecognized existing Caddy route-hub configuration')
-    write(caddy, updated, 0o644)
-    try:
-        run('caddy', 'validate', '--config', str(caddy), '--adapter', 'caddyfile')
-    except Exception:
-        shutil.copy2(backup/'etc/caddy/Caddyfile', caddy)
-        raise
-    write(Path('/etc/systemd/system/yunshao-route-hub.service'),
-          (source/'deploy/yunshao-route-hub.service').read_bytes(), 0o644)
-    run('systemctl', 'daemon-reload')
-    run('systemctl', 'restart', 'yunshao-route-hub.service')
-    run('systemctl', 'reload', 'caddy')
-    fragment = ('<!-- yunshao-route-ui-v154 -->\n'
-                '<link rel="stylesheet" href="/yunshao-routes/routes.css?v=1.5.4">\n'
-                '<script defer src="/yunshao-routes/routes.js?v=1.5.4"></script>\n'
-                '<!-- /yunshao-route-ui-v154 -->')
+        files[web/name] = ((source/'assets'/name).read_bytes(), 0o644)
+    files[web/'upgrade-route-worker.sh'] = (public_sources['upgrade.sh'].read_bytes(), 0o644)
+    for name, path in public_sources.items():
+        files[public/name] = (path.read_bytes(), 0o644)
+    if updated != original_caddy:
+        files[caddy] = (updated.encode('utf8'), stat.S_IMODE(caddy.stat().st_mode))
+    files[Path('/etc/systemd/system/yunshao-route-hub.service')] = (
+        (source/'deploy/yunshao-route-hub.service').read_bytes(), 0o644)
+    install_files(files, caddy, backup)
+    fragment = ('<!-- yunshao-route-ui-v160 -->\n'
+                '<link rel="stylesheet" href="/yunshao-routes/routes.css?v=1.6.0">\n'
+                '<script defer src="/yunshao-routes/routes.js?v=1.6.0"></script>\n'
+                '<!-- /yunshao-route-ui-v160 -->')
     custom = re.sub(r'<!-- yunshao-route-ui-v\d+ -->.*?<!-- /yunshao-route-ui-v\d+ -->',
                     '', custom, flags=re.S).rstrip() + '\n' + fragment
     rpc.call('admin:editSettings', {'custom_body': custom})
     # The panel can also be monitored as a node. Updating its worker uses the
     # same fixed upgrade script and does not restart the metric agent.
-    run('bash', str(source/'deploy/upgrade-route-worker.sh'), '--source-dir', str(source))
+    if Path('/opt/yunshao-agent/config.json').is_file():
+        run('bash', str(source/'deploy/upgrade-route-worker.sh'), '--source-dir', str(source))
     print('Route web manager installed. Private rollback backup:', backup)
-    print('Schedule: daily 08:00 Asia/Shanghai; manual jobs use the same queue.')
+    print('Schedule: NodeQuality 08:00, TcpQuality 09:00 and 21:00 Asia/Shanghai; manual jobs use the same queue.')
     print('Other VPS nodes need the one-time route-worker upgrade if not already connected.')
 
 

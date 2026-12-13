@@ -23,8 +23,16 @@ ACTIVE = ("queued", "running")
 LEASE = timedelta(minutes=15)
 MAX_RUNTIME = timedelta(minutes=45)
 NODEQUALITY_RUNTIME = timedelta(hours=2)
+TCPQUALITY_HOURS = (9, 21)
+WORKER_TASKS = ("nodequality", "tcpquality")
+OPTIONAL_TASKS = WORKER_TASKS
 RUNNING_STAGES = {"collecting": 1, "upload_pending": 2}
 REPORT_LINK_TTL = timedelta(hours=24)
+# This exclusion applies only to the NodeQuality full report. Keep both IDs
+# used by the panel, including when an older worker advertises the capability.
+NODEQUALITY_DISABLED = frozenset({"e28ebdcf-f013-43fc-874a-fd1d83914432",
+                                 "e28ebdcf-b379-4050-b368-b4f68745a4f8"})
+DAILY_NODEQUALITY_EXCLUDED = NODEQUALITY_DISABLED
 
 
 class ReportNotFound(LookupError):
@@ -55,6 +63,14 @@ def schedule(now: datetime) -> dict:
             "next_run_at": stamp(upcoming)}
 
 
+def tcpquality_schedule(now: datetime) -> dict:
+    local = now.astimezone(BEIJING)
+    upcoming = min(local.replace(hour=h, minute=0, second=0, microsecond=0)
+                   + timedelta(days=int(local.hour >= h)) for h in TCPQUALITY_HOURS)
+    return {"timezone": "Asia/Shanghai", "daily_at": [f"{h:02}:00" for h in TCPQUALITY_HOURS],
+            "enabled": True, "next_run_at": stamp(upcoming)}
+
+
 class JobError(ValueError):
     pass
 
@@ -78,6 +94,8 @@ class RouteJobs:
             CREATE UNIQUE INDEX IF NOT EXISTS route_active
                 ON route_jobs(uuid, direction) WHERE status IN ('queued', 'running');
             CREATE INDEX IF NOT EXISTS route_created ON route_jobs(created_at);
+            CREATE INDEX IF NOT EXISTS route_node_success
+                ON route_jobs(uuid,direction,status,finished_at DESC);
             CREATE TABLE IF NOT EXISTS route_schedule (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS route_workers (uuid TEXT PRIMARY KEY, last_seen TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS route_report_links (
@@ -98,6 +116,12 @@ class RouteJobs:
             self.db.execute("ALTER TABLE route_workers ADD COLUMN capabilities TEXT NOT NULL DEFAULT '[]'")
         self.db.execute("UPDATE route_jobs SET hard_deadline=strftime('%Y-%m-%dT%H:%M:%SZ',started_at,'+45 minutes') "
                         "WHERE status='running' AND started_at IS NOT NULL AND hard_deadline IS NULL")
+        # Retire both queued and running standalone route measurements. The
+        # NextTrace binary remains available to the fixed TcpQuality collector.
+        self.db.execute("UPDATE route_jobs SET status='failed',stage='interrupted',"
+                        "finished_at=strftime('%Y-%m-%dT%H:%M:%SZ','now'),error='独立线路实测已停用。',"
+                        "lease_until=NULL WHERE direction IN ('forward','return') "
+                        "AND status IN ('queued','running')")
         self.db.commit()
         if str(path) != ":memory:":
             path.chmod(0o600)
@@ -176,7 +200,8 @@ class RouteJobs:
             row = db.execute("SELECT j.*,l.id AS report_id,l.expires_at AS report_expires_at,"
                 "l.revoked_at AS link_revoked_at FROM route_report_links l "
                 "JOIN route_jobs j ON j.id=l.job_id WHERE l.id=?", (report_id,)).fetchone()
-            if row is None or row["uuid"] not in visible:
+            if (row is None or row["direction"] != "nodequality" or row["uuid"] not in visible
+                    or row["uuid"] in NODEQUALITY_DISABLED):
                 raise ReportNotFound()
             if row["link_revoked_at"] or row["report_revoked_at"] or row["report_expires_at"] <= stamp(now):
                 raise ReportGone()
@@ -200,21 +225,23 @@ class RouteJobs:
         # Hard cap bounds storage and an accidental bulk request.
         if len(nodes) > 1000:
             raise JobError("一次最多检测 1000 台服务器。")
-        for identifier, node in nodes.items():
+        directions = tuple(directions)
+        eligible = {kind: self._capable(db, now, set(nodes), kind)
+                    for kind in OPTIONAL_TASKS if kind in directions}
+        if any(direction not in WORKER_TASKS for direction in directions):
+            raise JobError("未知检测方向。")
+        for identifier in nodes:
             for direction in directions:
-                if direction not in {"forward", "return", "nodequality"}:
-                    raise JobError("未知检测方向。")
-                if direction == "nodequality" and (trigger != "manual" or identifier not in self._capable(db, now, {identifier})):
+                if trigger not in {"manual", "automatic"} or identifier not in eligible[direction]:
                     continue
                 existing = db.execute("SELECT * FROM route_jobs WHERE uuid=? AND direction=? "
                     "AND status IN ('queued','running')", (identifier, direction)).fetchone()
                 if existing:
                     result.append(self.public(existing))
                     continue
-                target = node.get("ipv4") if direction == "forward" else None
                 job_id = str(uuid.uuid4())
                 db.execute("INSERT INTO route_jobs(id,uuid,direction,status,trigger,created_at,target) "
-                    "VALUES(?,?,?,'queued',?,?,?)", (job_id, identifier, direction, trigger, stamp(now), target))
+                    "VALUES(?,?,?,'queued',?,?,NULL)", (job_id, identifier, direction, trigger, stamp(now)))
                 row = db.execute("SELECT * FROM route_jobs WHERE id=?", (job_id,)).fetchone()
                 result.append(self.public(row))
         return result
@@ -232,7 +259,11 @@ class RouteJobs:
             last = db.execute("SELECT value FROM route_schedule WHERE key='last_beijing_day'").fetchone()
             if last and last[0] >= day:
                 return False
-            self._enqueue(db, nodes, ("forward", "return"), now, "automatic")
+            # Preserve the 08:00 marker across upgrades. Only NodeQuality runs
+            # in this slot. Large-packet quality has its own schedule.
+            daily_nodequality = {identifier: node for identifier, node in nodes.items()
+                                 if identifier not in DAILY_NODEQUALITY_EXCLUDED}
+            self._enqueue(db, daily_nodequality, ("nodequality",), now, "automatic")
             db.execute("INSERT OR REPLACE INTO route_schedule VALUES('last_beijing_day',?)", (day,))
             return True
 
@@ -243,6 +274,25 @@ class RouteJobs:
         with self.lock:
             last = self.db.execute("SELECT value FROM route_schedule WHERE key='last_beijing_day'").fetchone()
             return last is None or last[0] < local.date().isoformat()
+
+    def tcpquality_due(self, now: datetime) -> bool:
+        # Recover a missed tick in the same hour only. A midday or overnight
+        # sample must not be mistaken for a scheduled peak-hour measurement.
+        local = now.astimezone(BEIJING)
+        if local.hour not in TCPQUALITY_HOURS:
+            return False
+        with self.lock:
+            last = self.db.execute("SELECT value FROM route_schedule WHERE key='tcpquality_slot'").fetchone()
+            return last is None or last[0] < local.strftime("%Y-%m-%dT%H")
+
+    def run_tcpquality_slot(self, nodes: dict, now: datetime) -> bool:
+        with self.transaction() as db:
+            if not self.tcpquality_due(now):
+                return False
+            self._enqueue(db, nodes, ("tcpquality",), now, "automatic")
+            slot = now.astimezone(BEIJING).strftime("%Y-%m-%dT%H")
+            db.execute("INSERT OR REPLACE INTO route_schedule VALUES('tcpquality_slot',?)", (slot,))
+            return True
 
     @staticmethod
     def _seen(db, identifier: str, now: datetime, capabilities=None) -> None:
@@ -255,33 +305,51 @@ class RouteJobs:
                        (identifier, stamp(now), json.dumps(capabilities)))
 
     @staticmethod
-    def _capable(db, now: datetime, identifiers: set[str]) -> set[str]:
+    def _capable(db, now: datetime, identifiers: set[str], kind: str = "nodequality") -> set[str]:
         result = set()
         for row in db.execute("SELECT uuid,capabilities FROM route_workers WHERE last_seen>=?", (stamp(now - LEASE),)):
-            if row["uuid"] in identifiers and "nodequality" in json.loads(row["capabilities"]):
+            if (row["uuid"] in identifiers and (kind != "nodequality" or row["uuid"] not in NODEQUALITY_DISABLED)
+                    and kind in json.loads(row["capabilities"])):
                 result.add(row["uuid"])
         return result
 
-    def claim(self, direction: str, now: datetime, identifier: str | None = None, *, capabilities=None) -> dict | None:
-        if direction not in {"forward", "return", "nodequality"}:
+    def claim(self, direction: str | None, now: datetime, identifier: str | None = None, *, capabilities=None) -> dict | None:
+        """None selects a live quality task in a single authenticated poll.
+
+        Only the NodeQuality and TcpQuality capabilities can be claimed.
+        """
+        if identifier is None or (direction is None and capabilities is None):
+            raise JobError("缺少节点身份或能力。")
+        if direction not in (None, *WORKER_TASKS):
             raise JobError("未知检测方向。")
         if capabilities is not None and (not isinstance(capabilities, list)
-                or any(item != "nodequality" for item in capabilities) or len(capabilities) > 1):
+                or len(capabilities) > len(OPTIONAL_TASKS)
+                or any(item not in OPTIONAL_TASKS for item in capabilities)
+                or len(set(capabilities)) != len(capabilities)):
             raise JobError("未知节点能力。")
         with self.transaction() as db:
             self._expire(db, now)
             if identifier is not None:
                 self._seen(db, identifier, now, capabilities)
-            capable = identifier is not None and identifier in self._capable(db, now, {identifier})
-            if direction == "nodequality" and not capable:
+            if direction is None:
+                eligible = set(capabilities)
+                if identifier in NODEQUALITY_DISABLED:
+                    eligible.discard("nodequality")
+                if not eligible:
+                    return None
+            else:
+                eligible = {kind for kind in OPTIONAL_TASKS
+                            if identifier in self._capable(db, now, {identifier}, kind)}
+            if direction in OPTIONAL_TASKS and direction not in eligible:
                 return None
-            query = "SELECT * FROM route_jobs WHERE direction=? AND status='queued'"
-            params = [direction]
+            kinds = (direction,) if direction else tuple(k for k in OPTIONAL_TASKS if k in eligible)
+            query = "SELECT * FROM route_jobs WHERE direction IN (" + ",".join("?" for _ in kinds) + ") AND status='queued'"
+            params = list(kinds)
             if identifier is not None:
                 query += " AND uuid=?"
                 params.append(identifier)
                 # Do not assign a second job to a busy worker.
-                worker_directions = ("return", "nodequality") if direction != "forward" else (direction,)
+                worker_directions = WORKER_TASKS
                 running = db.execute("SELECT * FROM route_jobs WHERE uuid=? AND direction IN ("
                                      + ",".join("?" for _ in worker_directions) + ") AND status='running'",
                                      (identifier, *worker_directions)).fetchone()
@@ -290,20 +358,20 @@ class RouteJobs:
                     # worker holds a local process lock and polls serially, so
                     # repeat polling resumes the same capability without
                     # extending its original lease.
-                    return dict(running) if running["direction"] != "nodequality" or capable else None
-            row = db.execute(query + " ORDER BY created_at,id LIMIT 1", params).fetchone()
+                    return dict(running) if running["direction"] in eligible else None
+            row = db.execute(query + " ORDER BY created_at, rowid LIMIT 1", params).fetchone()
             if row is None:
                 return None
-            runtime = NODEQUALITY_RUNTIME if direction == "nodequality" else MAX_RUNTIME
+            runtime = NODEQUALITY_RUNTIME if row["direction"] == "nodequality" else MAX_RUNTIME
             db.execute("UPDATE route_jobs SET status='running',stage='collecting',started_at=?,lease_until=?,"
                        "heartbeat_at=?,hard_deadline=? WHERE id=?",
                        (stamp(now), stamp(now + LEASE), stamp(now), stamp(now + runtime), row["id"]))
             return dict(db.execute("SELECT * FROM route_jobs WHERE id=?", (row["id"],)).fetchone())
 
     def heartbeat(self, job_id: str, identifier: str, now: datetime, *, stage: str,
-                  progress: int | None = None, direction: str = "return") -> dict:
-        """Renew only a live, node-bound return capability, never its hard limit."""
-        if (direction not in {"return", "nodequality"} or not isinstance(job_id, str) or len(job_id) > 64 or not isinstance(stage, str) or stage not in RUNNING_STAGES
+                  progress: int | None = None, direction: str) -> dict:
+        """Renew only a live, node-bound quality task, never its hard limit."""
+        if (direction not in WORKER_TASKS or not isinstance(job_id, str) or len(job_id) > 64 or not isinstance(stage, str) or stage not in RUNNING_STAGES
                 or progress is not None and (type(progress) is not int or not 0 <= progress <= 100)):
             raise JobError("无效检测心跳。")
         invalid = False
@@ -335,7 +403,7 @@ class RouteJobs:
         return result
 
     def verify(self, job_id: str, identifier: str, direction: str, now: datetime) -> dict:
-        if not isinstance(job_id, str) or len(job_id) > 64:
+        if (direction not in WORKER_TASKS or not isinstance(job_id, str) or len(job_id) > 64):
             raise JobError("无效检测任务。")
         with self.transaction() as db:
             self._expire(db, now)
@@ -349,10 +417,10 @@ class RouteJobs:
     @contextmanager
     def completing(self, job_id: str, identifier: str, direction: str, now: datetime,
                    *, report: dict):
-        """Reserve a live submission across its external remark write.
+        """Reserve a live submission until its report has been committed.
 
         Expiration is committed before rejecting an old capability. A valid
-        completion then holds the queue transaction until the remark write and
+        completion then holds the queue transaction until the report write and
         success transition finish, so a concurrent status poll cannot expire
         the task between those operations. A failed write rolls back completion
         and leaves the live task retryable.
@@ -375,6 +443,8 @@ class RouteJobs:
 
     def finish(self, job_id: str, identifier: str, direction: str, now: datetime,
                *, report: dict | None = None, error: str | None = None, stage: str | None = None) -> None:
+        if direction not in WORKER_TASKS or not isinstance(job_id, str) or len(job_id) > 64:
+            raise JobError("无效检测任务。")
         invalid = False
         with self.transaction() as db:
             self._expire(db, now)
@@ -402,33 +472,7 @@ class RouteJobs:
             identifiers = sorted(visible & {identifier} if identifier is not None else visible)
             if len(identifiers) > 1000:
                 raise JobError("一次最多查看 1000 台服务器。")
-            # Filter visibility in SQL before limiting. Keep every active task
-            # and the latest state for each node/direction, even with >30 nodes;
-            # recent completed events are an additional, separately bounded list.
             columns = "id,uuid,direction,status,trigger,created_at,started_at,finished_at,error,stage,progress,heartbeat_at,hard_deadline"
-            required = []
-            recent = []
-            history_limit = 20 if identifier is not None else 60
-            for offset in range(0, len(identifiers), 900):
-                chunk = identifiers[offset:offset + 900]
-                placeholders = ",".join("?" for _ in chunk)
-                required.extend(db.execute(f"""WITH ranked AS (
-                    SELECT {columns},rowid AS sequence,
-                    ROW_NUMBER() OVER (PARTITION BY uuid,direction ORDER BY created_at DESC,rowid DESC) AS position
-                    FROM route_jobs WHERE uuid IN ({placeholders})
-                ) SELECT {columns},sequence FROM ranked
-                  WHERE status IN ('queued','running') OR position=1""", chunk).fetchall())
-                recent.extend(db.execute(f"SELECT {columns},rowid AS sequence FROM route_jobs "
-                    f"WHERE uuid IN ({placeholders}) AND status NOT IN ('queued','running') "
-                    "ORDER BY created_at DESC,rowid DESC LIMIT ?", [*chunk, history_limit]).fetchall())
-            order = lambda row: (row["created_at"], row["sequence"])
-            recent.sort(key=order, reverse=True)
-            unique = {row["id"]: row for row in required}
-            unique.update({row["id"]: row for row in recent[:history_limit]})
-            selected = [self.public(row, now) for row in sorted(unique.values(), key=order, reverse=True)
-                        if row["direction"] != "nodequality"]
-            for item in selected:
-                item.update(self._report_link(db, item["id"], now))
             worker = db.execute("SELECT last_seen FROM route_workers WHERE uuid=?", (identifier,)).fetchone()
             workers = {}
             for offset in range(0, len(identifiers), 900):
@@ -437,10 +481,22 @@ class RouteJobs:
                 for row in db.execute(f"SELECT uuid,last_seen FROM route_workers WHERE uuid IN ({placeholders})", chunk):
                     workers[row["uuid"]] = {"last_seen": row["last_seen"]}
             full_jobs, full_success = [], []
+            tcp_jobs, tcp_reports = {}, {}
             for node_id in identifiers:
-                latest = db.execute("SELECT * FROM route_jobs WHERE uuid=? AND direction='nodequality' "
+                tcp_job = db.execute(f"SELECT {columns} FROM route_jobs WHERE uuid=? AND direction='tcpquality' "
+                                     "ORDER BY created_at DESC,rowid DESC LIMIT 1", (node_id,)).fetchone()
+                if tcp_job is not None:
+                    tcp_jobs[node_id] = self.public(tcp_job, now)
+                    done = db.execute("SELECT report FROM route_jobs WHERE uuid=? AND direction='tcpquality' "
+                                      "AND status='succeeded' AND report IS NOT NULL AND report_revoked_at IS NULL "
+                                      "ORDER BY finished_at DESC,rowid DESC LIMIT 1", (node_id,)).fetchone()
+                    if done:
+                        tcp_reports[node_id] = json.loads(done["report"])
+                if node_id in NODEQUALITY_DISABLED:
+                    continue
+                latest = db.execute(f"SELECT {columns} FROM route_jobs WHERE uuid=? AND direction='nodequality' "
                                     "ORDER BY created_at DESC,rowid DESC LIMIT 1", (node_id,)).fetchone()
-                success = db.execute("SELECT * FROM route_jobs WHERE uuid=? AND direction='nodequality' "
+                success = db.execute(f"SELECT {columns} FROM route_jobs WHERE uuid=? AND direction='nodequality' "
                                      "AND status='succeeded' AND report IS NOT NULL AND report_revoked_at IS NULL "
                                      "ORDER BY finished_at DESC,rowid DESC LIMIT 1", (node_id,)).fetchone()
                 if latest is not None: full_jobs.append(latest)
@@ -456,8 +512,14 @@ class RouteJobs:
             full_report_job = self.public(latest, now) if latest is not None else None
             if full_report_job is not None:
                 full_report_job.update(self._report_link(db, latest["id"], now))
-            return {"schedule": schedule(now), "jobs": selected,
-                    "nodequality_available": bool(self._capable(db, now, set(identifiers))),
+            full_available = sorted(self._capable(db, now, set(identifiers)))
+            return {"schedule": schedule(now), "jobs": [],  # Empty for clients that still decode the retired route list.
+                    "tcpquality_available": sorted(self._capable(db, now, set(identifiers), "tcpquality")),
+                    "tcpquality_schedule": tcpquality_schedule(now),
+                    "tcpquality_jobs": tcp_jobs, "tcpquality_reports": tcp_reports,
+                    "nodequality_available": bool(full_available),
+                    "nodequality_available_ids": full_available,
+                    "nodequality_jobs": {row["uuid"]: self.public(row, now) for row in full_jobs},
                     "full_report": full_report,
                     "full_reports": full_reports,
                     "full_report_job": full_report_job,

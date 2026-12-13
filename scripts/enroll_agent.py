@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Install a node-scoped Komari Agent and panel-managed route worker on Linux.
+"""Install a node-scoped Komari Agent and panel-managed quality worker on Linux.
 
 The shell bootstrap passes secrets in its environment, not this program's
 arguments. The auto-discovery key is used once and is never written to disk.
@@ -28,9 +28,7 @@ UNIT_ROOT = Path("/etc/systemd/system")
 AGENT_VERSION = "1.5.11"
 NEXTTRACE_VERSION = "1.7.6"
 # Keep these paths aligned with both standalone shell download manifests.
-ROUTE_ASSETS = ("detect_routes.py", "route_worker.py", "collect_ip_quality.py", "nodequality_report.py",
-                "netquality_route.py", "vendor/netquality/nexttrace_route.sh",
-                "vendor/netquality/LICENSE", "vendor/netquality/UPSTREAM.json")
+ROUTE_ASSETS = ("route_worker.py", "collect_ip_quality.py", "nodequality_report.py", "tcpquality_report.py")
 AGENT_HASHES = {
     "amd64": "78c28d89e523816baea010c0ed0714f245f508ffdaca0540f5c9f230f7053c8c",
     "arm64": "ff8e33dc12ef2b5738fa291a58498bd15dcbf8ef51966ab65fd67679a0abc87d",
@@ -57,25 +55,8 @@ UMask=0077
 [Install]
 WantedBy=multi-user.target
 """
-ROUTE_UNIT = """[Unit]
-Description=YunShao bounded IPv4 return-route detection
-After=network-online.target yunshao-agent.service
-Wants=network-online.target
-
-[Service]
-Type=oneshot
-UMask=0077
-WorkingDirectory=/opt/yunshao-route
-ExecStart=/usr/bin/python3 /opt/yunshao-route/detect_routes.py --nexttrace /opt/yunshao-route/nexttrace --agent-config /opt/yunshao-agent/config.json --output-dir /opt/yunshao-route/results
-TimeoutStartSec=600
-NoNewPrivileges=true
-PrivateTmp=true
-ProtectHome=true
-ProtectSystem=strict
-ReadWritePaths=/opt/yunshao-route/results
-"""
 ROUTE_WORKER_UNIT = """[Unit]
-Description=YunShao panel-managed route and complete NodeQuality worker
+Description=YunShao panel-managed NodeQuality, TcpQuality and IP worker
 After=network-online.target yunshao-agent.service
 Wants=network-online.target
 
@@ -197,7 +178,7 @@ def request_json(endpoint: str, path: str, body: dict[str, Any] | None = None,
     if body is not None:
         payload = json.dumps(body, ensure_ascii=False, separators=(",", ":"))
         config.append('data-binary = "' + curl_config_escape(payload) + '"')
-    command = ["curl", "--silent", "--show-error", "--config", "-",
+    command = ["curl", "--disable", "--globoff", "--silent", "--show-error", "--config", "-",
                "--connect-timeout", "10", "--max-time", "35", "--max-redirs", "0",
                "--proto", "=http,https", "--write-out", "\n%{http_code}"]
     if family:
@@ -234,7 +215,7 @@ def choose_family(endpoint: str, runner: Any = subprocess.run) -> str:
     }
     for family in ("--ipv6", "--ipv4"):
         label = "IPv6" if family == "--ipv6" else "IPv4"
-        command = ["curl", "--silent", "--show-error", "--output", "/dev/null",
+        command = ["curl", "--disable", "--globoff", "--silent", "--show-error", "--output", "/dev/null",
                    "--connect-timeout", "5", "--max-time", "10", "--max-redirs", "0",
                    "--proto", "=http,https", "--write-out", "%{http_code}",
                    family, endpoint + "/ping"]
@@ -301,6 +282,48 @@ def validate_existing_unit(name: str, required_exec: str) -> None:
             raise ValueError(f"An unrelated {name} unit already exists; it was left unchanged.")
 
 
+def retire_legacy_units() -> None:
+    """Retire only known local units, after the replacement worker is active."""
+    names = ("yunshao-route.timer", "yunshao-route.service")
+    snapshots = {}
+    for name, signature in zip(names, ("Unit=yunshao-route.service",
+                                        "ExecStart=/usr/bin/python3 /opt/yunshao-route/detect_routes.py")):
+        path = UNIT_ROOT / name
+        if not path.exists() and not path.is_symlink():
+            continue
+        if path.is_symlink() or not path.is_file() or signature not in path.read_text(encoding="utf8"):
+            raise ValueError("Refusing to retire an unknown service.")
+        enabled = run_systemctl("is-enabled", name, check=False).stdout.strip()
+        active = run_systemctl("is-active", name, check=False).stdout.strip() in ("active", "activating", "reloading")
+        snapshots[name] = (path.read_bytes(), path.stat().st_mode & 0o777, enabled, active)
+    if not snapshots:
+        return
+    backup = Path(tempfile.mkdtemp(prefix="retired-units-", dir=ROUTE_ROOT))
+    for name, (body, _, _, _) in snapshots.items():
+        atomic_write(backup / name, body, 0o600)
+    atomic_write(backup / "state.json", json.dumps({k: v[1:] for k, v in snapshots.items()}), 0o600)
+    try:
+        for name, (_, _, enabled, active) in snapshots.items():
+            if enabled in ("enabled", "enabled-runtime"):
+                run_systemctl("disable", *(["--runtime"] if enabled == "enabled-runtime" else []), "--now", name)
+            elif active:
+                run_systemctl("stop", name)
+            (UNIT_ROOT / name).unlink()
+        run_systemctl("daemon-reload")
+    except Exception:
+        for name, (body, mode, _, _) in snapshots.items():
+            atomic_write(UNIT_ROOT / name, body, mode)
+        run_systemctl("daemon-reload")
+        for name in reversed(snapshots):
+            _, _, enabled, active = snapshots[name]
+            if enabled in ("enabled", "enabled-runtime"):
+                run_systemctl("enable", *(["--runtime"] if enabled == "enabled-runtime" else []), name)
+            # Restarting the old oneshot would initiate a fresh measurement.
+            if active and name == "yunshao-route.timer":
+                run_systemctl("start", name)
+        raise
+
+
 def atomic_write(path: Path, content: str | bytes, mode: int) -> None:
     if path.is_symlink():
         raise ValueError(f"Refusing to replace a symlink: {path.name}.")
@@ -318,7 +341,7 @@ def atomic_write(path: Path, content: str | bytes, mode: int) -> None:
 
 
 def download_checked(url: str, destination: Path, expected: str) -> None:
-    command = ["curl", "--fail", "--location", "--silent", "--show-error",
+    command = ["curl", "--disable", "--globoff", "--fail", "--location", "--silent", "--show-error",
                "--connect-timeout", "15", "--max-time", "180", "--proto", "=https",
                "--proto-redir", "=https", "--output", str(destination), url]
     completed = subprocess.run(command, capture_output=True, text=True, timeout=190, check=False)
@@ -362,9 +385,6 @@ def install(endpoint: str, key: str, token: str, name: str, source_dir: Path,
             fallback_endpoint: str = "") -> int:
     config_path = AGENT_ROOT / "config.json"
     existing = read_existing_config(config_path, endpoint, fallback_endpoint)
-    # Only a successful fresh registration proves that the server-side remark
-    # starts empty. A manually supplied token can belong to an existing node.
-    new_node = existing is None and not token
     if existing is not None and token and token != existing["token"]:
         raise ValueError("A different node token was supplied; existing credentials were left unchanged.")
     if existing is None:
@@ -383,19 +403,12 @@ def install(endpoint: str, key: str, token: str, name: str, source_dir: Path,
         raise ValueError("A separate komari-agent.service already exists; it was left unchanged.")
     if Path("/opt/komari-agent").exists():
         raise ValueError("An unrecognized /opt/komari-agent installation exists; it was left unchanged.")
-    timer_path = UNIT_ROOT / "yunshao-route.timer"
-    if timer_path.is_symlink():
-        raise ValueError("Refusing a symlinked route timer unit.")
-    if timer_path.exists() and "Unit=yunshao-route.service" not in timer_path.read_text(encoding="utf-8"):
-        raise ValueError("An unrelated route timer already exists; it was left unchanged.")
-    for directory in (AGENT_ROOT, ROUTE_ROOT, ROUTE_ROOT / "results", ROUTE_ROOT / "state",
-                      ROUTE_ROOT / "vendor", ROUTE_ROOT / "vendor/netquality"):
+    validate_existing_unit("yunshao-route.timer", "Unit=yunshao-route.service")
+    for directory in (AGENT_ROOT, ROUTE_ROOT, ROUTE_ROOT / "state"):
         preflight_directory(directory)
     for path in (AGENT_ROOT / ".yunshao-install", AGENT_ROOT / "komari-agent",
-                 ROUTE_ROOT / "nexttrace", ROUTE_ROOT / "detect_routes.py",
-                 *(ROUTE_ROOT / relative for relative in ROUTE_ASSETS[1:]),
-                 ROUTE_ROOT / "remark-prefix.txt", UNIT_ROOT / "yunshao-agent.service",
-                 UNIT_ROOT / "yunshao-route.service", UNIT_ROOT / "yunshao-route-worker.service"):
+                 ROUTE_ROOT / "nexttrace", *(ROUTE_ROOT / name for name in ROUTE_ASSETS),
+                 UNIT_ROOT / "yunshao-agent.service", UNIT_ROOT / "yunshao-route-worker.service"):
         preflight_file(path)
     machine = platform.machine().lower()
     arch = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}.get(machine)
@@ -410,13 +423,6 @@ def install(endpoint: str, key: str, token: str, name: str, source_dir: Path,
         contents[relative] = path.read_bytes()
         if relative.endswith(".py"):
             compile(contents[relative], relative, "exec")
-    try:
-        provenance = json.loads(contents["vendor/netquality/UPSTREAM.json"])
-        for name, key in (("nexttrace_route.sh", "vendored_file_sha256"), ("LICENSE", "license_sha256")):
-            if hashlib.sha256(contents["vendor/netquality/" + name]).hexdigest() != provenance[key]:
-                raise ValueError("changed vendor")
-    except (ValueError, KeyError, TypeError):
-        raise ValueError("The pinned NetQuality source bundle is invalid.") from None
     if existing is not None:
         # A saved identity remains bound to its original entry point. Do not
         # migrate it or register again when another candidate is reachable.
@@ -460,25 +466,12 @@ def install(endpoint: str, key: str, token: str, name: str, source_dir: Path,
             raise ValueError("The saved node token was rejected; it was preserved and not replaced.")
         atomic_write(AGENT_ROOT / "komari-agent", agent_binary.read_bytes(), 0o700)
         safe_directory(ROUTE_ROOT)
-        safe_directory(ROUTE_ROOT / "results")
         safe_directory(ROUTE_ROOT / "state")
-        safe_directory(ROUTE_ROOT / "vendor")
-        safe_directory(ROUTE_ROOT / "vendor/netquality")
         atomic_write(ROUTE_ROOT / "nexttrace", trace_binary.read_bytes(), 0o700)
         for relative, content in contents.items():
             atomic_write(ROUTE_ROOT / relative, content, 0o700 if relative.endswith(".py") else 0o600)
-        prefix_path = ROUTE_ROOT / "remark-prefix.txt"
-        if not prefix_path.exists() and new_node:
-            atomic_write(prefix_path, "", 0o600)
-        if prefix_path.exists():
-            if prefix_path.is_symlink():
-                raise ValueError("Refusing a symlink for the route remark prefix.")
-            prefix_path.chmod(0o600)
         atomic_write(UNIT_ROOT / "yunshao-agent.service", AGENT_UNIT, 0o644)
-        atomic_write(UNIT_ROOT / "yunshao-route.service", ROUTE_UNIT, 0o644)
         atomic_write(UNIT_ROOT / "yunshao-route-worker.service", ROUTE_WORKER_UNIT, 0o644)
-        run_systemctl("disable", "--now", "yunshao-route.timer", check=False)
-        run_systemctl("stop", "yunshao-route.service", check=False)
         run_systemctl("daemon-reload")
         run_systemctl("enable", "--now", "yunshao-agent.service")
         run_systemctl("restart", "yunshao-agent.service")
@@ -486,9 +479,10 @@ def install(endpoint: str, key: str, token: str, name: str, source_dir: Path,
         run_systemctl("enable", "yunshao-route-worker.service")
         run_systemctl("restart", "yunshao-route-worker.service")
         run_systemctl("is-active", "yunshao-route-worker.service")
+        retire_legacy_units()
     print("YUNSHAO_VPS_INSTALLED")
     print("Refresh the existing panel in YunShao. Metrics appear after the first agent report.")
-    print("Route worker is ready; the panel dispatches manual checks and daily 08:00 Asia/Shanghai checks.")
+    print("The panel schedules NodeQuality at 08:00 and TcpQuality at 09:00 and 21:00 Asia/Shanghai.")
     print("IPPure node attributes are ready for panel-managed hourly and manual checks.")
     return 0
 

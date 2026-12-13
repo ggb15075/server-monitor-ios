@@ -127,7 +127,7 @@ class NativeWorkerTests(unittest.TestCase):
                     ("idle", "pending_invalid", 1), ("offline", "completed", 1)]:
                 with self.subTest(route=route_status, native=quality_status), \
                         patch.object(sys, "argv", arguments), \
-                        patch.object(worker.routes, "agent_endpoint_and_token", return_value=("https://monitor.example", "token")), \
+                        patch.object(worker, "agent_endpoint_and_token", return_value=("https://monitor.example", "token")), \
                         patch.object(worker, "worker_lock", return_value=nullcontext()), \
                         patch.object(worker.signal, "signal"), \
                         patch.object(worker, "run_quality_once", return_value=quality_status) as native_run, \
@@ -136,7 +136,7 @@ class NativeWorkerTests(unittest.TestCase):
                     native_run.assert_called_once()
                     route_run.assert_called_once()
 
-    def test_native_poll_and_upload_complete_while_nexttrace_collection_is_blocked(self):
+    def test_native_poll_and_upload_complete_while_nodequality_collection_is_blocked(self):
         with tempfile.TemporaryDirectory() as directory:
             state = Path(directory)
             binary = state / "nexttrace"
@@ -145,6 +145,7 @@ class NativeWorkerTests(unittest.TestCase):
                          "--nexttrace", str(binary), "--state-dir", str(state), "--interval", "5"]
             route_started = threading.Event()
             native_uploaded = threading.Event()
+            report_uploaded = threading.Event()
             handlers, threads, joins = {}, [], []
             failures = []
             original_thread = threading.Thread
@@ -159,7 +160,7 @@ class NativeWorkerTests(unittest.TestCase):
             def native_request(config, suffix, body, **kwargs):
                 if suffix.endswith("/poll"):
                     if not route_started.wait(2):
-                        failures.append("NextTrace did not begin before the native task")
+                        failures.append("NodeQuality did not begin before the native task")
                         return {"status": "success", "job": None}
                     return {"status": "success", "job": {"id": JOB_ID, "versions": [4]}}
                 self.assertEqual(suffix, "/ip-quality/report")
@@ -167,23 +168,28 @@ class NativeWorkerTests(unittest.TestCase):
                 native_uploaded.set()
                 return {"status": "success"}
             def route_request(config, suffix, body):
-                return {"status": "success", "job": {"id": JOB_ID, "direction": "return"}}
-            def blocked_route(*args):
+                if suffix == "/poll":
+                    return {"status": "success", "job": {"id": JOB_ID, "direction": "nodequality"}}
+                if suffix == "/nodequality/report":
+                    self.assertEqual(body["report"]["kind"], "nodequality")
+                    report_uploaded.set()
+                return {"status": "success"}
+            def blocked_route(*args, **kwargs):
                 route_started.set()
                 if not native_uploaded.wait(2):
-                    failures.append("IPPure could not upload while NextTrace was blocked")
-                return {"schema": 1, "paths": []}
-            def route_upload(*args, **kwargs):
-                handlers[worker.signal.SIGTERM](None, None)
-                return True
+                    failures.append("IPPure could not upload while NodeQuality was blocked")
+                return {"schema": 1, "kind": "nodequality"}
             def native_run(config, root):
                 return actual_native(config, root, requester=native_request,
                                      collector=lambda families: REPORT, clock=lambda: NOW)
             def route_run(config, executable, root):
-                return actual_route(config, executable, root, requester=route_request,
-                                    collector=blocked_route, uploader=route_upload)
+                try:
+                    return actual_route(config, executable, root, requester=route_request,
+                                        nodequality_collector=blocked_route)
+                finally:
+                    handlers[worker.signal.SIGTERM](None, None)
             with patch.object(sys, "argv", arguments), \
-                    patch.object(worker.routes, "agent_endpoint_and_token", return_value=("https://monitor.example", "token")), \
+                    patch.object(worker, "agent_endpoint_and_token", return_value=("https://monitor.example", "token")), \
                     patch.object(worker, "worker_lock", return_value=nullcontext()), \
                     patch.object(worker.signal, "signal", side_effect=lambda number, handler: handlers.update({number: handler})), \
                     patch.object(worker.threading, "Thread", RecordedThread), \
@@ -192,6 +198,7 @@ class NativeWorkerTests(unittest.TestCase):
                 self.assertEqual(worker.main(), 0)
             self.assertEqual(failures, [])
             self.assertTrue(native_uploaded.is_set())
+            self.assertTrue(report_uploaded.is_set())
             quality_threads = [item for item in threads if item.name == "yunshao-ip-quality"]
             heartbeat_threads = [item for item in threads if item.name == "yunshao-route-heartbeat"]
             self.assertEqual(len(quality_threads), 1)

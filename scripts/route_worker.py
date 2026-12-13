@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Receive fixed NextTrace jobs from the panel using this node's Agent identity.
+"""Receive fixed NodeQuality, TcpQuality and IP jobs using the Agent identity.
 
 The worker accepts no remote shell, target, executable or probe arguments.
-The panel owns the daily 08:00 Asia/Shanghai schedule and manual queue.
+Schedules and the manual queue belong to the panel. Legacy return jobs can
+only finish uploading a previously saved result. They may not launch a probe.
 """
 from __future__ import annotations
 
@@ -18,19 +19,40 @@ import sys
 import threading
 from typing import Any
 import uuid
+from urllib.parse import urlsplit, urlunsplit
 
-import detect_routes as routes
 import collect_ip_quality as native_quality
+import tcpquality_report as tcpquality
 
 MAX_NODEQUALITY_PENDING = 32 * 1024 * 1024
 
 
+def agent_endpoint_and_token(config_path: Path) -> tuple[str, str]:
+    """Only the root-owned local Agent config sets the upload destination."""
+    try:
+        if config_path.is_symlink() or config_path.stat().st_size > 131072:
+            raise ValueError("invalid settings")
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        endpoint, token = config["endpoint"], config["token"]
+        parts = urlsplit(endpoint)
+        if (parts.scheme not in ("http", "https") or not parts.hostname
+                or parts.username is not None or parts.password is not None
+                or parts.query or parts.fragment or parts.port == 0
+                or any(ord(ch) < 33 or ord(ch) == 127 for ch in endpoint)
+                or not isinstance(token, str) or not 1 <= len(token) <= 4096):
+            raise ValueError("invalid settings")
+        return urlunsplit((parts.scheme, parts.netloc,
+                           parts.path.rstrip("/") + "/api/yunshao/routes", "", "")), token
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        raise ValueError("Cannot read a valid endpoint and token from the agent config.") from None
+
+
 def request_json(config_path: Path, suffix: str, payload: dict[str, Any],
                  runner: Any = subprocess.run, *, status_out: list[int] | None = None) -> dict[str, Any] | None:
-    endpoint, token = routes.agent_endpoint_and_token(config_path)
+    endpoint, token = agent_endpoint_and_token(config_path)
     body = json.dumps({**payload, "token": token}, ensure_ascii=False, separators=(",", ":"))
     request_timeout = 90 if suffix == "/nodequality/report" else 15
-    command = ["curl", "--silent", "--show-error", "--request", "POST",
+    command = ["curl", "--disable", "--globoff", "--silent", "--show-error", "--request", "POST",
                "--header", "Content-Type: application/json", "--data-binary", "@-",
                "--connect-timeout", "5", "--max-time", str(request_timeout), "--max-redirs", "0",
                "--proto", "=http,https", "--write-out", "\n%{http_code}"]
@@ -39,7 +61,7 @@ def request_json(config_path: Path, suffix: str, payload: dict[str, Any],
             result = runner(command + family + [endpoint + suffix], input=body,
                             capture_output=True, text=True, encoding="utf-8",
                             errors="replace", timeout=request_timeout + 5, check=False)
-            output, separator, status = routes.text_output(result.stdout).rpartition("\n")
+            output, separator, status = (result.stdout or "").rpartition("\n")
             if separator and status.isdigit() and status_out is not None:
                 status_out.append(int(status))
             if result.returncode or not separator or not status.isdigit() or not 200 <= int(status) < 300:
@@ -54,9 +76,10 @@ def request_json(config_path: Path, suffix: str, payload: dict[str, Any],
     return None
 
 
-def valid_job(value: Any) -> dict[str, str] | None:
+def valid_job(value: Any, *, persisted: bool = False) -> dict[str, str] | None:
     if (not isinstance(value, dict) or not isinstance(value.get("direction"), str)
-            or value["direction"] not in {"return", "nodequality"}):
+            or value["direction"] not in {"nodequality", "tcpquality"}
+            and not (persisted and value["direction"] == "return")):
         return None
     identifier = value.get("id")
     if not isinstance(identifier, str):
@@ -87,7 +110,7 @@ def load_pending(path: Path) -> dict[str, Any] | None:
     if path.is_symlink() or path.stat().st_size > MAX_NODEQUALITY_PENDING:
         raise ValueError("Pending report exceeds the allowed size")
     value = json.loads(path.read_text(encoding="utf-8"))
-    if (not isinstance(value, dict) or valid_job(value.get("job")) is None
+    if (not isinstance(value, dict) or valid_job(value.get("job"), persisted=True) is None
             or not isinstance(value.get("report"), dict)):
         raise ValueError("Invalid pending route report")
     if value["job"]["direction"] == "nodequality":
@@ -95,6 +118,8 @@ def load_pending(path: Path) -> dict[str, Any] | None:
             raise ValueError("Invalid pending NodeQuality report")
     elif path.stat().st_size > 262144:
         raise ValueError("Pending route report exceeds the allowed size")
+    elif value["job"]["direction"] == "tcpquality":
+        tcpquality.validate_report(value["report"])
     return value
 
 
@@ -104,7 +129,7 @@ def load_active(path: Path) -> dict[str, Any] | None:
     if path.is_symlink() or path.stat().st_size > 4096:
         raise ValueError("Invalid active route state")
     value = json.loads(path.read_text(encoding="utf8"))
-    if (not isinstance(value, dict) or valid_job(value.get("job")) is None
+    if (not isinstance(value, dict) or valid_job(value.get("job"), persisted=True) is None
             or value.get("stage") not in {"collecting", "upload_pending", "completed", "failed", "interrupted"}):
         raise ValueError("Invalid active route state")
     return value
@@ -131,8 +156,8 @@ class JobHeartbeat:
     def send(self) -> None:
         with self.lock:
             payload = {"job_id": self.job["id"], "stage": self.stage, "progress": self.progress}
-            if self.job["direction"] == "nodequality":
-                payload["direction"] = "nodequality"
+            if self.job["direction"] in ("nodequality", "tcpquality"):
+                payload["direction"] = self.job["direction"]
         try:
             self.requester(self.config_path, "/heartbeat", payload)
         except (OSError, ValueError, TypeError):
@@ -160,6 +185,8 @@ def acknowledge_failure(config_path: Path, active_path: Path, active: dict,
     payload = {"job_id": active["job"]["id"], "error": "节点采集进程中断" if interrupted else "节点 NextTrace 采集或本地结果保存失败"}
     if active["job"]["direction"] == "nodequality":
         payload.update(direction="nodequality", error="节点采集进程中断" if interrupted else "节点 NodeQuality 采集或本地结果保存失败")
+    elif active["job"]["direction"] == "tcpquality":
+        payload.update(direction="tcpquality", error="节点采集进程中断" if interrupted else "节点 TcpQuality 采集或本地结果保存失败")
     if interrupted:
         payload["reason"] = "interrupted"
     statuses: list[int] = []
@@ -178,8 +205,8 @@ def acknowledge_failure(config_path: Path, active_path: Path, active: dict,
 
 
 def run_once(config_path: Path, binary: str, state_dir: Path,
-             *, requester: Any = request_json, collector: Any = routes.collect_report,
-             uploader: Any = routes.upload_report, nodequality_collector: Any = None) -> str:
+             *, requester: Any = request_json, nodequality_collector: Any = None,
+             tcpquality_collector: Any = None) -> str:
     """Retry persisted output before claiming another job; never repeat probes."""
     pending_path, active_path = state_dir / "pending.json", state_dir / "active.json"
     try:
@@ -201,11 +228,30 @@ def run_once(config_path: Path, binary: str, state_dir: Path,
                                                 interrupted=active["stage"] == "interrupted")
             return active["stage"] if acknowledged else "interruption_pending"
     if pending is None:
-        response = requester(config_path, "/poll", {"capabilities": ["nodequality"]})
+        capabilities = ["nodequality"]
+        if tcpquality_collector is not None or tcpquality.available(binary):
+            capabilities.append("tcpquality")
+        # A v1.5.x hub rejects unknown capabilities before claiming any job.
+        # Only retry a definite protocol rejection, never an ambiguous timeout.
+        if requester is request_json and "tcpquality" in capabilities:
+            statuses = []
+            response = requester(config_path, "/poll", {"capabilities": capabilities}, status_out=statuses)
+            if response is None and statuses and statuses[-1] == 400:
+                capabilities = ["nodequality"]
+                response = requester(config_path, "/poll", {"capabilities": capabilities})
+        else:
+            response = requester(config_path, "/poll", {"capabilities": capabilities})
         if response is None:
             return "offline"
         job = valid_job(response.get("job"))
         if job is None:
+            # An old panel may still hand out legacy work. Release that
+            # lease explicitly so it cannot block a queued official report.
+            previous = valid_job(response.get("job"), persisted=True)
+            if previous is not None and previous["direction"] == "return":
+                requester(config_path, "/job-result", {"job_id": previous["id"], "error": "旧版线路检测已停用"})
+            return "idle"
+        if job["direction"] not in capabilities:
             return "idle"
         if active is not None and active["job"] == job:
             # A stale/lost claim response must never repeat a completed attempt.
@@ -236,10 +282,12 @@ def run_once(config_path: Path, binary: str, state_dir: Path,
                             or report.get("schema") != 1
                             or len(json.dumps(report, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf8")) > 24 * 1024 * 1024):
                         raise ValueError("Invalid NodeQuality collector output")
-                elif collector is routes.collect_report:
-                    report = collector(binary, 150, state_dir / "results", profile="detailed", progress_callback=progress)
+                elif job["direction"] == "tcpquality":
+                    collect_tcp = tcpquality_collector or tcpquality.collect_report
+                    report = tcpquality.validate_report(collect_tcp(
+                        state_dir, binary, timeout=1800, progress_callback=progress))
                 else:
-                    report = collector(binary, 150, state_dir / "results")
+                    raise ValueError("Unsupported worker job")
                 pending = {"job": job, "report": report}
                 save_pending(pending_path, pending)
                 active.update(stage="upload_pending", progress=100)
@@ -271,14 +319,13 @@ def run_once(config_path: Path, binary: str, state_dir: Path,
         heartbeat.update("upload_pending", 100)
         # Persisted retries renew the upload phase but never collect again.
         heartbeat.send()
-        if pending["job"]["direction"] == "nodequality":
-            payload = {"job_id": pending["job"]["id"], "report": pending["report"]}
-            if requester is request_json:
-                uploaded = requester(config_path, "/nodequality/report", payload, status_out=statuses) is not None
-            else:
-                uploaded = requester(config_path, "/nodequality/report", payload) is not None
+        suffix = {"return": "", "nodequality": "/nodequality/report",
+                  "tcpquality": "/tcpquality/report"}[pending["job"]["direction"]]
+        payload = {"job_id": pending["job"]["id"], "report": pending["report"]}
+        if requester is request_json:
+            uploaded = requester(config_path, suffix, payload, status_out=statuses) is not None
         else:
-            uploaded = uploader(pending["report"], config_path, job_id=pending["job"]["id"], status_out=statuses)
+            uploaded = requester(config_path, suffix, payload) is not None
     if uploaded:
         active.update(stage="completed", progress=100)
         save_pending(active_path, active)
@@ -385,7 +432,7 @@ def worker_lock(path: Path):
 
 def quality_loop(config_path: Path, state_dir: Path, interval: int,
                  stopping: threading.Event) -> None:
-    """Keep IPPure work responsive while NextTrace runs its longer probes."""
+    """Keep IPPure work responsive during a long report job."""
     last_status = None
     while not stopping.is_set():
         try:
@@ -401,7 +448,7 @@ def quality_loop(config_path: Path, state_dir: Path, interval: int,
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--agent-config", type=Path, required=True)
-    parser.add_argument("--nexttrace", required=True)
+    parser.add_argument("--nexttrace", default="/opt/yunshao-route/nexttrace")
     parser.add_argument("--state-dir", type=Path, default=Path("/opt/yunshao-route/state"))
     parser.add_argument("--interval", type=int, default=15)
     parser.add_argument("--once", action="store_true", help="Poll once for diagnostics")
@@ -409,10 +456,8 @@ def main() -> int:
     if not 5 <= args.interval <= 300:
         parser.error("--interval must be 5–300 seconds")
     binary = str(Path(args.nexttrace).resolve())
-    if not Path(binary).is_file():
-        parser.error("NextTrace executable does not exist")
     try:
-        routes.agent_endpoint_and_token(args.agent_config)
+        agent_endpoint_and_token(args.agent_config)
     except ValueError:
         parser.error("Cannot read a valid existing Agent configuration")
     args.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)

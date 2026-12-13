@@ -222,15 +222,25 @@ class NativeHubHTTPTests(unittest.TestCase):
         self.assertNotIn("2001:4860:4860::8888", json.dumps(result))
         self.assert_no_secrets(result)
 
-    def test_original_route_poll_remains_compatible_and_has_independent_jobs(self):
-        jobs = self.hub.jobs.enqueue({"node-one": self.rpc.value["node-one"]}, ("return",), NOW)
-        code, route = self.request(route_hub.ROUTE_PATH + "/poll", {"token": TOKEN})
-        self.assertEqual(code, 200)
-        self.assertEqual(route, {"status": "success", "job": {"id": jobs[0]["id"], "direction": "return"}})
+    def test_quality_tasks_survive_legacy_polls_and_run_independently_of_native_jobs(self):
+        path = route_hub.ROUTE_PATH + "/poll"
+        old_poll = {"token": TOKEN}
+        poll = dict(old_poll, capabilities=["nodequality", "tcpquality"])
+        for body in (old_poll, poll):
+            code, result = self.request(path, body)
+            self.assertEqual(code, 200)
+            self.assertEqual(result, {"status": "success", "job": None})
+        jobs = self.hub.jobs.enqueue({"node-one": self.rpc.value["node-one"]}, poll["capabilities"], NOW)
+        self.assertEqual([job["direction"] for job in jobs], poll["capabilities"])
+        self.assertIsNone(self.request(path, old_poll)[1]["job"])
+        full = self.request(path, poll)[1]["job"]
+        self.assertEqual(full, {"id": jobs[0]["id"], "direction": "nodequality"})
         native = self.poll()
-        self.assertNotEqual(native["id"], route["job"]["id"])
+        self.assertNotEqual(native["id"], full["id"])
         self.assertEqual(self.upload(native)[0], 200)
-        self.assertEqual(self.request(route_hub.ROUTE_PATH + "/poll", {"token": TOKEN})[1], route)
+        self.assertEqual(self.request(path, poll)[1]["job"], full)
+        self.hub.jobs.finish(full["id"], "node-one", full["direction"], NOW, error="interrupted")
+        self.assertEqual(self.request(path, poll)[1]["job"], {"id": jobs[1]["id"], "direction": "tcpquality"})
         self.assertEqual(self.rpc.edits, [])
 
 

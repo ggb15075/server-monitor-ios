@@ -16,7 +16,7 @@ struct ServerMonitorApp: App {
             return
         }
 #endif
-        let demo = ["--demo", "--demo-node-detail", "--demo-cn2-evidence", "--demo-route-report"]
+        let demo = ["--demo", "--demo-node-detail", "--demo-tcpquality", "--demo-ip-quality", "--demo-route-report"]
             .contains { arguments.contains($0) }
         // Establish the preview connection before report views observe it.
         _store = StateObject(wrappedValue: MonitorStore(demo: demo))
@@ -55,24 +55,15 @@ struct ServerMonitorApp: App {
 
     @ViewBuilder
     private var normalContent: some View {
-        if ProcessInfo.processInfo.arguments.contains("--demo-cn2-evidence") {
-            NavigationStack {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 16) {
-                        MessageBanner(text: "演示模式 · CN2 数据源标注与实测 ASN 并列示例。", symbol: "sparkles", color: MonitorStyle.violet)
-                        RouteDirectionPanel(direction: .returnRoute, measurement: DemoData.cn2EvidenceMeasurement, detailed: true)
-                    }.padding(16).frame(maxWidth: 680).frame(maxWidth: .infinity)
-                }
-                .background(MonitorStyle.background)
-                .navigationTitle("CN2 证据 · 演示")
-                .navigationBarTitleDisplayMode(.inline)
-            }
-        } else if ProcessInfo.processInfo.arguments.contains("--demo-node-detail") {
+        let arguments = ProcessInfo.processInfo.arguments
+        if ["--demo-node-detail", "--demo-tcpquality", "--demo-ip-quality"].contains(where: arguments.contains) {
             NavigationStack {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
                         MessageBanner(text: "演示模式 · 以下为示例节点的网络详情。", symbol: "sparkles", color: MonitorStyle.violet)
-                        if let node = store.nodes.first { NodeNetworkView(node: node) }
+                        if let node = store.nodes.first {
+                            NodeNetworkView(node: node, showIPQuality: arguments.contains("--demo-ip-quality"))
+                        }
                     }.padding(16).frame(maxWidth: 680).frame(maxWidth: .infinity)
                 }
                 .background(MonitorStyle.background)

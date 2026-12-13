@@ -11,12 +11,15 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import route_hub as hub
 import route_worker as worker
-from route_jobs import RouteJobs, JobError, NODEQUALITY_RUNTIME, official_report_url
+from route_jobs import (RouteJobs, JobError, NODEQUALITY_RUNTIME, official_report_url,
+                        DAILY_NODEQUALITY_EXCLUDED, NODEQUALITY_DISABLED, ReportNotFound)
 import test_route_jobs as legacy
 
 NODE, OTHER, TOKEN, NOW = legacy.NODE, legacy.OTHER, legacy.TOKEN, legacy.NOW
 
 JOB_ID = "34b5009a-149d-4d74-afdf-b5f628e3b7b7"
+ALIYUN = "e28ebdcf-b379-4050-b368-b4f68745a4f8"
+RECORDED_ALIYUN = "e28ebdcf-f013-43fc-874a-fd1d83914432"
 
 
 def full_report(now=NOW):
@@ -59,21 +62,75 @@ class NodeQualityQueueTests(unittest.TestCase):
             for item in (status["full_report"], status["full_reports"][0], status["full_report_job"]):
                 self.assertIsNone(item["official_report_url"])
 
-    def test_only_advertised_nodes_are_queued_and_daily_schedule_stays_route_only(self):
+    def test_daily_schedule_queues_full_reports_only_for_recently_capable_nodes(self):
         jobs = RouteJobs()
         self.addCleanup(jobs.close)
         nodes = {NODE: {}, OTHER: {}}
         self.assertEqual(jobs.enqueue(nodes, ["nodequality"], NOW), [])
+        at_eight = NOW.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
+        jobs.claim(None, at_eight, NODE, capabilities=["nodequality"])
+        jobs.claim(None, at_eight, OTHER, capabilities=[])
+        self.assertTrue(jobs.status(at_eight, set(nodes), NODE)["nodequality_available"])
+        self.assertFalse(jobs.status(at_eight, set(nodes), OTHER)["nodequality_available"])
+
+        self.assertTrue(jobs.daily(nodes, at_eight))
+        self.assertFalse(jobs.daily(nodes, at_eight + timedelta(minutes=10)))
+        queued = jobs.status(at_eight, set(nodes))["jobs"]
+        full = jobs.db.execute("SELECT uuid,trigger,status FROM route_jobs WHERE direction='nodequality'").fetchall()
+        self.assertEqual(len(full), 1)
+        self.assertEqual(tuple(full[0]), (NODE, "automatic", "queued"))
+        self.assertEqual(jobs.status(at_eight, set(nodes), NODE)["full_report_job"]["trigger"], "automatic")
+        self.assertIsNone(jobs.status(at_eight, set(nodes), OTHER)["full_report_job"])
+        self.assertEqual(queued, [])
+
+    def test_daily_schedule_excludes_aliyun_but_keeps_other_capable_nodes(self):
+        jobs = RouteJobs()
+        self.addCleanup(jobs.close)
+        other = NODE
+        self.assertEqual(NODEQUALITY_DISABLED, {ALIYUN, RECORDED_ALIYUN})
+        self.assertEqual(DAILY_NODEQUALITY_EXCLUDED, NODEQUALITY_DISABLED)
+        nodes = {ALIYUN: {}, RECORDED_ALIYUN: {}, other: {}}
+        at_eight = NOW.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
+        for identifier in nodes:
+            jobs.claim(None, at_eight, identifier, capabilities=["nodequality"])
+
+        self.assertTrue(jobs.daily(nodes, at_eight))
+        full = jobs.db.execute("SELECT uuid,trigger,status FROM route_jobs WHERE direction='nodequality' ORDER BY uuid").fetchall()
+        self.assertEqual([tuple(row) for row in full], [(other, "automatic", "queued")])
+        for aliyun in (ALIYUN, RECORDED_ALIYUN):
+            status = jobs.status(at_eight, set(nodes), aliyun)
+            self.assertFalse(status["nodequality_available"])
+            self.assertIsNone(status["full_report_job"])
+            self.assertEqual(status["jobs"], [])
+        self.assertEqual(jobs.status(at_eight, set(nodes), other)["full_report_job"]["trigger"], "automatic")
+        count = jobs.db.execute("SELECT COUNT(*) FROM route_jobs").fetchone()[0]
+        self.assertFalse(jobs.daily(nodes, at_eight + timedelta(minutes=10)))
+        self.assertEqual(jobs.db.execute("SELECT COUNT(*) FROM route_jobs").fetchone()[0], count)
+
+    def test_disabled_full_report_history_is_hidden_without_deleting_it(self):
+        jobs = RouteJobs()
+        self.addCleanup(jobs.close)
+        # Model a successful report retained from before this node was disabled.
         jobs.claim("nodequality", NOW, NODE, capabilities=["nodequality"])
-        jobs.claim("return", NOW, OTHER, capabilities=[])
-        queued = jobs.enqueue(nodes, ["forward", "return", "nodequality"], NOW)
-        self.assertEqual(sum(item["direction"] == "nodequality" for item in queued), 1)
-        self.assertTrue(jobs.status(NOW, set(nodes), NODE)["nodequality_available"])
-        self.assertFalse(jobs.status(NOW, set(nodes), OTHER)["nodequality_available"])
-        self.assertNotIn("nodequality", {job["direction"] for job in jobs.status(NOW, set(nodes))["jobs"]})
-        jobs.daily(nodes, NOW + timedelta(days=1))
-        self.assertEqual(jobs.db.execute("SELECT COUNT(*) FROM route_jobs WHERE direction='nodequality'").fetchone()[0], 1)
-        self.assertEqual(jobs.enqueue({NODE: {}}, ["nodequality"], NOW, trigger="automatic"), [])
+        task = jobs.enqueue({NODE: {}}, ["nodequality"], NOW)[0]
+        jobs.claim("nodequality", NOW, NODE)
+        jobs.finish(task["id"], NODE, "nodequality", NOW, report=full_report())
+        report_id = jobs.status(NOW, {NODE}, NODE)["full_report"]["report_id"]
+        with jobs.transaction() as db:
+            db.execute("UPDATE route_jobs SET uuid=? WHERE id=?", (ALIYUN, task["id"]))
+        jobs.claim(None, NOW, ALIYUN, capabilities=["nodequality"])
+        self.assertEqual(jobs.enqueue({ALIYUN: {}}, ["nodequality"], NOW), [])
+        self.assertIsNone(jobs.claim("nodequality", NOW, ALIYUN, capabilities=["nodequality"]))
+        for selected in (None, ALIYUN):
+            status = jobs.status(NOW, {ALIYUN}, selected)
+            self.assertFalse(status["nodequality_available"])
+            self.assertIsNone(status["full_report"])
+            self.assertIsNone(status["full_report_job"])
+            self.assertEqual(status["full_reports"], [])
+        with self.assertRaises(ReportNotFound):
+            jobs.report(report_id, NOW, {ALIYUN})
+        self.assertEqual(jobs.db.execute("SELECT status FROM route_jobs WHERE id=?", (task["id"],)).fetchone()[0],
+                         "succeeded")
 
     def test_full_report_has_independent_two_hour_limit_and_no_route_heartbeat(self):
         jobs = RouteJobs()
@@ -84,7 +141,7 @@ class NodeQualityQueueTests(unittest.TestCase):
         self.assertEqual(claimed["id"], task["id"])
         self.assertEqual(claimed["hard_deadline"], hub.iso_time(NOW + NODEQUALITY_RUNTIME))
         with self.assertRaises(JobError):
-            jobs.heartbeat(task["id"], NODE, NOW, stage="collecting")
+            jobs.heartbeat(task["id"], NODE, NOW, stage="collecting", direction="return")
         for minute in range(10, 120, 10):
             latest = jobs.heartbeat(task["id"], NODE, NOW + timedelta(minutes=minute),
                                     stage="collecting", direction="nodequality")
@@ -95,15 +152,18 @@ class NodeQualityQueueTests(unittest.TestCase):
     def test_lost_claim_response_cannot_start_second_kind_on_busy_worker(self):
         jobs = RouteJobs()
         self.addCleanup(jobs.close)
-        jobs.claim("nodequality", NOW, NODE, capabilities=["nodequality"])
-        jobs.enqueue({NODE: {}}, ["return", "nodequality"], NOW)
-        route = jobs.claim("return", NOW, NODE)
-        self.assertEqual(jobs.claim("nodequality", NOW, NODE)["id"], route["id"])
+        capabilities = ["tcpquality", "nodequality"]
+        jobs.claim(None, NOW, NODE, capabilities=capabilities)
+        tcp, full = jobs.enqueue({NODE: {}}, capabilities, NOW)
+        for _ in range(2):
+            claimed = jobs.claim(None, NOW, NODE, capabilities=capabilities)
+            self.assertEqual(claimed["id"], tcp["id"])
+        self.assertIsNone(jobs.claim(None, NOW, NODE, capabilities=["nodequality"]))
         self.assertEqual(jobs.db.execute("SELECT COUNT(*) FROM route_jobs WHERE status='running'").fetchone()[0], 1)
-        jobs.finish(route["id"], NODE, "return", NOW, report={"schema": 1})
-        full = jobs.claim("nodequality", NOW, NODE)
-        jobs.enqueue({NODE: {}}, ["return"], NOW)
-        self.assertIsNone(jobs.claim("return", NOW, NODE, capabilities=[]))
+        jobs.finish(tcp["id"], NODE, "tcpquality", NOW, report={"schema": 1})
+        self.assertEqual(jobs.claim(None, NOW, NODE, capabilities=capabilities)["id"], full["id"])
+        jobs.enqueue({NODE: {}}, ["tcpquality"], NOW)
+        self.assertIsNone(jobs.claim(None, NOW, NODE, capabilities=[]))
         self.assertEqual(jobs.db.execute("SELECT COUNT(*) FROM route_jobs WHERE status='running'").fetchone()[0], 1)
         self.assertEqual(full["direction"], "nodequality")
 
@@ -121,6 +181,30 @@ class NodeQualityHTTPTests(unittest.TestCase):
             return response.status, response.headers, response.read()
         finally:
             connection.close()
+
+    def test_disabled_full_report_and_legacy_clients_cannot_create_route_jobs(self):
+        self.rpc.value[ALIYUN] = {"uuid": ALIYUN, "token": "aliyun-test-secret"}
+        admin = {"Authorization": "Bearer admin-test"}
+        poll = {"token": "aliyun-test-secret", "capabilities": ["nodequality", "tcpquality"]}
+        self.assertEqual(self.request("/poll", poll)[0], 200)
+        code, queued = self.request("/run", {"uuid": ALIYUN, "direction": "both", "include_nodequality": True}, admin)
+        self.assertEqual(code, 202)
+        self.assertEqual(queued["jobs"], [])
+        self.assertIsNone(self.request("/poll", poll)[1]["job"])
+        code, status = self.request("/status?uuid=" + ALIYUN, headers=admin)
+        self.assertEqual(code, 200)
+        self.assertFalse(status["nodequality_available"])
+        self.assertEqual(status["tcpquality_available"], [ALIYUN])
+        self.assertIsNone(status["full_report_job"])
+        self.assertEqual(status["jobs"], [])
+        self.request("/poll", {"token": TOKEN, "capabilities": ["nodequality"]})
+        code, bulk = self.request("/run", {"all": True, "direction": "both", "include_nodequality": True}, admin)
+        self.assertEqual(code, 202)
+        self.assertEqual([(j["uuid"], j["direction"]) for j in bulk["jobs"]], [(NODE, "nodequality")])
+        status = self.request("/status", headers=admin)[1]
+        self.assertEqual(status["nodequality_available_ids"], [NODE])
+        self.assertEqual(list(status["nodequality_jobs"]), [NODE])
+        self.assertEqual(self.rpc.edits, [])
 
     def test_complete_original_report_survives_private_json_and_never_edits_route_remark(self):
         self.assertEqual(self.request("/poll", {"token": TOKEN, "capabilities": ["nodequality"]})[0], 200)
@@ -150,7 +234,7 @@ class NodeQualityHTTPTests(unittest.TestCase):
         self.assertEqual(status["full_report_job"]["official_report_url"], report["official_report_url"])
         self.assertEqual([item["id"] for item in status["full_reports"]], [task["id"]])
         self.assertEqual(status["full_report_job"]["status"], "succeeded")
-        self.assertEqual({item["direction"] for item in status["jobs"]}, {"return"})
+        self.assertEqual(status["jobs"], [])
         data_url = status["full_report"]["report_data_url"]
         self.assertEqual(self.raw_get(data_url)[0], 401)
         code, _, raw = self.raw_get(data_url, {"Cookie": "session_token=viewer-test"})
@@ -227,11 +311,11 @@ class NodeQualityWorkerTests(unittest.TestCase):
             def forbidden(*args, **kwargs):
                 self.fail("A complete report must not execute or upload the route collector")
             self.assertEqual(worker.run_once(state / "agent.json", "/nexttrace", state, requester=request,
-                                             collector=forbidden, uploader=forbidden, nodequality_collector=collect), "upload_pending")
+                                             nodequality_collector=collect), "upload_pending")
             self.assertEqual(json.loads((state / "pending.json").read_text(encoding="utf8"))["report"], original)
             accept = True
             self.assertEqual(worker.run_once(state / "agent.json", "/nexttrace", state, requester=request,
-                                             collector=forbidden, uploader=forbidden, nodequality_collector=forbidden), "completed")
+                                             nodequality_collector=forbidden), "completed")
             self.assertEqual(len(collection), 1)
             self.assertEqual(uploads[0], uploads[1])
             self.assertFalse((state / "pending.json").exists())

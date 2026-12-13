@@ -82,18 +82,20 @@ actor KomariClient {
         return KomariMapper.history(dto, nodeID: nodeID)
     }
 
-    func routeStatus(nodeID: String) async throws -> RouteStatusResponse {
+    func routeStatus(nodeID: String? = nil) async throws -> RouteStatusResponse {
         try await diagnostic("status", nodeID: nodeID)
+    }
+
+    func runTCPQuality(nodeID: String) async throws -> RouteRunResponse {
+        try await diagnostic("run", body: ["uuid": nodeID, "direction": "tcpquality"])
     }
 
     func ipQuality(nodeID: String) async throws -> IPQualityResponse {
         try await diagnostic("ip-quality", nodeID: nodeID)
     }
 
-    func runRoutes(nodeID: String, includeNodeQuality: Bool = false) async throws -> RouteRunResponse {
-        var body: [String: Any] = ["uuid": nodeID, "direction": "both"]
-        if includeNodeQuality { body["include_nodequality"] = true }
-        return try await diagnostic("run", body: body)
+    func runNodeQuality(nodeID: String) async throws -> RouteRunResponse {
+        try await diagnostic("run", body: ["uuid": nodeID, "direction": "nodequality"])
     }
 
     func runIPQuality(nodeID: String) async throws -> IPQualityRunResponse {

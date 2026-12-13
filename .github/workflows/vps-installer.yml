@@ -13,7 +13,8 @@ on:
     paths:
       - 'deploy/install.sh'
       - 'scripts/enroll_agent.py'
-      - 'scripts/detect_routes.py'
+      - 'scripts/nodequality_report.py'
+      - 'scripts/tcpquality_report.py'
       - 'scripts/route_worker.py'
       - 'scripts/collect_ip_quality.py'
       - 'deploy/upgrade-route-worker.sh'
@@ -23,7 +24,8 @@ on:
     paths:
       - 'deploy/install.sh'
       - 'scripts/enroll_agent.py'
-      - 'scripts/detect_routes.py'
+      - 'scripts/nodequality_report.py'
+      - 'scripts/tcpquality_report.py'
       - 'scripts/route_worker.py'
       - 'scripts/collect_ip_quality.py'
       - 'deploy/upgrade-route-worker.sh'
@@ -220,9 +222,11 @@ jobs:
           for unit in ("yunshao-agent.service", "yunshao-route-worker.service"):
               subprocess.run(["systemctl", "is-enabled", "--quiet", unit], check=True)
               subprocess.run(["systemctl", "is-active", "--quiet", unit], check=True)
-          route_unit = subprocess.check_output(["systemctl", "cat", "yunshao-route.service"], text=True)
-          assert "/opt/yunshao-agent/config.json" in route_unit
-          assert "/opt/yunshao-route/detect_routes.py" in route_unit
+          for legacy in ("yunshao-route.service", "yunshao-route.timer"):
+              assert not Path("/etc/systemd/system", legacy).exists()
+          for name in ("nodequality_report.py", "tcpquality_report.py", "collect_ip_quality.py", "nexttrace"):
+              assert Path("/opt/yunshao-route", name).is_file()
+          assert not Path("/opt/yunshao-route/detect_routes.py").exists()
           worker_unit = subprocess.check_output(["systemctl", "cat", "yunshao-route-worker.service"], text=True)
           assert "/opt/yunshao-route/route_worker.py" in worker_unit
           assert "--state-dir /opt/yunshao-route/state" in worker_unit
@@ -253,13 +257,13 @@ jobs:
           wait_online(uuid)
           # A token supplied for a node whose local config is absent can still
           # have saved remarks. Reinstall metrics without erasing that text.
-          for unit in ("yunshao-route-worker.service", "yunshao-route.service", "yunshao-agent.service"):
+          for unit in ("yunshao-route-worker.service", "yunshao-agent.service"):
               subprocess.run(["systemctl", "stop", unit], check=True)
           original_token = config["token"]
           print("::add-mask::" + original_token, flush=True)
           config_path.unlink()
           prefix_path = Path("/opt/yunshao-route/remark-prefix.txt")
-          prefix_path.unlink()
+          assert not prefix_path.exists()
           saved_remark = "Existing node note kept during token-based install"
           rpc("admin:editClient", {"uuid": uuid, "public_remark": saved_remark})
           run_installer("--endpoint", endpoint, "--allow-http", "--token", original_token)

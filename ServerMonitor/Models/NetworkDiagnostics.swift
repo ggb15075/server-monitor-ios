@@ -28,19 +28,27 @@ struct RouteJob: Decodable, Equatable, Identifiable {
     var reportDataUrl: String? = nil
     var reportExpiresAt: String? = nil
     var officialReportUrl: String? = nil
+    var reportState: String? = nil
 
     var isActive: Bool { status == "queued" || status == "running" }
     var hasReport: Bool { ["succeeded", "completed"].contains(status) && !(reportUrl?.isEmpty ?? true) }
     /// A route-only report is never presented as the complete NodeQuality result.
     var officialReportURL: URL? { OfficialNodeQualityReport.resolve(officialReportUrl) }
     var hasFullReport: Bool {
-        direction == "nodequality" && ["succeeded", "completed"].contains(status) && officialReportURL != nil
+        direction == "nodequality" && ["succeeded", "completed"].contains(status) &&
+        (reportState == nil || reportState == "available") && officialReportURL != nil
     }
     func isReportExpired(at date: Date = Date()) -> Bool {
         KomariDate.parse(reportExpiresAt).map { $0 <= date } ?? false
     }
     var directionTitle: String {
-        direction == "forward" ? "去程" : direction == "return" ? "回程" : direction == "nodequality" ? "完整检测报告" : "线路"
+        switch direction {
+        case "nodequality": return "完整检测报告"
+        case "tcpquality": return "三网质量"
+        case "forward": return "去程"
+        case "return": return "回程"
+        default: return "网络检测"
+        }
     }
     var statusTitle: String { DiagnosticStatus.title(status) }
     var stageTitle: String? {
@@ -90,18 +98,45 @@ struct RouteStatusResponse: Decodable, Equatable {
     var schedule: DiagnosticSchedule?
     var workerLastSeen: String?
     var nodequalityAvailable: Bool? = nil
+    var nodequalityAvailableIds: [String]? = nil
+    var nodequalityJobs: [String: RouteJob]? = nil
     var fullReport: RouteJob? = nil
+    var fullReports: [RouteJob]? = nil
     var fullReportJob: RouteJob? = nil
+    var tcpqualityAvailable: [String]? = nil
+    var tcpqualityReports: [String: TCPQualityReport]? = nil
+    var tcpqualityJobs: [String: RouteJob]? = nil
+    var tcpqualitySchedule: TCPQualitySchedule? = nil
+
+    func tcpJob(for id: String) -> RouteJob? {
+        guard let job = tcpqualityJobs?[id], job.uuid == id, job.direction == "tcpquality" else { return nil }
+        return job
+    }
+
+    func supportsNodeQuality(_ nodeID: String) -> Bool {
+        // Older hubs expose only the Boolean on the single-node status endpoint.
+        nodequalityAvailableIds?.contains(nodeID) ?? (nodequalityAvailable == true)
+    }
+
+    func nodeQualityJob(for nodeID: String) -> RouteJob? {
+        [nodequalityJobs?[nodeID], fullReportJob].compactMap { $0 }.first {
+            $0.uuid == nodeID && $0.direction == "nodequality"
+        }
+    }
 
     func completeReport(nodeID: String) -> RouteJob? {
-        guard let report = fullReport, report.uuid == nodeID, report.hasFullReport else { return nil }
-        return report
+        if let report = fullReport, report.uuid == nodeID, report.hasFullReport { return report }
+        return fullReports?.first { $0.uuid == nodeID && $0.hasFullReport }
     }
 }
 
 struct RouteRunResponse: Decodable {
     var status: String
     var jobs: [RouteJob]
+
+    func accepted(nodeID: String, direction: String) -> Bool {
+        status == "success" && jobs.contains { $0.uuid == nodeID && $0.direction == direction && $0.isActive }
+    }
 }
 
 struct IPQualityRunResponse: Decodable {
@@ -237,6 +272,8 @@ enum DiagnosticStatus {
         case "succeeded", "completed": return "已完成"
         case "partial": return "部分完成"
         case "failed", "error": return "检测失败"
+        case "timed_out": return "已超时"
+        case "interrupted": return "已中断"
         case "awaiting_agent": return "等待节点采集"
         case "ip_mismatch": return "出口 IP 不匹配"
         case "not_configured": return "未配置"

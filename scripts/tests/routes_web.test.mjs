@@ -5,25 +5,6 @@ import { readFile } from "node:fs/promises";
 import vm from "node:vm";
 
 const source = await readFile(new URL("../../assets/routes.js", import.meta.url), "utf8");
-function report(paths, marker = "yunshao-route-v1", metadata = {}) {
-  return `[${marker}]${JSON.stringify({ schema: 1, checked_at: "2026-12-07T00:00:00Z", ip_version: "IPv4", paths, ...metadata })}[/${marker}]`;
-}
-function routePath(hops, extra = {}) {
-  return { carrier: "电信", target: "219.141.140.10", reached_target: true, evidence: [], hops, ...extra };
-}
-function hop(ttl, ip, asn, extra = {}) { return { ttl, ip, asn, success: true, rtt_ms: 150.25, ...extra }; }
-function detailedReport() {
-  const targets = [
-    ["电信", "上海", "sh-ct-v4.ip.zstaticcdn.com", [hop(1, "59.43.1.1", "AS4809")]],
-    ["电信", "北京", "bj-ct-v4.ip.zstaticcdn.com", [hop(1, "59.43.1.2", null)]],
-    ["联通", "北京", "bj-cu-v4.ip.zstaticcdn.com", [hop(1, "59.43.1.3", "AS4134")]],
-    ["移动", "北京", "bj-cm-v4.ip.zstaticcdn.com", [hop(1, "223.120.1.1", "AS58807")]]
-  ];
-  return report(targets.map(([carrier, city, hostname, hops]) => routePath(hops, {
-    carrier, target: hostname, target_city: city, target_hostname: hostname, target_ip: "8.8.8.8",
-    label: "商家声称 CN2 GIA", cn2_evidence: "observed_asn", cn2_classification: "GIA"
-  })), "yunshao-route-v1", { probe_mode: "detailed", protocol: "TCP", queries: 8, packet_size: 1400 });
-}
 function qualityNode(extra = {}) {
   const now = new Date().toISOString(), source = (data) => ({ status: "ok", checked_at: now, last_success_at: now, stale: false, data });
   return { uuid: "node-1", status: "completed", checked_at: now, last_success_at: now, history: [], addresses: [{ ip: "8.8.8.8", version: 4, status: "completed", checked_at: now,
@@ -31,84 +12,6 @@ function qualityNode(extra = {}) {
       network: source({ prefix: "8.8.8.0/24", asns: [15169] }), risk: { status: "not_configured", checked_at: now, data: {} },
       blacklist: { status: "not_configured", message: "黑名单数据源未配置，结果未知。" }, native: { status: "not_supported", message: "IPPure 本机评分需升级节点采集服务。" } } }], ...extra };
 }
-function parseOnly() {
-  const context = { window: {}, document: { readyState: "loading", addEventListener() {} }, location: { pathname: "/", href: "https://panel.test/", origin: "https://panel.test" }, Intl, URL };
-  vm.runInNewContext(source, context);
-  return (value) => JSON.parse(JSON.stringify(context.window.YunShaoRoutes.parseRemark(value)));
-}
-
-test("preserves screenshot upstreams, loops and separate responses from the same TTL", () => {
-  const parse = parseOnly(), result = parse(report([routePath([
-    hop(1, "129.250.1.1", "AS2914"), hop(2, "4.68.1.1", "AS3356"),
-    hop(2, "129.250.1.2", "AS2914"), hop(3, "202.97.1.1", "AS4134"),
-    hop(4, "202.97.1.2", "AS4134"), hop(5, "106.37.1.1", "AS4847")
-  ])]));
-  assert.deepEqual(result.returnRoute.paths[0].evidence, ["AS2914", "AS3356", "AS2914", "AS4134", "AS4847"]);
-  assert.equal(result.returnRoute.paths[0].hops.length, 6);
-  assert.equal(result.returnRoute.paths[0].hops[2].ttl, 2);
-});
-test("keeps private hop addresses but rejects their ASN as route evidence", () => {
-  const parse = parseOnly(), result = parse(report([routePath([
-    hop(1, "10.0.0.1", "AS4809"), hop(2, "100.64.0.1", "AS4809"),
-    hop(3, "192.168.1.1", "AS4809"), hop(4, "202.97.1.1", "AS4134")
-  ], { evidence: ["AS4809", "AS4134"] })]));
-  assert.equal(result.returnRoute.paths[0].hops[0].ip, "10.0.0.1");
-  assert.equal(result.returnRoute.paths[0].hops[0].asn, null);
-  assert.deepEqual(result.returnRoute.paths[0].evidence, ["AS4134"]);
-});
-test("does not turn a missing, invalid or timed-out latency into zero", () => {
-  const parse = parseOnly(), result = parse(report([routePath([
-    hop(1, "129.250.1.1", "2914", { rtt_ms: null }),
-    hop(2, null, null, { success: false, rtt_ms: "0" }),
-    hop(3, "202.97.1.1", "4134", { rtt_ms: -1 }),
-    hop(4, "106.37.1.1", "4847", { rtt_ms: 0 })
-  ])]));
-  assert.deepEqual(result.returnRoute.paths[0].hops.map((item) => item.rtt), [null, null, null, 0]);
-});
-test("reads old reports without fabricating hop details and keeps directions independent", () => {
-  const parse = parseOnly();
-  const value = report([routePath(undefined, { evidence: ["AS2914", "AS4134", "AS2914"] })]);
-  const result = parse(value + "[yunshao-forward-v1]{bad}[/yunshao-forward-v1]");
-  assert.equal(result.forward, null);
-  assert.deepEqual(result.returnRoute.paths[0].hops, []);
-  assert.deepEqual(result.returnRoute.paths[0].evidence, ["AS2914", "AS4134", "AS2914"]);
-  assert.equal(parse("x".repeat(256 * 1024 + 1)).returnRoute, null);
-});
-test("detailed reports retain both telecom targets and derive CN2 evidence from responding hops", () => {
-  const result = parseOnly()(detailedReport()).returnRoute;
-  assert.equal(result.paths.length, 4);
-  assert.deepEqual([result.probeMode, result.protocol, result.queries, result.packetSize], ["detailed", "TCP", 8, 1400]);
-  assert.deepEqual(result.paths.map(path => path.targetCity), ["上海", "北京", "北京", "北京"]);
-  assert.equal(result.paths[0].targetHostname, "sh-ct-v4.ip.zstaticcdn.com");
-  assert.equal(result.paths[0].targetIP, "8.8.8.8");
-  assert.deepEqual(result.paths.map(path => path.cn2Evidence), ["observed_asn", "address_inferred", "none", "none"]);
-  assert.deepEqual(result.paths.map(path => path.cn2Classification), ["observed", "inferred", "none", "none"]);
-  const oldPaths = Array.from({ length: 4 }, (_, index) => routePath([], { target: `8.8.8.${index + 1}` }));
-  assert.equal(parseOnly()(report(oldPaths)).returnRoute.paths.length, 3);
-});
-test("timed-out 59.43 responses and forged uploaded CN2 labels do not establish CN2", () => {
-  const result = parseOnly()(report([routePath([hop(1, "59.43.1.1", null, { success: false })], {
-    cn2_evidence: "observed_asn", cn2_classification: "GIA", label: "CN2 GIA"
-  })])).returnRoute.paths[0];
-  assert.equal(result.cn2Evidence, "none");
-  assert.equal(result.cn2Classification, "none");
-});
-test("CN2 provider annotations have their own evidence level without inventing an ASN", () => {
-  const parse = parseOnly();
-  const value = hops => parse(report([routePath(hops)])).returnRoute.paths[0];
-  const annotated = value([hop(1, "202.97.1.1", "AS4134"), hop(2, "59.43.182.85", null, { organization: "中国电信/CN2" })]);
-  assert.equal(annotated.cn2Evidence, "provider_annotation");
-  assert.equal(annotated.cn2Classification, "annotated");
-  assert.deepEqual(annotated.evidence, ["AS4134"]);
-  assert.equal(value([hop(1, "59.43.1.1", null), hop(2, "8.8.8.8", null, { organization: "CN2" })]).cn2Evidence, "provider_annotation");
-  assert.equal(value([hop(1, "59.43.1.1", null, { organization: "CN2" }), hop(2, "59.43.1.2", "AS4809")]).cn2Evidence, "observed_asn");
-  for (const entry of [hop(1, "59.43.1.1", "AS4134", { organization: "中国电信/CN2" }),
-    hop(1, "10.0.0.1", null, { organization: "CN2" }), hop(1, "8.8.8.8", null, { organization: "CN2", success: false }),
-    hop(1, "8.8.8.8", null, { organization: "CN20" }), hop(1, "8.8.8.8", null, { organization: "notCN2" })]) {
-    assert.equal(value([entry]).cn2Evidence, "none");
-  }
-});
-
 // The harness models DOM ownership and mutations, not pixel layout. Browser QA
 // still checks table width, row height, modal scrolling and keyboard focus traps.
 class Node {
@@ -275,10 +178,7 @@ async function page(options = {}) {
     if (options.hiddenLayouts) { cardLayout(); tableLayout(); grid.hidden = layout !== "card"; tableWrapper.hidden = layout !== "table"; }
     else if (layout === "table") tableLayout(); else cardLayout();
   } else { const header = document.createElement("div"); header.className = "km-instance-header"; main.appendChild(header); }
-  let payload = report([routePath([
-    hop(1, "129.250.1.1", "AS2914", { organization: "<img src=x onerror=alert(1)>" }),
-    hop(2, "202.97.1.1", "AS4134"), hop(3, "106.37.1.1", "AS4847")
-  ])]);
+  const payload = "用户备注\\n[yunshao-route-v1]{legacy-data}[/yunshao-route-v1] <img src=x onerror=alert(1)>";
   class MutationObserver {
     constructor(callback) { this.callback = callback; this.pending = []; observers.push(this); }
     observe(target, settings) { this.target = target; this.options = settings; }
@@ -295,7 +195,17 @@ async function page(options = {}) {
       calls.push({ url, settings });
       let result, code = 200;
       if (url === "/api/rpc2") result = { result: { "node-1": { name: "测试节点", public_remark: payload, token: "must-not-retain" } } };
-      else if (url.startsWith("/api/yunshao/routes/status")) result = { can_run: options.canRun !== false, nodequality_available: options.nodequalityAvailable === true, jobs, full_reports: options.fullReports || [], schedule: { next_run_at: "2026-12-08T00:00:00Z" } };
+      else if (url.startsWith("/api/yunshao/routes/status")) {
+        code = options.routeStatus || 200;
+        result = { can_run: options.canRun !== false, nodequality_available: options.nodequalityAvailable === true, nodequality_available_ids: options.nodequalityIDs, nodequality_jobs: options.nodequalityJobs,
+          jobs, full_reports: options.fullReports || [], schedule: { next_run_at: "2026-12-08T00:00:00Z" }, ...options.tcp };
+      }
+      else if (url === "/api/yunshao/routes/run" && JSON.parse(settings.body).direction === "tcpquality") {
+        code = options.reject ? 403 : 202;
+        const job = { id: "tcp-1", uuid: "node-1", direction: "tcpquality", status: "queued", stage: "queued" };
+        if (!options.reject) options.tcp.tcpquality_jobs = { "node-1": job };
+        result = { status: "success", jobs: [job] };
+      }
       else if (url === "/api/yunshao/routes/ip-quality") { code = options.qualityStatus || 200; result = { status: "success", can_run: options.canRun !== false, configured: { proxycheck: qualityConfigured }, schedule: { next_run_at: "2026-12-07T15:00:00Z" }, nodes: { "node-1": quality } }; }
       else if (url === "/api/yunshao/routes/ip-quality/run") {
         code = options.reject ? 403 : 202; const queued = options.centralQueued ?? 1, nativeQueued = options.nativeQueued ?? 0;
@@ -307,7 +217,11 @@ async function page(options = {}) {
         result = { status: "success", queued, native_queued: nativeQueued };
       }
       else if (url === "/api/yunshao/routes/ip-quality/config") { code = options.reject ? 403 : 200; const body = JSON.parse(settings.body); if (!options.reject) { if (body.clear) qualityConfigured = false; else if (body.proxycheck_api_key) qualityConfigured = true; } result = { status: "success", configured: { proxycheck: qualityConfigured } }; }
-      else { code = options.reject ? 403 : 202; jobs = [{ id: "job-1", uuid: "node-1", direction: "return", status: "queued", created_at: new Date().toISOString() }]; result = { status: "success", jobs }; }
+      else if (url === "/api/yunshao/routes/run" && JSON.parse(settings.body).direction === "nodequality") {
+        code = options.reject ? 403 : 202;
+        jobs = [{ id: "job-1", uuid: "node-1", direction: "nodequality", stage: "queued", status: "queued", created_at: "2026-12-11T12:00:00Z" }];
+        result = { status: "success", jobs };
+      } else throw new Error("Unexpected request: " + url);
       statusCode = code; return { ok: code >= 200 && code < 300, status: code, json: async () => result };
     }
   };
@@ -326,63 +240,227 @@ async function page(options = {}) {
   await flush();
   return { body, main, calls, context, flush, get card() { return card; }, get grid() { return grid; }, get table() { return table; }, get tableWrapper() { return tableWrapper; },
     get nameCell() { return nameCell; }, get row() { return row; }, get statusCode() { return statusCode; }, get timerRuns() { return timerRuns; }, get observerDeliveries() { return observerDeliveries; }, get pollDelays() { return [...timers.values()].map(entry => entry.delay); },
-    complete() { jobs = jobs.map((job) => ({ ...job, status: "succeeded", finished_at: new Date().toISOString() })); }, setReport(value) { payload = value; }, setQuality(value) { quality = value; }, setQualityStatus(value) { options.qualityStatus = value; },
+    complete() { jobs = jobs.map((job) => fullJob({ ...job, status: "succeeded", stage: "completed", finished_at: new Date().toISOString(), official_report_url: "https://nodequality.com/r/" + "P".repeat(32) })); }, setQuality(value) { quality = value; }, setQualityStatus(value) { options.qualityStatus = value; },
     switchLayout(next) { layout = next; if (options.hiddenLayouts) { grid.hidden = next !== "card"; tableWrapper.hidden = next !== "table"; }
       else { grid?.remove(); tableWrapper?.remove(); if (next === "table") tableLayout(); else cardLayout(); } },
     navigate(pathname) { context.location.pathname = pathname; context.location.href = context.location.origin + pathname; main.replaceChildren(); const header = document.createElement("div"); header.className = "km-instance-header"; main.appendChild(header); for (const listener of events.get("popstate") || []) listener({ type: "popstate" }); }
   };
 }
-test("renders the screenshot route, Beijing clock and untrusted metadata as text", async () => {
-  const view = await page();
-  assert.match(view.body.querySelector(".ys-route-summary").textContent, /AS2914 · NTT → AS4134 · 163 → AS4847 · 中国电信北京/);
-  assert.match(view.body.textContent, /2026\/12\/07 08:00:00 北京时间/);
-  assert.match(view.body.textContent, /每天北京时间 08:00/);
-  assert.match(view.body.textContent, /<img src=x onerror=alert\(1\)>/);
-  assert.equal(view.body.querySelectorAll("img").length, 0);
-  assert.equal(view.body.querySelectorAll("tbody")[0].children.length, 3);
-  assert.doesNotMatch(view.body.textContent, /must-not-retain/);
+function tcpFixture() {
+  const rows = ["湖南", "天津", "上海", "海南"].flatMap((province, i) =>
+    ["电信", "联通", "移动"].map((carrier, k) => ({
+      province, carrier, status: "ok", route: ["CN2GIA", "4837", "CMIN2"][k], rtt_ms: 160 + i * 10 + k,
+      loss_pct: k === 2 ? [4, 90, 0, 20][i] : 0, sent: 100, received: k === 2 ? [96, 10, 100, 80][i] : 100
+    })));
+  return { tcpquality_available: ["node-1"], tcpquality_reports: { "node-1": { checked_at: "2026-12-11T09:05:30Z", rows } },
+    tcpquality_jobs: {}, tcpquality_schedule: { next_run_at: "2026-12-11T13:00:00Z" } };
+}
+test("TCP summary and province matrix use independent grade, carrier and sort filters", async () => {
+  const tcp = tcpFixture(), view = await page({ home: true, tcp });
+  assert.match(view.card.querySelector(".ys-tcp-mini").textContent, /电信 4\/4.*联通 4\/4.*移动 1\/4.*移动 1 个测点丢包率超过 20%/);
+  assert.equal(view.card.querySelectorAll("table").length, 0);
+  view.card.querySelector(".ys-tcp-entry").click(); await view.flush();
+  const dialog = view.body.querySelector("dialog"), panel = () => dialog.querySelector(".ys-tcp");
+  assert.equal(panel().getAttribute("aria-labelledby"), "ys-route-tab-tcpquality");
+  assert.match(panel().textContent, /2026\/12\/11 21:00:00 北京时间/);
+  assert.equal(panel().querySelectorAll("tbody tr").length, 4);
+  assert.match(panel().querySelector("tbody tr").textContent, /天津.*CN2GIA.*4837.*CMIN2.*172 ms.*90%/);
+  panel().querySelector(".ys-tcp-filters").children[1].click();
+  assert.equal(panel().querySelectorAll("tbody tr").length, 3);
+  panel().querySelector(".ys-tcp-g1").click();
+  assert.equal(panel().querySelectorAll("tbody tr").length, 2);
+  const field = panel().querySelector("select.ys-tcp-carrier");
+  field.value = "0"; field.dispatchEvent({ type: "change" });
+  assert.match(panel().textContent, /未找到符合条件的测点/);
+  field.value = "2"; field.dispatchEvent({ type: "change" });
+  panel().querySelector(".ys-tcp-filters").firstElementChild.click();
+  const sort = panel().querySelector(".ys-tcp-sort"); sort.value = "rtt"; sort.dispatchEvent({ type: "change" });
+  assert.match(panel().querySelector("tbody tr").textContent, /海南.*192 ms/);
+  assert.equal(panel().querySelectorAll("td").length, 4);
+  dialog.querySelector("[data-ys-tab='tcpquality']").dispatchEvent({ type: "keydown", key: "ArrowRight" });
+  assert.equal(dialog.querySelector("[data-ys-tab='quality']").getAttribute("aria-selected"), "true");
+  dialog.querySelector("[data-ys-tab='quality']").dispatchEvent({ type: "keydown", key: "ArrowLeft" });
+  assert.equal(panel().querySelectorAll("td").length, 4);
+  assert.equal(panel().querySelector(".ys-tcp-sort").value, "rtt");
 });
-test("detailed view renders four targets, TCP parameters and separate observed and inferred CN2 messages", async () => {
-  const view = await page();
-  view.setReport(detailedReport()); view.context.window.YunShaoRoutes.refresh(); await view.flush();
-  const returned = view.body.querySelector(".ys-route-returnRoute");
-  assert.equal(returned.querySelectorAll(".ys-route-path").length, 4);
-  assert.match(returned.textContent, /详细回程 · TCP · 8 次\/跳 · 1400 字节/);
-  assert.match(returned.textContent, /上海 · sh-ct-v4\.ip\.zstaticcdn\.com（8\.8\.8\.8）/);
-  assert.match(returned.textContent, /北京 · bj-ct-v4\.ip\.zstaticcdn\.com/);
-  assert.match(returned.textContent, /bj-cu-v4\.ip\.zstaticcdn\.com/);
-  assert.match(returned.textContent, /bj-cm-v4\.ip\.zstaticcdn\.com/);
-  assert.match(returned.querySelectorAll(".ys-route-path")[0].textContent, /实测观察到 CN2（AS4809）/);
-  assert.match(returned.querySelectorAll(".ys-route-path")[1].textContent, /CN2 地址段推断（59\.43\.\*），待 ASN 确认/);
-  assert.doesNotMatch(returned.querySelectorAll(".ys-route-path")[2].textContent, /CN2/);
-  assert.doesNotMatch(returned.textContent, /GIA|GT/);
+test("failed, unknown and skipped probes do not appear healthy or execute HTML", async () => {
+  const tcp = tcpFixture(), rows = tcp.tcpquality_reports["node-1"].rows;
+  rows[0].status = "failed"; rows[1].status = "skipped"; rows[2].loss_pct = null;
+  rows[3].route = "<img src=x onerror=alert(1)>"; rows[4].rtt_ms = null;
+  const view = await page({ tcp });
+  view.body.querySelector(".ys-tcp-entry").click(); await view.flush();
+  const panel = view.body.querySelector(".ys-tcp");
+  assert.equal(panel.querySelectorAll("img").length, 0);
+  assert.match(panel.textContent, /<img src=x onerror=alert\(1\)>/);
+  assert.match(panel.textContent, /4 个省级地区/);
+  assert.equal(panel.querySelector(".ys-tcp-bins .ys-tcp-g3 strong").textContent, "3");
+  panel.querySelector(".ys-tcp-g3").click();
+  assert.equal(panel.querySelectorAll("tbody tr").length, 1);
+  assert.match(panel.textContent, /湖南.*检测失败.*已跳过.*数据无效/);
+  assert.doesNotMatch(panel.querySelector("tbody").textContent, /0 ms|0%/);
 });
-test("compact cards put CN2 provider evidence alongside real ASN and preserve each direction's origin", async () => {
-  const view = await page({ home: true });
-  const returned = report([routePath([hop(1, "202.97.1.1", "AS4134"), hop(2, "59.43.182.85", null, { organization: "中国电信/CN2" })], {
-    target: "sh-ct-v4.ip.zstaticcdn.com", target_city: "上海", source: "3T 本机 · 104.233.146.20"
-  })]);
-  const forward = report([routePath([hop(1, "202.97.1.2", "AS4134")], { source: "139.196.141.4 · 阿里云上海单测点" })], "yunshao-forward-v1");
-  view.setReport(returned + forward); view.context.window.YunShaoRoutes.refresh(); await view.flush();
-  const card = view.card.querySelector(".ys-route-root");
-  assert.match(card.textContent, /CN2（数据源标注）；已观测 ASN：AS4134 · 163/);
-  assert.match(card.textContent, /139\.196\.141\.4 · 阿里云上海单测点/);
-  assert.match(card.textContent, /VPS 本机 → 国内目标/);
-  assert.match(card.textContent, /上海 · 电信/);
-  assert.doesNotMatch(card.textContent, /AS4809|GIA|GT/);
-  card.querySelector(".ys-route-details-button").click(); await view.flush();
+test("TCP tasks poll and preserve the prior report without starting NodeQuality or other jobs", async () => {
+  const tcp = tcpFixture(), view = await page({ home: true, table: true, nodequalityAvailable: true, tcp });
+  view.nameCell.querySelector(".ys-tcp-entry").click(); await view.flush();
+  const run = view.body.querySelector("dialog .ys-tcp-run"); run.click(); run.click(); await view.flush();
+  const sent = view.calls.filter(c => c.url.endsWith("/run"));
+  assert.equal(sent.length, 1); assert.equal(sent[0].settings.credentials, "same-origin");
+  assert.deepEqual(JSON.parse(sent[0].settings.body), { uuid: "node-1", direction: "tcpquality" });
+  assert.equal(view.body.querySelector("dialog .ys-tcp-run").disabled, true);
+  assert.equal(view.pollDelays.includes(3000), true);
+  assert.match(view.body.querySelector("dialog").textContent, /等待领取.*上次成功结果.*90%/);
+  const job = tcp.tcpquality_jobs["node-1"];
+  Object.assign(job, { status: "running", stage: "collecting", progress: 60 });
+  view.context.window.YunShaoRoutes.refresh(); await view.flush();
+  assert.match(view.body.querySelector("dialog").textContent, /节点采集中 · 60%/);
+  Object.assign(job, { status: "failed", stage: "failed", error: "采集超时" });
+  view.context.window.YunShaoRoutes.refresh(); await view.flush();
+  assert.match(view.body.querySelector("dialog").textContent, /上次任务失败.*采集超时.*上次成功结果.*90%/);
+  assert.equal(view.body.querySelector("dialog .ys-tcp-run").disabled, false);
+});
+test("TCP global actions respect administrator and worker capabilities", async () => {
+  const tcp = tcpFixture(), view = await page({ home: true, tcp });
+  view.body.querySelector(".ys-tcp-run").click(); await view.flush();
+  assert.deepEqual(JSON.parse(view.calls.find(c => c.url.endsWith("/run")).settings.body), { all: true, direction: "tcpquality" });
+  for (const offline of [false, true]) {
+    const data = tcpFixture(); if (offline) data.tcpquality_available = [];
+    const read = await page({ home: true, canRun: offline, tcp: data });
+    read.card.querySelector(".ys-tcp-entry").click(); await read.flush();
+    assert.ok(read.body.querySelectorAll(".ys-tcp-run").every(btn => btn.disabled));
+    assert.equal(read.body.querySelectorAll(".ys-tcp-table tbody tr").length, 4);
+    assert.equal(read.calls.some(c => c.url.endsWith("/run")), false);
+  }
+});
+test("TCP service failure retains data but an access rejection removes it", async () => {
+  const options = { home: true, tcp: tcpFixture() }, view = await page(options);
+  view.card.querySelector(".ys-tcp-entry").click(); await view.flush();
+  options.routeStatus = 503; view.context.window.YunShaoRoutes.refresh(); await view.flush();
+  assert.match(view.body.querySelector("dialog").textContent, /暂不可用.*上次成功结果.*90%/);
+  options.routeStatus = 403; view.context.window.YunShaoRoutes.refresh(); await view.flush();
+  assert.equal(view.body.querySelectorAll(".ys-tcp-table").length, 0);
+  assert.equal(view.body.querySelectorAll(".ys-tcp-bins").length, 0);
+});
+test("TCP export uses the complete report without exposing node identity", async () => {
+  const view = await page({ home: true, tcp: tcpFixture() }), { document } = view.context;
+  const draw = [], create = document.createElement;
+  let png = null, blobCalled = false;
+  document.createElement = function (name) {
+    const node = create(name);
+    if (name === "canvas") {
+      png = node;
+      node.getContext = () => ({ scale() {}, fillRect() {}, fillText(value) { draw.push(value); } });
+      node.toBlob = (callback, type) => { blobCalled = type === "image/png"; callback(null); };
+    }
+    return node;
+  };
+  view.card.querySelector(".ys-tcp-entry").click(); await view.flush();
+  view.body.querySelector("dialog .ys-tcp-g2").click();
+  view.body.querySelector(".ys-tcp-export").click();
+  assert.equal(blobCalled, true); assert.equal(png.width, 2240);
+  assert.ok(["湖南", "天津", "上海", "海南"].every(p => draw.includes(p)));
+  assert.doesNotMatch(draw.join(" "), /测试节点|node-1|must-not-retain/);
+  assert.match(view.body.querySelector(".ys-tcp-export").textContent, /点击重试/);
+});
+function fullJob(extra = {}) {
+  return { id: "full-1", uuid: "node-1", direction: "nodequality", status: "succeeded",
+    created_at: "2026-12-10T01:00:00Z", finished_at: "2026-12-10T01:22:00Z",
+    official_report_url: "https://nodequality.com/r/" + "Y".repeat(32), report_state: "available", ...extra };
+}
+test("legacy public remarks are never parsed or inserted, while user-owned markup survives", async () => {
+  const view = await page({ home: true, tcp: tcpFixture() });
+  const note = view.context.document.createElement("aside");
+  note.textContent = "我的备注 · 仅供演示"; view.card.appendChild(note);
+  view.context.window.YunShaoRoutes.refresh(); await view.flush();
+  view.card.querySelector(".ys-tcp-entry").click(); await view.flush();
+  assert.equal(view.card.querySelector("aside"), note);
+  assert.match(view.card.textContent, /我的备注 · 仅供演示/);
+  assert.doesNotMatch(view.body.textContent, /去程|逐跳|查看线路|线路实测|检测全部线路|must-not-retain|legacy-data|yunshao-route-v1/);
   const dialog = view.body.querySelector("dialog");
-  assert.match(dialog.textContent, /响应跳的网络机构包含 CN2，ASN 未返回/);
-  assert.match(dialog.textContent, /3T 本机 · 104\.233\.146\.20/);
-  assert.match(dialog.querySelector(".ys-route-returnRoute .ys-route-summary").textContent, /CN2（数据源标注）.*AS4134 · 163/);
+  assert.deepEqual(dialog.querySelectorAll("[role='tab']").map(n => n.textContent), ["三网质量", "IP 质量"]);
+  assert.equal(dialog.querySelectorAll(".ys-nodequality-strip").length, 1);
+  assert.match(dialog.textContent, /每天北京时间 08:00.*每天北京时间 09:00、21:00/);
+  assert.equal(view.body.querySelectorAll("img").length, 0);
 });
-test("active route progress and heartbeat are visible while the previous report remains", async () => {
-  const view = await page({ jobs: [{ id: "running-3t", uuid: "node-1", direction: "return", status: "running", stage: "upload_pending", progress: 100,
-    elapsed_seconds: 1840, heartbeat_at: "2026-12-08T07:30:00Z", created_at: "2026-12-08T07:00:00Z" }] });
-  assert.match(view.body.textContent, /回程 · 等待上传结果 · 100% · 已用 30 分 40 秒/);
-  assert.match(view.body.textContent, /最近心跳 2026\/12\/08 15:30:00 北京时间/);
-  assert.match(view.body.querySelector(".ys-route-summary").textContent, /AS4134 · 163/);
-  assert.equal(view.body.querySelector(".ys-route-button").disabled, true);
+test("NodeQuality submits independently once, preserves its last official report and shares global controls", async () => {
+  const options = { home: true, nodequalityAvailable: true, fullReports: [fullJob()], tcp: tcpFixture() };
+  const view = await page(options);
+  view.card.querySelector(".ys-tcp-entry").click(); await view.flush();
+  const dialog = view.body.querySelector("dialog"), run = dialog.querySelector(".ys-nodequality-run");
+  const link = () => dialog.querySelector(".ys-route-report-link");
+  assert.equal(link().href, fullJob().official_report_url);
+  run.click(); run.click(); await view.flush();
+  const calls = view.calls.filter(call => call.url.endsWith("/run"));
+  assert.equal(calls.length, 1); assert.equal(calls[0].settings.credentials, "same-origin");
+  assert.deepEqual(JSON.parse(calls[0].settings.body), { uuid: "node-1", direction: "nodequality" });
+  assert.match(dialog.textContent, /上次成功.*等待领取/);
+  assert.equal(link().href, fullJob().official_report_url);
+  assert.equal(dialog.querySelector(".ys-nodequality-run").disabled, true);
+  assert.equal(dialog.querySelector(".ys-tcp-run").disabled, false);
+  assert.equal(view.body.querySelector(".ys-route-toolbar .ys-nodequality-run").disabled, true);
+  assert.ok(view.pollDelays.includes(3000));
+  dialog.querySelector("[data-ys-tab='quality']").click(); await view.flush();
+  assert.equal(dialog.querySelectorAll(".ys-route-report-link").length, 1);
+  assert.equal(link().href, fullJob().official_report_url);
+  view.complete(); view.context.window.YunShaoRoutes.refresh(); await view.flush();
+  assert.equal(dialog.querySelector(".ys-nodequality-run").disabled, false);
+  assert.match(dialog.textContent, /已完成/);
+  assert.equal(link().href, "https://nodequality.com/r/" + "P".repeat(32));
+});
+test("NodeQuality all-node submissions are isolated from legacy jobs and TCP results", async () => {
+  const view = await page({ home: true, nodequalityAvailable: true, jobs: [{ uuid: "node-1", id: "old", direction: "return", status: "running" }] });
+  const toolbar = view.body.querySelector("[data-ys-route-toolbar]");
+  assert.ok(toolbar && !view.grid.contains(toolbar));
+  toolbar.querySelector(".ys-nodequality-run").click(); await view.flush();
+  const runs = view.calls.filter(c => c.url.endsWith("/run"));
+  assert.equal(runs.length, 1);
+  assert.deepEqual(JSON.parse(runs[0].settings.body), { all: true, direction: "nodequality" });
+  assert.equal(view.body.querySelectorAll("[data-ys-route-toolbar]").length, 1);
+});
+test("NodeQuality uses per-node capability and timestamped reports without falling back to other nodes", async () => {
+  const view = await page({ home: true, nodequalityAvailable: true, nodequalityIDs: ["node-2"], fullReports: [fullJob({ uuid: "node-2" })] });
+  view.card.querySelector(".ys-quality-entry").click(); await view.flush();
+  assert.equal(view.body.querySelector("dialog .ys-nodequality-run").disabled, true);
+  assert.equal(view.body.querySelectorAll(".ys-route-report-link").length, 0);
+  assert.equal(view.body.querySelector(".ys-route-toolbar .ys-nodequality-run").disabled, false);
+});
+test("stale, unavailable and revoked reports do not leak local URLs or survive access revocation", async () => {
+  const options = { home: true, fullReports: [fullJob()], nodequalityAvailable: true };
+  const view = await page(options);
+  view.card.querySelector(".ys-tcp-entry").click(); await view.flush();
+  const dialog = view.body.querySelector("dialog");
+  assert.equal(dialog.querySelectorAll(".ys-route-report-link").length, 1);
+  options.fullReports = [fullJob({ report_state: "revoked" })];
+  view.context.window.YunShaoRoutes.refresh(); await view.flush();
+  assert.match(dialog.textContent, /报告已撤销/);
+  assert.equal(dialog.querySelectorAll(".ys-route-report-link").length, 0);
+  options.fullReports = [fullJob()];
+  view.context.window.YunShaoRoutes.refresh(); await view.flush();
+  assert.equal(dialog.querySelectorAll(".ys-route-report-link").length, 1);
+  options.routeStatus = 403; view.context.window.YunShaoRoutes.refresh(); await view.flush();
+  assert.equal(dialog.querySelectorAll(".ys-route-report-link").length, 0);
+  assert.equal(dialog.querySelector(".ys-nodequality-run").disabled, true);
+});
+test("concurrent NodeQuality job status is node-specific, with the same-second active task taking precedence", async () => {
+  const active = fullJob({ id: "pending", status: "running", stage: "collecting", progress: 75, heartbeat_at: "2026-12-10T01:01:00Z" });
+  const options = { home: true, fullReports: [fullJob()], nodequalityAvailable: true, nodequalityJobs: { "node-1": active } };
+  const view = await page(options);
+  view.card.querySelector(".ys-tcp-entry").click(); await view.flush();
+  const dialog = view.body.querySelector("dialog");
+  assert.match(dialog.textContent, /节点采集中 · 75% · 最近心跳 2026\/12\/10 09:01:00 北京时间/);
+  assert.equal(dialog.querySelector(".ys-nodequality-run").disabled, true);
+  Object.assign(active, { status: "failed", error: "时间已到" });
+  view.context.window.YunShaoRoutes.refresh(); await view.flush();
+  assert.match(dialog.textContent, /本次检测失败 · 时间已到/);
+  assert.equal(dialog.querySelector(".ys-route-report-link").href, fullJob().official_report_url);
+});
+test("NodeQuality manual permission errors preserve only reports the status endpoint still authorizes", async () => {
+  const view = await page({ home: true, nodequalityAvailable: true, fullReports: [fullJob()], reject: true });
+  view.card.querySelector(".ys-tcp-entry").click(); await view.flush();
+  view.body.querySelector("dialog .ys-nodequality-run").click(); await view.flush();
+  assert.equal(view.statusCode, 403);
+  assert.match(view.body.textContent, /请先登录面板管理员账号/);
+  assert.equal(view.body.querySelector("dialog .ys-nodequality-run").disabled, true);
+  assert.equal(view.body.querySelector("dialog .ys-route-report-link").href, fullJob().official_report_url);
 });
 test("completed full reports expose one original official link and no converted-report destination", async () => {
   const future = new Date(Date.now() + 60 * 60 * 1000).toISOString();
@@ -433,57 +511,10 @@ test("expired and revoked reports remain explicit without rendering an unsafe li
   view.card.querySelector(".ys-route-details-button").click(); await view.flush();
   const dialog = view.body.querySelector("dialog");
   assert.equal(dialog.querySelectorAll(".ys-route-report-link").length, 0);
-  assert.match(dialog.textContent, /完整检测报告已过期 · 刷新结果获取新链接/);
+  assert.match(dialog.textContent, /报告已过期/);
   assert.doesNotMatch(dialog.textContent, /去程报告/);
 });
 
-test("the existing manual detection includes the full report only for a capable node", async () => {
-  const view = await page({ nodequalityAvailable: true });
-  view.body.querySelector(".ys-route-button").click(); await view.flush();
-  const runs = view.calls.filter(call => call.url.endsWith("/run"));
-  assert.equal(runs.length, 1);
-  assert.deepEqual(JSON.parse(runs[0].settings.body), { uuid: "node-1", direction: "both", include_nodequality: true });
-});
-test("manual click submits once with the session, disables duplicates and refreshes completion", async () => {
-  const view = await page(), button = view.body.querySelector(".ys-route-button");
-  button.click(); button.click(); await view.flush();
-  const runs = view.calls.filter((call) => call.url.endsWith("/run"));
-  assert.equal(runs.length, 1);
-  assert.equal(runs[0].settings.credentials, "same-origin");
-  assert.deepEqual(JSON.parse(runs[0].settings.body), { uuid: "node-1", direction: "both" });
-  assert.equal(view.body.querySelector(".ys-route-button").disabled, true);
-  assert.match(view.body.textContent, /等待测点领取/);
-  const details = view.body.querySelector("details"); details.open = true;
-  view.complete(); view.context.window.YunShaoRoutes.refresh(); await view.flush();
-  assert.match(view.body.textContent, /检测已完成/);
-  assert.equal(view.body.querySelector(".ys-route-button").disabled, false);
-  assert.equal(view.body.querySelector("details").open, true);
-});
-test("a rejected manual request requires administrator login and keeps prior data", async () => {
-  const view = await page({ reject: true });
-  view.body.querySelector(".ys-route-button").click(); await view.flush();
-  assert.equal(view.statusCode, 403);
-  assert.match(view.body.textContent, /请先登录面板管理员账号/);
-  assert.match(view.body.textContent, /AS2914 · NTT → AS4134 · 163/);
-});
-test("homepage has one management bar outside the cards and submits an all-node task", async () => {
-  const view = await page({ home: true }), toolbar = view.body.querySelector("[data-ys-route-toolbar]");
-  assert.ok(toolbar);
-  assert.notEqual(toolbar.parentElement, view.grid);
-  assert.equal(view.body.querySelectorAll("[data-ys-route-toolbar]").length, 1);
-  assert.equal(view.card.querySelectorAll("[data-ys-route-root]").length, 1);
-  toolbar.querySelector(".ys-route-button").click(); await view.flush();
-  const runs = view.calls.filter((call) => call.url.endsWith("/run"));
-  assert.equal(runs.length, 1);
-  assert.deepEqual(JSON.parse(runs[0].settings.body), { all: true, direction: "both" });
-});
-test("public viewers can read paths while manual actions stay disabled", async () => {
-  const view = await page({ canRun: false });
-  assert.equal(view.body.querySelector(".ys-route-button").disabled, true);
-  assert.match(view.body.textContent, /登录面板管理员账号后可手动检测/);
-  assert.match(view.body.textContent, /AS2914 · NTT → AS4134 · 163/);
-  assert.equal(view.calls.filter((call) => call.url.endsWith("/run")).length, 0);
-});
 test("management bar stays outside the deployed theme's double animation wrappers", async () => {
   const view = await page({ home: true, animation: true });
   const toolbar = view.body.querySelector("[data-ys-route-toolbar]");
@@ -493,18 +524,7 @@ test("management bar stays outside the deployed theme's double animation wrapper
   view.context.window.YunShaoRoutes.render(); await view.flush();
   assert.equal(view.body.querySelectorAll("[data-ys-route-toolbar]").length, 1);
 });
-test("same-second older completed job cannot hide the latest queued task", async () => {
-  const timestamp = new Date().toISOString();
-  const view = await page({ jobs: [
-    { id: "latest", uuid: "node-1", direction: "return", status: "queued", created_at: timestamp },
-    { id: "old", uuid: "node-1", direction: "return", status: "succeeded", created_at: timestamp, finished_at: timestamp }
-  ] });
-  assert.equal(view.body.querySelector(".ys-route-button").disabled, true);
-  assert.match(view.body.textContent, /等待测点领取/);
-  assert.doesNotMatch(view.body.textContent, /检测已完成/);
-});
-
-test("homepage cards contain only a compact summary and a route-details entry", async () => {
+test("homepage cards contain only a compact summary and a network details entry", async () => {
   const view = await page({ home: true });
   const root = view.card.querySelector("[data-ys-route-root]");
   assert.equal(root.dataset.ysRouteMode, "card");
@@ -534,7 +554,7 @@ test("table mode keeps the name cell compact, legal and separate from the toolba
   assert.equal(view.tableWrapper.contains(toolbar), false);
 });
 
-test("table route details open once outside the table without invoking row navigation", async () => {
+test("table network details open once outside the table without invoking row navigation", async () => {
   const view = await page({ home: true, table: true }); let navigations = 0;
   view.row.addEventListener("click", () => { navigations++; });
   const trigger = view.nameCell.querySelector(".ys-route-details-button"); trigger.focus(); trigger.click(); await view.flush();
@@ -544,11 +564,11 @@ test("table route details open once outside the table without invoking row navig
   assert.equal(view.table.contains(dialog), false);
   assert.equal(view.body.querySelectorAll("dialog[data-ys-route-modal]").length, 1);
   assert.equal(dialog.querySelector("[data-ys-route-root]").dataset.ysRouteMode, "modal");
-  assert.match(dialog.querySelector(".ys-route-summary").textContent, /AS2914 · NTT → AS4134 · 163 → AS4847 · 中国电信北京/);
-  assert.equal(dialog.querySelectorAll("tbody")[0].children.length, 3);
+  assert.ok(dialog.querySelector(".ys-tcp"));
+  assert.equal(dialog.querySelectorAll("[role='tab']").length, 2);
   assert.equal(navigations, 0);
   assert.equal(dialog.querySelectorAll("img").length, 0);
-  assert.match(dialog.textContent, /<img src=x onerror=alert\(1\)>/);
+  assert.doesNotMatch(dialog.textContent, /legacy-data|<img src=x onerror=alert\(1\)>/);
 });
 
 test("a table row carrying the node ID never becomes the route component host", async () => {
@@ -571,29 +591,15 @@ test("route dialog closes with its button and Escape and returns focus to its en
   assert.equal(view.context.document.activeElement, trigger);
 });
 
-test("refreshing routes keeps the same open dialog and expanded hop section", async () => {
-  const view = await page({ home: true, table: true });
-  view.nameCell.querySelector(".ys-route-details-button").click(); await view.flush();
-  const dialog = view.body.querySelector("dialog[data-ys-route-modal]"); dialog.querySelector("details").open = true;
-  view.setReport(report([routePath([hop(1, "129.250.1.1", "AS2914"), hop(2, "59.43.1.1", "AS4809")])]));
-  view.context.window.YunShaoRoutes.refresh(); await view.flush();
-  assert.equal(view.body.querySelector("dialog[data-ys-route-modal]"), dialog);
-  assert.ok(dialog.open);
-  assert.match(dialog.querySelector(".ys-route-summary").textContent, /AS2914 · NTT → AS4809 · CN2/);
-  assert.equal(dialog.querySelector("details").open, true);
-  assert.equal(dialog.querySelectorAll("tbody")[0].children.length, 2);
-  assert.equal(view.nameCell.querySelectorAll("[data-ys-route-root]").length, 1);
-});
-
 test("refreshing an open dialog restores focus to its replacement refresh button", async () => {
-  const view = await page({ home: true, table: true });
+  const tcp = tcpFixture(), view = await page({ home: true, table: true, tcp });
   view.nameCell.querySelector(".ys-route-details-button").click(); await view.flush();
   const dialog = view.body.querySelector("dialog[data-ys-route-modal]");
-  const refresh = dialog.querySelector(".ys-route-controls .ys-route-button-secondary");
+  const refresh = dialog.querySelector(".ys-tcp-controls .ys-route-button-secondary");
   assert.equal(refresh.textContent, "刷新结果"); refresh.focus();
-  view.setReport(report([routePath([hop(1, "129.250.1.1", "AS2914"), hop(2, "59.43.1.1", "AS4809")])]));
+  tcp.tcpquality_reports["node-1"].rows[0].rtt_ms = 398;
   refresh.click(); await view.flush();
-  const replacement = dialog.querySelector(".ys-route-controls .ys-route-button-secondary");
+  const replacement = dialog.querySelector(".ys-tcp-controls .ys-route-button-secondary");
   assert.equal(view.body.querySelector("dialog[data-ys-route-modal]"), dialog);
   assert.ok(dialog.open);
   assert.notEqual(replacement, refresh, "a changed report must replace the modal controls");
@@ -631,13 +637,14 @@ test("modal mutations settle without removing the dialog or mounting duplicate r
   assert.equal(view.card.querySelectorAll("[data-ys-route-root]").length, 1);
 });
 
-test("read-only viewers can open route details while modal manual actions stay disabled", async () => {
+test("read-only viewers can open network details while modal manual actions stay disabled", async () => {
   const view = await page({ home: true, table: true, canRun: false });
   const trigger = view.nameCell.querySelector(".ys-route-details-button"); assert.equal(Boolean(trigger.disabled), false);
   trigger.click(); await view.flush();
   const dialog = view.body.querySelector("dialog[data-ys-route-modal]");
   assert.ok(dialog.open);
-  assert.equal(dialog.querySelector(".ys-route-controls .ys-route-button").disabled, true);
+  assert.equal(dialog.querySelector(".ys-nodequality-run").disabled, true);
+  assert.equal(dialog.querySelector(".ys-tcp-run").disabled, true);
   assert.equal(view.calls.filter((call) => call.url.endsWith("/run")).length, 0);
 });
 
@@ -650,7 +657,7 @@ test("navigating to a node closes the homepage dialog and keeps one full detail 
   const roots = view.body.querySelectorAll("[data-ys-route-root]");
   assert.equal(roots.length, 1);
   assert.equal(roots[0].dataset.ysRouteMode, "detail");
-  assert.ok(roots[0].querySelector(".ys-route-directions"));
+  assert.ok(roots[0].querySelector(".ys-tcp-entry"));
   assert.equal(view.body.querySelectorAll("[data-ys-route-toolbar]").length, 0);
 });
 
@@ -681,13 +688,13 @@ test("IP quality tabs support arrow keys, Home, End and Escape focus restoration
   const dialog = view.body.querySelector("dialog[data-ys-route-modal]");
   let selected = dialog.querySelector("[data-ys-tab='quality']");
   selected.dispatchEvent({ type: "keydown", key: "ArrowLeft" }); await view.flush();
-  assert.equal(dialog.querySelector("[data-ys-tab='routes']").getAttribute("aria-selected"), "true");
-  assert.equal(view.context.document.activeElement, dialog.querySelector("[data-ys-tab='routes']"));
-  assert.ok(dialog.querySelector(".ys-route-directions"));
-  dialog.querySelector("[data-ys-tab='routes']").dispatchEvent({ type: "keydown", key: "End" }); await view.flush();
+  assert.equal(dialog.querySelector("[data-ys-tab='tcpquality']").getAttribute("aria-selected"), "true");
+  assert.equal(view.context.document.activeElement, dialog.querySelector("[data-ys-tab='tcpquality']"));
+  assert.ok(dialog.querySelector(".ys-tcp"));
+  dialog.querySelector("[data-ys-tab='tcpquality']").dispatchEvent({ type: "keydown", key: "End" }); await view.flush();
   selected = dialog.querySelector("[data-ys-tab='quality']");
   assert.equal(selected.tabIndex, 0);
-  assert.equal(dialog.querySelector("[data-ys-tab='routes']").tabIndex, -1);
+  assert.equal(dialog.querySelector("[data-ys-tab='tcpquality']").tabIndex, -1);
   assert.equal(view.context.document.activeElement, selected);
   assert.ok(dialog.querySelector(".ys-quality-content"));
   dialog.escape(); await view.flush();
@@ -763,7 +770,7 @@ test("background refresh preserves an unfinished key draft while switching tabs 
   assert.equal(input.value, "unfinished-key");
   assert.equal(view.context.document.activeElement, input);
   assert.equal(view.calls.filter((call) => call.url.endsWith("/config")).length, 0);
-  dialog.querySelector("[data-ys-tab='routes']").click(); await view.flush();
+  dialog.querySelector("[data-ys-tab='tcpquality']").click(); await view.flush();
   dialog.querySelector("[data-ys-tab='quality']").click(); await view.flush();
   assert.notEqual(dialog.querySelector(".ys-quality-key"), input);
   assert.equal(dialog.querySelector(".ys-quality-key").value || "", "");
@@ -823,6 +830,26 @@ test("a node without public addresses has no fabricated source results", async (
   assert.match(dialog.textContent, /未发现可检测的公网 IP/);
   assert.equal(dialog.querySelectorAll(".ys-quality-source").length, 0);
   assert.equal(dialog.querySelectorAll(".ys-quality-score").length, 0);
+});
+
+test("losing IP read access clears cached data and any unfinished administrator form", async () => {
+  for (const code of [401, 403]) {
+    const view = await page({ home: true, quality: qualityNode(), qualityConfigured: true, fullReports: [fullJob()] });
+    view.card.querySelector(".ys-quality-entry").click(); await view.flush();
+    const dialog = view.body.querySelector("dialog"), input = dialog.querySelector(".ys-quality-key");
+    input.value = "draft";
+    assert.ok(dialog.querySelector(".ys-quality-address"));
+    view.setQualityStatus(code); view.context.window.YunShaoRoutes.refresh(); await view.flush();
+    assert.equal(input.value, "");
+    assert.equal(dialog.querySelector(".ys-quality-config-form"), null);
+    assert.equal(dialog.querySelector(".ys-quality-address"), null);
+    assert.equal(dialog.querySelector(".ys-quality-run").disabled, true);
+    assert.match(dialog.textContent, /登录状态和访问权限/);
+    assert.equal(dialog.querySelector(".ys-route-report-link").href, fullJob().official_report_url);
+    view.setQualityStatus(200); view.context.window.YunShaoRoutes.refresh(); await view.flush();
+    assert.ok(dialog.querySelector(".ys-quality-address"));
+    assert.ok(!dialog.querySelector(".ys-quality-key").value);
+  }
 });
 
 test("service failures retain displayed successful data while marking the service unavailable", async () => {
