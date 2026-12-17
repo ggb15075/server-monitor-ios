@@ -66,7 +66,7 @@ struct DashboardCity: Hashable {
 
     private static let chinese = Locale(identifier: "zh_CN")
     private static let countries: [String: String] = {
-        var result = ["usa": "US", "uk": "GB", "香港": "HK", "澳门": "MO", "台湾": "TW"]
+        var result = ["usa": "US", "uk": "GB", "中国": "CN", "中国大陆": "CN", "香港": "HK", "澳门": "MO", "台湾": "TW"]
         let english = Locale(identifier: "en_US")
         for region in Locale.Region.isoRegions {
             let id = region.identifier
@@ -86,9 +86,14 @@ struct DashboardCity: Hashable {
         return String(String.UnicodeScalarView(flags.compactMap { UnicodeScalar($0.value - 127397) }))
     }
 
+    private static func countryLabel(_ id: String) -> String {
+        // Foundation's CN display name varies between OS versions and regions.
+        id == "CN" ? "中国" : (chinese.localizedString(forRegionCode: id) ?? id)
+    }
+
     private static func named(_ name: String, in code: String?, countryName: String? = nil) -> DashboardCity {
         if let match = aliases[name.lowercased()], code == nil || code == match.countryCode { return match }
-        let country = code.flatMap { chinese.localizedString(forRegionCode: $0) } ?? countryName ?? ""
+        let country = code.map(countryLabel) ?? countryName ?? ""
         return DashboardCity(countryCode: code ?? "", country: country, city: name)
     }
 
@@ -96,7 +101,9 @@ struct DashboardCity: Hashable {
     fileprivate static let aliases: [String: DashboardCity] = {
         let entries: [(String, String, [String])] = [
             ("US", "洛杉矶", ["洛杉", "洛杉磯", "los angeles", "losangeles", "la", "lax"]),
-            ("US", "圣何塞", ["圣何西", "圣荷西", "san jose", "san josé", "sanjose", "sjc"]),
+            ("US", "圣何塞", ["圣何西", "圣荷西", "聖荷西", "聖何塞", "san jose", "san josé", "sanjose", "sjc"]),
+            ("US", "伯灵顿", ["伯靈頓", "burlington"]),
+            ("CA", "万锦", ["萬錦", "markham"]),
             ("US", "西雅图", ["seattle", "sea"]), ("US", "旧金山", ["三藩市", "san francisco", "sfo"]),
             ("US", "纽约", ["new york", "nyc"]), ("US", "芝加哥", ["chicago", "ord"]),
             ("US", "达拉斯", ["dallas", "dfw"]), ("CA", "多伦多", ["toronto", "yyz"]),
@@ -111,7 +118,7 @@ struct DashboardCity: Hashable {
         ]
         var map = [String: DashboardCity]()
         for (id, name, names) in entries {
-            let country = chinese.localizedString(forRegionCode: id) ?? id
+            let country = countryLabel(id)
             let value = DashboardCity(countryCode: id, country: country, city: name)
             for key in names + [name] { map[key] = value }
         }

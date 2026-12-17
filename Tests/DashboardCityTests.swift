@@ -65,6 +65,18 @@ final class DashboardCityTests: XCTestCase {
         XCTAssertEqual(DashboardCity.resolve(node: node, quality: other).city, "圣何塞")
     }
 
+    func testTraditionalAndEnglishNamesInGeoShareTheSimplifiedCity() throws {
+        var geo = try qualitySample()
+        geo.addresses[1].sources["geo"]?.data?.city = "聖荷西"
+        let hosts = [ServerNode(id: "a", name: "edge-01"), nodes[1], nodes[4]]
+        let groups = DashboardCityGroup.make(nodes: hosts, quality: ["a": geo], search: "圣何塞", onlineOnly: false)
+        XCTAssertEqual(groups.map { $0.city.title }, ["美国 · 圣何塞"])
+        XCTAssertEqual(groups.first?.nodes.count, 3)
+        geo.addresses[1].sources["geo"]?.data?.city = "萬錦"
+        geo.addresses[1].sources["geo"]?.data?.countryCode = "CA"
+        XCTAssertEqual(DashboardCity.resolve(node: hosts[0], quality: geo).title, "加拿大 · 万锦")
+    }
+
     func testGeoOnlyCityIsGroupedAndSearchable() throws {
         let node = ServerNode(id: "a", name: "edge-01")
         let quality = try qualitySample()
