@@ -163,6 +163,7 @@ struct PairStat: View {
 
 struct PingStrip: View {
     let ping: PingSeries
+    var compactName: String? = nil
 
     private var color: Color {
         guard let latency = ping.latestMilliseconds else { return .secondary }
@@ -172,24 +173,24 @@ struct PingStrip: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 4) {
-                Text(ping.name).fontWeight(.medium).lineLimit(1)
+                Text(compactName ?? ping.name).fontWeight(.medium).lineLimit(1)
                 Spacer(minLength: 4)
                 Text(ping.latestMilliseconds.map { $0 < 0 ? "超时" : "\(MonitorFormat.decimal($0, digits: 0)) ms" } ?? "无数据")
                     .foregroundColor(color).fontWeight(.semibold)
-                Text("·").foregroundColor(Color(uiColor: .tertiaryLabel))
+                if compactName == nil { Text("·").foregroundColor(Color(uiColor: .tertiaryLabel)) }
                 Text("\(ping.kind.lowercased() == "icmp" ? "丢包" : "失败") \(MonitorFormat.percent(ping.lossPercent))")
                     .foregroundColor((ping.lossPercent ?? 0) > 5 ? .orange : MonitorStyle.mint)
             }
-            .font(.system(size: 10))
+            .font(.system(size: 10)).lineLimit(1).minimumScaleFactor(0.78)
             if ping.samples.isEmpty {
                 Text("暂无探测历史").font(.system(size: 9)).foregroundColor(.secondary)
             } else {
-                HStack(spacing: 2) {
+                HStack(spacing: compactName == nil ? 2 : 1) {
                     ForEach(Array(ping.samples.suffix(36))) { sample in
                         RoundedRectangle(cornerRadius: 1.5).fill(sampleColor(sample.value))
                     }
                 }
-                .frame(height: 6)
+                .frame(height: compactName == nil ? 6 : 4)
                 .accessibilityLabel("\(ping.name)，最近 \(min(ping.samples.count, 36)) 次真实探测记录，左旧右新")
             }
         }
@@ -327,62 +328,51 @@ struct FujianProbePanel: View {
     let stale: Bool
     var compact = false
 
-    private var probes: FujianProbes { FujianProbes(node: node, report: report) }
-
     var body: some View {
-        VStack(alignment: .leading, spacing: compact ? 7 : 9) {
-            HStack(spacing: 5) {
-                Image(systemName: "antenna.radiowaves.left.and.right")
-                    .foregroundColor(MonitorStyle.mint)
-                Text("福建探测")
-                    .font(.system(size: compact ? 11 : 13, weight: .semibold))
-                Spacer(minLength: 0)
-                if probes.tasks.isEmpty {
-                    Text("未配置").foregroundColor(.secondary)
-                } else {
-                    Text("ICMP · 60 秒").foregroundColor(.secondary)
-                }
+        let probes = FujianProbes(node: node, report: report)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 4) {
+                Image(systemName: "waveform.path.ecg").foregroundColor(MonitorStyle.mint)
+                Text("福建探测").fontWeight(.semibold)
+                Spacer(minLength: 1)
+                Text(probes.report != nil ? "大包报告" : probes.tasks.isEmpty ? "暂无数据" : "最近记录")
+                    .foregroundColor(.secondary)
             }
-            if probes.tasks.isEmpty {
-                if let scheduled = probes.report {
-                    HStack(spacing: 6) {
-                        Text("最近报告")
-                        ForEach(FujianTarget.all, id: \.name) { target in
-                            let point = scheduled.byProvince("福建").first { $0.carrier == target.carrier }
-                            Text("\(target.carrier) \(point?.rttLabel ?? "—")")
-                        }
+            .font(.system(size: compact ? 11 : 13))
+            .lineLimit(1).minimumScaleFactor(0.85)
+
+            if let snapshot = probes.report {
+                let old = stale || snapshot.isStale()
+                ForEach(snapshot.byProvince("福建")) { point in
+                    HStack {
+                        Text(point.carrier)
+                        Spacer()
+                        Text(point.rttLabel)
+                        Text(point.lossLabel).foregroundColor(point.band.color)
                     }
-                    .font(.system(size: 9)).foregroundColor(.secondary)
-                    Text("福建三网报告 · \(TCPQualityReport.dateLabel(scheduled.checkedAt))")
-                        .font(.system(size: 9)).foregroundColor(.secondary)
-                } else {
-                    Text("请在连接设置中启用福建三网探测。")
-                        .font(.system(size: 10)).foregroundColor(.secondary)
                 }
+                Text((old ? "旧值 · " : "") + TCPQualityReport.dateLabel(snapshot.checkedAt) + " 北京")
+                    .foregroundColor(old ? MonitorStyle.orange : .secondary)
+                Text(probes.tasks.isEmpty ? "实时探测可在连接设置中启用" : "等待实时探测上报")
+                    .foregroundColor(.secondary)
+            } else if probes.tasks.isEmpty {
+                Text("请在连接设置中启用福建三网探测。").foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             } else {
-                ForEach(probes.tasks) { ping in
-                    PingStrip(ping: ping)
-                }
-                if probes.tasks.allSatisfy({ $0.samples.isEmpty }), let scheduled = probes.report {
-                    HStack(spacing: 6) {
-                        Text("最近报告")
-                        ForEach(FujianTarget.all, id: \.name) { target in
-                            let point = scheduled.byProvince("福建").first { $0.carrier == target.carrier }
-                            Text("\(target.carrier) \(point?.rttLabel ?? "—")")
+                ForEach(FujianTarget.all, id: \.name) { target in
+                    if let task = probes.task(for: target) {
+                        if compact {
+                            PingStrip(ping: task, compactName: target.carrier)
+                        } else {
+                            PingStrip(ping: task)
                         }
+                    } else {
+                        Text(target.carrier + " · 未配置或任务重名").foregroundColor(.secondary)
                     }
-                    .font(.system(size: 9)).foregroundColor(.secondary)
-                    Text("福建三网报告 · \(TCPQualityReport.dateLabel(scheduled.checkedAt))")
-                        .font(.system(size: 9)).foregroundColor(.secondary)
                 }
-            }
-            if stale && !probes.tasks.isEmpty {
-                Text("网络历史读取失败，保留最近成功结果。")
-                    .font(.system(size: 9)).foregroundColor(.orange)
             }
         }
-        .font(.system(size: 10))
+        .font(.system(size: compact ? 10 : 12)).monospacedDigit()
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("福建探测")
     }
 }

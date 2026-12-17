@@ -11,10 +11,10 @@ struct DashboardView: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
+                VStack(alignment: .leading, spacing: 12) {
                     header
                     if store.isDemo {
-                        MessageBanner(text: "演示模式 · 以下为示例数据，尚未连接你的 NAS。", symbol: "sparkles", color: MonitorStyle.violet)
+                        MessageBanner(text: "演示模式 · 以下为示例数据", symbol: "sparkles", color: MonitorStyle.violet)
                     }
                     if let error = store.errorMessage {
                         MessageBanner(text: "更新失败：\(error)\(store.nodes.isEmpty ? "" : "。下方保留上次成功获取的数据。")", color: .red)
@@ -88,18 +88,16 @@ struct DashboardView: View {
     }
 
     private var header: some View {
-        VStack(alignment: .leading, spacing: 13) {
-            HStack(alignment: .center) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(store.isDemo ? "服务器监控 · 演示" : store.config.name)
-                        .font(.system(size: 13, weight: .semibold)).foregroundColor(.secondary)
-                    Text("按城市分组 · 福建三网探测")
-                        .font(.system(size: 13)).foregroundColor(.secondary)
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 6) {
+                Image(systemName: "waveform.path.ecg").foregroundColor(MonitorStyle.mint)
+                Text(store.isDemo ? "服务器监控" : store.config.name)
+                    .fontWeight(.semibold).lineLimit(1)
+                Spacer(minLength: 3)
+                if !store.nodes.isEmpty {
+                    Text("按城市分组").foregroundColor(.secondary)
                 }
-                Spacer()
-                Image(systemName: "waveform.path.ecg")
-                    .font(.system(size: 28, weight: .light)).foregroundColor(MonitorStyle.mint)
-            }
+            }.font(.system(size: 13))
             if !store.nodes.isEmpty {
                 HStack(spacing: 0) {
                     summary("服务器", value: store.nodes.count, color: .primary)
@@ -108,7 +106,7 @@ struct DashboardView: View {
                     Spacer()
                     summary("离线", value: store.nodes.filter { !$0.isOnline }.count, color: .secondary)
                 }
-                .padding(16)
+                .padding(.horizontal, 16).padding(.vertical, 10)
                 .background(MonitorStyle.card, in: RoundedRectangle(cornerRadius: 15))
             }
         }
@@ -221,8 +219,8 @@ struct CityDashboardGrid: View {
                     HStack(spacing: 6) {
                         Text(MonitorFormat.flag(group.city.countryCode))
                         Text(group.city.title)
-                            .font(.system(size: 13, weight: .bold))
-                            .lineLimit(1)
+                            .font(.system(size: 14, weight: .bold))
+                            .lineLimit(2).minimumScaleFactor(0.85)
                         Spacer(minLength: 0)
                         Text("\(group.nodes.count)")
                             .font(.system(size: 10, weight: .semibold, design: .rounded))
@@ -236,7 +234,7 @@ struct CityDashboardGrid: View {
                             NavigationLink {
                                 NodeDetailView(nodeID: node.id)
                             } label: {
-                                ServerCard(node: node, tcpReport: store.tcpReports[node.id],
+                                CityNodeCard(node: node, tcpReport: store.tcpReports[node.id],
                                            tcpSummaryStale: store.tcpSummaryStale)
                             }
                             .accessibilityIdentifier("node-" + node.id)
@@ -256,16 +254,93 @@ struct CityDashboardGrid: View {
                                     .navigationTitle(node.name)
                                     .navigationBarTitleDisplayMode(.inline)
                                 } label: {
-                                    TCPQualitySummary(report: report, demo: store.isDemo,
-                                                      stale: store.tcpSummaryStale)
+                                    HStack(spacing: 4) {
+                                        Text("全国三网").fontWeight(.medium)
+                                        Spacer(minLength: 1)
+                                        let clear = report.rows.filter { $0.band == .clear }.count
+                                        Text("\(clear)/\(report.rows.count) 零丢包")
+                                        Image(systemName: "chevron.right").font(.system(size: 9))
+                                    }
+                                    .font(.system(size: 10)).lineLimit(1).minimumScaleFactor(0.8)
+                                    .foregroundColor(store.tcpSummaryStale || (!store.isDemo && report.isStale())
+                                                     ? MonitorStyle.orange : MonitorStyle.mint)
+                                    .frame(minHeight: 38).padding(.horizontal, 10)
+                                    .background(MonitorStyle.mint.opacity(0.07))
+                                    .contentShape(Rectangle())
                                 }
                                 .accessibilityIdentifier("tcp-summary-" + node.id)
                             }
                         }
+                        .buttonStyle(.plain)
+                        .background(MonitorStyle.card)
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .topLeading)
             }
         }
+    }
+}
+
+private struct CityNodeCard: View {
+    let node: ServerNode
+    let tcpReport: TCPQualityReport?
+    let tcpSummaryStale: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 5) {
+                Circle().fill(node.isOnline ? MonitorStyle.mint : .gray).frame(width: 7, height: 7)
+                    .accessibilityLabel(node.isOnline ? "在线" : "离线")
+                Text(node.name).font(.system(size: 13, weight: .semibold))
+                    .lineLimit(2).truncationMode(.middle)
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.right").font(.system(size: 9)).foregroundColor(.secondary)
+            }
+            HStack(spacing: 4) {
+                Text(node.isOnline ? "在线" : "离线").foregroundColor(node.isOnline ? MonitorStyle.mint : .secondary)
+                if !node.os.isEmpty { Text(node.os) }
+                Spacer(minLength: 0)
+                if node.ipv4 != nil { Text("v4") }
+                if node.ipv6 != nil { Text("v6") }
+            }.font(.system(size: 10)).foregroundColor(.secondary).lineLimit(1)
+            HStack(spacing: 8) {
+                metric("CPU", node.cpuPercent, MonitorStyle.blue)
+                metric("内存", node.memoryPercent, MonitorStyle.violet)
+                metric("磁盘", node.diskPercent, MonitorStyle.orange)
+            }
+            HStack(spacing: 5) {
+                rate("arrow.up", node.uploadBytesPerSecond, MonitorStyle.mint)
+                rate("arrow.down", node.downloadBytesPerSecond, MonitorStyle.blue)
+            }
+            if node.routeReport != nil || tcpReport != nil {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 4) {
+                        DashboardRouteBadges(report: node.routeReport, tcp: tcpReport, refreshFailed: tcpSummaryStale)
+                    }
+                }
+            }
+            Divider()
+            FujianProbePanel(node: node, report: tcpReport, stale: tcpSummaryStale, compact: true)
+        }
+        .padding(10).frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
+    }
+
+    private func metric(_ title: String, _ value: Double?, _ color: Color) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).font(.system(size: 10)).foregroundColor(.secondary)
+            Text(MonitorFormat.percent(value)).font(.system(size: 12, weight: .semibold, design: .rounded))
+                .lineLimit(1).minimumScaleFactor(0.8)
+            SegmentedBar(percent: value, color: color, count: 6)
+        }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func rate(_ icon: String, _ value: Double?, _ color: Color) -> some View {
+        HStack(spacing: 2) {
+            Image(systemName: icon).foregroundColor(color)
+            Text(MonitorFormat.speed(value)).lineLimit(1).minimumScaleFactor(0.72)
+        }.font(.system(size: 10, weight: .medium)).frame(maxWidth: .infinity, alignment: .leading)
     }
 }
