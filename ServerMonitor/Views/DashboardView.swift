@@ -329,15 +329,29 @@ private struct CityNodeCard: View {
                 rate("arrow.up", node.uploadBytesPerSecond, MonitorStyle.mint)
                 rate("arrow.down", node.downloadBytesPerSecond, MonitorStyle.blue)
             }
-            if node.routeReport != nil || tcpReport != nil {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 4) {
-                        DashboardRouteBadges(report: node.routeReport, tcp: tcpReport, refreshFailed: tcpSummaryStale)
+            if let quota = TrafficQuota(node: node) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("流量配额").font(.system(size: 10)).foregroundColor(.secondary)
+                    Text("\(MonitorFormat.bytes(quota.used)) / \(MonitorFormat.bytes(quota.limit))")
+                        .font(.system(size: 11, weight: .semibold, design: .rounded))
+                        .lineLimit(1).minimumScaleFactor(0.75)
+                    if let fraction = quota.fractionUsed {
+                        ProgressView(value: fraction)
+                            .progressViewStyle(.linear)
+                            .tint(fraction >= 1 ? MonitorStyle.orange : MonitorStyle.mint)
+                            .accessibilityHidden(true)
                     }
+                }.frame(maxWidth: .infinity, alignment: .leading)
+            }
+            if node.routeReport != nil || tcpReport != nil {
+                HStack(spacing: 4) {
+                    DashboardRouteBadges(report: node.routeReport, tcp: tcpReport,
+                                         refreshFailed: tcpSummaryStale, compact: true)
                 }
             }
             Divider()
             FujianProbePanel(node: node, report: tcpReport, stale: tcpSummaryStale, compact: true)
+                .equatable()
         }
         .padding(10).frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())

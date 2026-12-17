@@ -80,12 +80,14 @@ enum MonitorFormat {
 struct Pill: View {
     let title: String
     var color: Color = .secondary
+    var compact = false
 
     var body: some View {
         Text(title)
             .font(.system(size: 10, weight: .semibold))
             .lineLimit(1)
-            .padding(.horizontal, 7)
+            .minimumScaleFactor(compact ? 0.8 : 1)
+            .padding(.horizontal, compact ? 4 : 7)
             .padding(.vertical, 4)
             .foregroundColor(color)
             .background(color.opacity(0.10), in: RoundedRectangle(cornerRadius: 6))
@@ -185,15 +187,25 @@ struct PingStrip: View {
             if ping.samples.isEmpty {
                 Text("暂无探测历史").font(.system(size: 9)).foregroundColor(.secondary)
             } else {
-                HStack(spacing: compactName == nil ? 2 : 1) {
-                    ForEach(Array(ping.samples.suffix(36))) { sample in
-                        RoundedRectangle(cornerRadius: 1.5).fill(sampleColor(sample.value))
-                    }
-                }
-                .frame(height: compactName == nil ? 6 : 4)
-                .accessibilityLabel("\(ping.name)，最近 \(min(ping.samples.count, 36)) 次真实探测记录，左旧右新")
+                history(ping.samples.suffix(36))
             }
         }
+    }
+
+    private func history(_ samples: ArraySlice<PingSample>) -> some View {
+        Canvas { context, size in
+            guard !samples.isEmpty, size.width > 0 else { return }
+            let count = CGFloat(samples.count)
+            let gap = min(compactName == nil ? 2 : 1, size.width / (2 * count))
+            let width = (size.width - (count - 1) * gap) / count
+            for (index, sample) in samples.enumerated() {
+                let rect = CGRect(x: CGFloat(index) * (width + gap), y: 0, width: width, height: size.height)
+                context.fill(Path(roundedRect: rect, cornerRadius: 1.5), with: .color(sampleColor(sample.value)))
+            }
+        }
+        .frame(height: compactName == nil ? 6 : 4)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(ping.name)，最近 \(samples.count) 次真实探测记录，左旧右新")
     }
 
     private func sampleColor(_ value: Double) -> Color {
@@ -226,19 +238,20 @@ struct DashboardRouteBadges: View {
     let report: RouteReport?
     let tcp: TCPQualityReport?
     let refreshFailed: Bool
+    var compact = false
 
     var body: some View {
         let badges = DashboardRouteSummary(report: report, tcp: tcp, refreshFailed: refreshFailed)
         if let inbound = badges.returnTitle {
-            Pill(title: inbound, color: badges.returnWarning ? MonitorStyle.orange : MonitorStyle.mint)
+            Pill(title: inbound, color: badges.returnWarning ? MonitorStyle.orange : MonitorStyle.mint, compact: compact)
                 .accessibilityIdentifier("dashboard-return-route")
         }
         if let outbound = badges.forwardTitle {
-            Pill(title: outbound, color: badges.forwardStale ? MonitorStyle.orange : MonitorStyle.blue)
+            Pill(title: outbound, color: badges.forwardStale ? MonitorStyle.orange : MonitorStyle.blue, compact: compact)
                 .accessibilityIdentifier("dashboard-forward-route")
         }
         if badges.returnTitle == nil && badges.forwardTitle == nil {
-            Pill(title: "线路未检测")
+            Pill(title: "线路未检测", compact: compact)
         }
     }
 }
@@ -322,14 +335,24 @@ struct ServerCard: View {
     }
 }
 
-struct FujianProbePanel: View {
-    let node: ServerNode
-    let report: TCPQualityReport?
-    let stale: Bool
-    var compact = false
+struct FujianProbePanel: View, Equatable {
+    private let probes: FujianProbes
+    private let reportIsStale: Bool
+    private let compact: Bool
+
+    init(node: ServerNode, report: TCPQualityReport?, stale: Bool, compact: Bool = false) {
+        let probes = FujianProbes(node: node, report: report)
+        self.probes = probes
+        self.reportIsStale = stale || (probes.report?.isStale() ?? false)
+        self.compact = compact
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.compact == rhs.compact && lhs.reportIsStale == rhs.reportIsStale &&
+            lhs.probes.tasks == rhs.probes.tasks && lhs.probes.report == rhs.probes.report
+    }
 
     var body: some View {
-        let probes = FujianProbes(node: node, report: report)
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 4) {
                 Image(systemName: "waveform.path.ecg").foregroundColor(MonitorStyle.mint)
@@ -342,7 +365,6 @@ struct FujianProbePanel: View {
             .lineLimit(1).minimumScaleFactor(0.85)
 
             if let snapshot = probes.report {
-                let old = stale || snapshot.isStale()
                 ForEach(snapshot.byProvince("福建")) { point in
                     HStack {
                         Text(point.carrier)
@@ -351,8 +373,8 @@ struct FujianProbePanel: View {
                         Text(point.lossLabel).foregroundColor(point.band.color)
                     }
                 }
-                Text((old ? "旧值 · " : "") + TCPQualityReport.dateLabel(snapshot.checkedAt) + " 北京")
-                    .foregroundColor(old ? MonitorStyle.orange : .secondary)
+                Text((reportIsStale ? "旧值 · " : "") + TCPQualityReport.dateLabel(snapshot.checkedAt) + " 北京")
+                    .foregroundColor(reportIsStale ? MonitorStyle.orange : .secondary)
                 Text(probes.tasks.isEmpty ? "实时探测可在连接设置中启用" : "等待实时探测上报")
                     .foregroundColor(.secondary)
             } else if probes.tasks.isEmpty {

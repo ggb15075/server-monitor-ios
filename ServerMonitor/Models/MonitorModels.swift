@@ -59,6 +59,19 @@ struct ServerNode: Identifiable, Equatable {
     var routeReport: RouteReport?
 }
 
+struct TrafficQuota: Equatable {
+    let used: Double?
+    let limit: Double
+
+    init?(node: ServerNode) {
+        guard let limit = MetricMath.nonnegative(node.trafficLimitBytes), limit > 0 else { return nil }
+        self.limit = limit
+        self.used = MetricMath.nonnegative(node.trafficUsedBytes)
+    }
+
+    var fractionUsed: Double? { used.map { min($0, limit) / limit } }
+}
+
 struct PingSeries: Identifiable, Equatable {
     var id: String
     var name: String

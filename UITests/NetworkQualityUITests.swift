@@ -24,7 +24,14 @@ final class NetworkQualityUITests: XCTestCase {
         let screen = app.frame
         XCTAssertGreaterThan(losAngeles.frame.width, screen.width * 0.75)
         XCTAssertLessThanOrEqual(losAngeles.frame.maxY, first.frame.minY)
-        assertPair(first.frame, element("node-demo-los-angeles-2").frame, in: screen)
+        let second = element("node-demo-los-angeles-2")
+        assertPair(first.frame, second.frame, in: screen)
+        XCTAssertTrue(second.isHittable)
+        let quotaDescription = first.label
+        XCTAssertTrue(quotaDescription.contains("流量配额"), quotaDescription)
+        XCTAssertTrue(quotaDescription.contains("2.60 GB / 373 GB"), quotaDescription)
+        XCTAssertFalse(second.label.contains("流量配额"))
+        try capture("CityTrafficQuota.png")
 
         let sanJose = element("city-美国 · 圣何塞")
         scrollToHeader(sanJose, in: app)
@@ -53,6 +60,74 @@ final class NetworkQualityUITests: XCTestCase {
         XCTAssertGreaterThan(next.width, screen.width * 0.75)
     }
 
+    func testLiveDashboardKeepsFourSanJoseCardsResponsiveDuringRefreshes() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["--demo-live"]
+        app.launch()
+        let elements = app.descendants(matching: .any)
+        func element(_ id: String) -> XCUIElement { elements.matching(identifier: id).firstMatch }
+        XCTAssertTrue(element("city-美国 · 洛杉矶").waitForExistence(timeout: 10))
+
+        let sanJose = element("city-美国 · 圣何塞")
+        let shanghai = element("city-中国 · 上海")
+        let shanghaiCard = element("node-demo-shanghai")
+        let sanJoseCardIDs = ["node-demo-san-jose", "node-demo-san-jose-2", "node-demo-san-jose-3",
+                              "node-demo-san-jose-4"]
+        let first = element(sanJoseCardIDs[0])
+        let screen = app.frame
+        func assertSanJoseCardsAreVisible() {
+            for id in sanJoseCardIDs {
+                let card = element(id)
+                XCTAssertTrue(card.isHittable, id)
+                XCTAssertTrue(screen.contains(card.frame), id)
+            }
+        }
+        func scrollToShanghai() {
+            let initialY = sanJose.frame.minY
+            scrollToHeader(shanghai, in: app)
+            XCTAssertTrue(shanghaiCard.isHittable)
+            if sanJose.exists {
+                XCTAssertLessThan(sanJose.frame.minY, initialY - 50, "Scrolling did not move the San Jose section")
+            }
+        }
+
+        scrollToHeader(sanJose, in: app)
+        assertSanJoseCardsAreVisible()
+        assertCardMetricsChange(first)
+        try capture("CityFourServersLive.png")
+
+        for _ in 0..<2 {
+            scrollToShanghai()
+            let initialY = shanghai.frame.minY
+            scrollToHeader(sanJose, in: app, missingHeaderDelta: -0.4)
+            assertSanJoseCardsAreVisible()
+            if shanghai.exists {
+                XCTAssertGreaterThan(shanghai.frame.minY, initialY + 50, "Scrolling did not return to San Jose")
+            }
+        }
+
+        first.tap()
+        let detail = app.navigationBars["SJC · Edge 01"]
+        XCTAssertTrue(detail.waitForExistence(timeout: 8))
+        let back = detail.buttons.firstMatch
+        XCTAssertTrue(back.isHittable)
+        back.tap()
+        XCTAssertTrue(app.navigationBars["云哨"].waitForExistence(timeout: 8))
+        scrollToHeader(sanJose, in: app)
+        assertSanJoseCardsAreVisible()
+        assertCardMetricsChange(first)
+        scrollToShanghai()
+    }
+
+    private func assertCardMetricsChange(_ card: XCUIElement) {
+        let initialLabel = card.label
+        let update = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            card.exists && card.isHittable && card.label != initialLabel
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [update], timeout: 8), .completed,
+                       "Visible live demo card did not receive a metric update")
+    }
+
     private func assertPair(_ left: CGRect, _ right: CGRect, in screen: CGRect) {
         XCTAssertEqual(left.minY, right.minY, accuracy: 3)
         XCTAssertGreaterThan(left.width, screen.width * 0.35)
@@ -61,12 +136,12 @@ final class NetworkQualityUITests: XCTestCase {
         XCTAssertGreaterThanOrEqual(right.minX, screen.midX)
     }
 
-    private func scrollToHeader(_ header: XCUIElement, in app: XCUIApplication) {
+    private func scrollToHeader(_ header: XCUIElement, in app: XCUIApplication, missingHeaderDelta: CGFloat = 0.4) {
         // A long flick may skip a lazy section. Drag from the gutter and hold
         // before releasing, then correct for the collapsing navigation title.
         let height = app.frame.height
         for _ in 0..<6 {
-            let delta = header.exists ? header.frame.minY / height - 0.16 : 0.4
+            let delta = header.exists ? header.frame.minY / height - 0.16 : missingHeaderDelta
             if abs(delta) < 0.035 { break }
             let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: delta > 0 ? 0.82 : 0.26))
             let end = start.withOffset(CGVector(dx: 0, dy: -min(0.52, max(-0.45, delta)) * height))

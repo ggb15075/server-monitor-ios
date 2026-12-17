@@ -22,6 +22,10 @@ final class MonitorStore: ObservableObject {
     private var refreshTask: Task<MonitorSnapshot, Error>?
     private var generation = UUID()
     private var active = false
+#if DEBUG
+    var liveDemoEnabled = false
+    private var demoTick = 0
+#endif
 
     init(defaults: UserDefaults = .standard, demo: Bool = false) {
         self.defaults = defaults
@@ -98,6 +102,12 @@ final class MonitorStore: ObservableObject {
     }
 
     func refresh() async {
+#if DEBUG
+        if isDemo && liveDemoEnabled {
+            advanceLiveDemo()
+            return
+        }
+#endif
         guard !isDemo, let client = client, refreshTask == nil else { return }
         let requestGeneration = generation
         let task = Task { try await client.snapshot() }
@@ -112,16 +122,19 @@ final class MonitorStore: ObservableObject {
         do {
             let result = try await withTaskCancellationHandler(operation: { try await task.value }, onCancel: { task.cancel() })
             guard generation == requestGeneration, !Task.isCancelled else { return }
-            nodes = result.nodes
-            warningMessage = result.pingWarning
-            errorMessage = nil
+            if nodes != result.nodes { nodes = result.nodes }
+            if warningMessage != result.pingWarning { warningMessage = result.pingWarning }
+            if errorMessage != nil { errorMessage = nil }
             lastUpdated = Date()
         } catch {
             guard generation == requestGeneration, !Task.isCancelled else { return }
             if error is CancellationError || (error as? URLError)?.code == .cancelled { return }
-            errorMessage = Self.friendlyError(error)
+            let message = Self.friendlyError(error)
+            if errorMessage != message { errorMessage = message }
             // Retained data is explicitly stale: never continue showing an unverified online badge.
-            nodes = nodes.map { var node = $0; node.isOnline = false; return node }
+            if nodes.contains(where: \.isOnline) {
+                nodes = nodes.map { var node = $0; node.isOnline = false; return node }
+            }
         }
     }
 
@@ -148,7 +161,7 @@ final class MonitorStore: ObservableObject {
         do {
             let response = try await client.ipQuality()
             guard generation == requestGeneration, !Task.isCancelled else { return }
-            cityQuality = response.nodes
+            if cityQuality != response.nodes { cityQuality = response.nodes }
             citiesUpdatedAt = Date()
         } catch {
             guard generation == requestGeneration, !Task.isCancelled else { return }
@@ -157,7 +170,7 @@ final class MonitorStore: ObservableObject {
     }
 
     private func clearCities() {
-        cityQuality = [:]
+        if !cityQuality.isEmpty { cityQuality = [:] }
         citiesUpdatedAt = nil
     }
 
@@ -168,12 +181,13 @@ final class MonitorStore: ObservableObject {
         do {
             let status = try await client.routeStatus()
             guard generation == requestGeneration, !Task.isCancelled else { return }
-            tcpReports = status.tcpqualityReports ?? [:]
-            tcpSummaryStale = false
+            let reports = status.tcpqualityReports ?? [:]
+            if tcpReports != reports { tcpReports = reports }
+            if tcpSummaryStale { tcpSummaryStale = false }
         } catch {
             guard generation == requestGeneration, !Task.isCancelled else { return }
-            if case MonitorError.unauthorized = error { tcpReports = [:] }
-            tcpSummaryStale = true
+            if case MonitorError.unauthorized = error, !tcpReports.isEmpty { tcpReports = [:] }
+            if !tcpSummaryStale { tcpSummaryStale = true }
         }
     }
 
@@ -270,7 +284,20 @@ final class MonitorStore: ObservableObject {
     }
 
     private func startPolling() {
-        guard active, !isDemo, client != nil, pollingTask == nil else { return }
+        guard active, pollingTask == nil else { return }
+#if DEBUG
+        if isDemo && liveDemoEnabled {
+            pollingTask = Task { [weak self] in
+                while !Task.isCancelled {
+                    do { try await Task.sleep(nanoseconds: 900_000_000) } catch { return }
+                    guard !Task.isCancelled, let self else { return }
+                    self.advanceLiveDemo()
+                }
+            }
+            return
+        }
+#endif
+        guard !isDemo, client != nil else { return }
         pollingTask = Task { [weak self] in
             while !Task.isCancelled {
                 await self?.refresh()
@@ -280,6 +307,35 @@ final class MonitorStore: ObservableObject {
             }
         }
     }
+
+#if DEBUG
+    /// Exercise the live dashboard with stable node IDs and a full probe history, without using a panel.
+    private func advanceLiveDemo() {
+        demoTick += 1
+        let now = Date()
+        nodes = nodes.enumerated().map { index, item in
+            guard item.isOnline else { return item }
+            var node = item
+            node.cpuPercent = Double((demoTick * 3 + index * 5) % 70) + 0.3
+            // Keep most refreshes metric-only, as they are between real probe samples.
+            if demoTick % 3 == 0 {
+                node.pings = item.pings.map { item in
+                    var series = item
+                    let value = max(1, (item.latestMilliseconds ?? 50) + Double(demoTick % 8) - 3)
+                    series.samples = Array(item.samples.suffix(35)) + [
+                        PingSample(id: "\(item.id)-live-\(demoTick)", time: now, value: value)
+                    ]
+                    series.latestMilliseconds = value
+                    series.lossPercent = Double(series.samples.filter { $0.value < 0 }.count) /
+                        Double(series.samples.count) * 100
+                    return series
+                }
+            }
+            return node
+        }
+        lastUpdated = now
+    }
+#endif
 
     private func stopCurrentRequests() {
         generation = UUID()

@@ -50,6 +50,29 @@ final class KomariParsingTests: XCTestCase {
         XCTAssertNil(MetricMath.percent(used: 5, total: 0))
     }
 
+    func testTrafficQuotaDistinguishesUnavailableUsageFromZeroAndCapsProgress() throws {
+        var node = ServerNode(id: "n", name: "Node")
+        XCTAssertNil(TrafficQuota(node: node))
+        for invalidLimit in [0.0, -1, .infinity] {
+            node.trafficLimitBytes = invalidLimit
+            XCTAssertNil(TrafficQuota(node: node))
+        }
+
+        node.trafficLimitBytes = 100
+        let unknown = try XCTUnwrap(TrafficQuota(node: node))
+        XCTAssertEqual(unknown.limit, 100)
+        XCTAssertNil(unknown.used)
+        XCTAssertNil(unknown.fractionUsed)
+
+        node.trafficUsedBytes = 0
+        XCTAssertEqual(TrafficQuota(node: node)?.fractionUsed, 0)
+        node.trafficUsedBytes = 25
+        XCTAssertEqual(TrafficQuota(node: node)?.fractionUsed, 0.25)
+        node.trafficUsedBytes = 130
+        XCTAssertEqual(TrafficQuota(node: node)?.used, 130)
+        XCTAssertEqual(TrafficQuota(node: node)?.fractionUsed, 1)
+    }
+
     func testInvalidRPCAndHTMLAreNotEmptySuccessfulPanels() {
         XCTAssertThrowsError(try KomariClient.decode([String: KomariNodeDTO].self, data: Data(#"{"jsonrpc":"2.0","error":{"code":-32601,"message":"missing"}}"#.utf8)))
         XCTAssertThrowsError(try KomariClient.decode([String: KomariNodeDTO].self, data: Data("<html>login</html>".utf8)))

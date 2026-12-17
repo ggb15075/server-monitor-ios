@@ -15,6 +15,12 @@ struct ServerMonitorApp: App {
             _store = StateObject(wrappedValue: MonitorStore(defaults: defaults))
             return
         }
+        if arguments.contains("--demo-live") {
+            let store = MonitorStore(demo: true)
+            store.liveDemoEnabled = true
+            _store = StateObject(wrappedValue: store)
+            return
+        }
 #endif
         let demo = ["--demo", "--demo-node-detail", "--demo-tcpquality", "--demo-ip-quality", "--demo-route-report"]
             .contains { arguments.contains($0) }
