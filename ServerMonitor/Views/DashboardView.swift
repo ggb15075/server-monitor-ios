@@ -251,17 +251,33 @@ struct CityDashboardGrid: View {
     }
 
     private func serverTile(_ node: ServerNode) -> some View {
-        VStack(spacing: 0) {
+        let report = store.tcpReports[node.id]
+        return VStack(spacing: 0) {
             NavigationLink {
                 NodeDetailView(nodeID: node.id)
             } label: {
-                CityNodeCard(node: node, tcpReport: store.tcpReports[node.id],
+                CityNodeCard(node: node, tcpReport: report,
                            tcpSummaryStale: store.tcpSummaryStale)
             }
             .accessibilityIdentifier("node-" + node.id)
             .buttonStyle(.plain)
 
-            if let report = store.tcpReports[node.id], !report.rows.isEmpty {
+            if node.routeReport != nil || report != nil {
+                // Keep the horizontal scroll area separate from both navigation links.
+                ScrollView(.horizontal) {
+                    HStack(spacing: 5) {
+                        DashboardRouteBadges(report: node.routeReport, tcp: report,
+                                             refreshFailed: store.tcpSummaryStale, compact: true)
+                    }
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, 10)
+                    .frame(minHeight: 32)
+                }
+                .accessibilityIdentifier("route-badges-" + node.id)
+                .background(MonitorStyle.muted.opacity(0.25))
+            }
+
+            if let report, !report.rows.isEmpty {
                 NavigationLink {
                     ScrollView {
                         if let current = store.nodes.first(where: { $0.id == node.id }) {
@@ -342,12 +358,6 @@ private struct CityNodeCard: View {
                             .accessibilityHidden(true)
                     }
                 }.frame(maxWidth: .infinity, alignment: .leading)
-            }
-            if node.routeReport != nil || tcpReport != nil {
-                HStack(spacing: 4) {
-                    DashboardRouteBadges(report: node.routeReport, tcp: tcpReport,
-                                         refreshFailed: tcpSummaryStale, compact: true)
-                }
             }
             Divider()
             FujianProbePanel(node: node, report: tcpReport, stale: tcpSummaryStale, compact: true)

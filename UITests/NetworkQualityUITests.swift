@@ -119,6 +119,41 @@ final class NetworkQualityUITests: XCTestCase {
         scrollToShanghai()
     }
 
+    func testDashboardRouteBadgesScrollHorizontallyAndAllowVerticalScrolling() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["--demo"]
+        app.launch()
+        let strip = app.scrollViews["route-badges-demo-los-angeles"]
+        XCTAssertTrue(strip.waitForExistence(timeout: 10))
+        let inbound = strip.staticTexts["dashboard-return-route"]
+        let outbound = strip.staticTexts["dashboard-forward-route"]
+        XCTAssertTrue(inbound.label.contains("163→4837"))
+        XCTAssertTrue(inbound.label.contains("IPv4 三网"))
+
+        func forwardIsVisible() -> Bool {
+            guard outbound.exists, outbound.isHittable else { return false }
+            return strip.frame.contains(CGPoint(x: outbound.frame.midX, y: outbound.frame.midY))
+        }
+
+        XCTAssertFalse(forwardIsVisible(), "Fixture must extend beyond the narrow route strip")
+        let startX = strip.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5))
+        let endX = strip.coordinate(withNormalizedOffset: CGVector(dx: 0.08, dy: 0.5))
+        for _ in 0..<4 where !forwardIsVisible() {
+            startX.press(forDuration: 0.1, thenDragTo: endX, withVelocity: .fast, thenHoldForDuration: 0.15)
+        }
+        XCTAssertTrue(forwardIsVisible())
+        XCTAssertTrue(app.navigationBars["云哨"].exists)
+        try capture("CityRouteBadges.png")
+
+        let initialY = strip.frame.midY
+        let startY = strip.coordinate(withNormalizedOffset: CGVector(dx: 0.65, dy: 0.5))
+        startY.press(forDuration: 0.1, thenDragTo: startY.withOffset(CGVector(dx: 0, dy: -140)),
+                     withVelocity: .slow, thenHoldForDuration: 0.3)
+        XCTAssertTrue(strip.exists)
+        XCTAssertLessThan(strip.frame.midY, initialY - 50)
+        XCTAssertTrue(app.navigationBars["云哨"].exists)
+    }
+
     private func assertCardMetricsChange(_ card: XCUIElement) {
         let initialLabel = card.label
         let update = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in

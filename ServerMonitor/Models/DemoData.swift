@@ -83,7 +83,9 @@ enum DemoData {
                        expiresAt: now.addingTimeInterval(352 * 86400), trafficLimitBytes: 400_000_000_000,
                        trafficLimitType: "sum", trafficUsedBytes: 2_797_000_000,
                        pings: [ping(id: "gd-ct", name: "广东电信", base: 900, loss: 0)] +
-                           fujianPings(telecom: 159, unicom: 140, mobile: 137, unicomLoss: 1.7)),
+                           fujianPings(telecom: 159, unicom: 140, mobile: 137, unicomLoss: 1.7),
+                       routeReport: RouteReport(forward: RouteMeasurement(checkedAt: now, direction: "去程",
+                                                                           ipVersion: "4", paths: []))),
             edge("demo-los-angeles-2", "LA · Edge 02", 6, cpu: 3.9, memory: 18, disk: 29,
                  up: 321_000, down: 681_000, telecom: 161, unicom: 142, mobile: 155),
             edge("demo-san-jose", "SJC · Edge 01", 3, cpu: 6.8, memory: 27, disk: 33,
