@@ -8,32 +8,81 @@ final class NetworkQualityUITests: XCTestCase {
         XCUIDevice.shared.orientation = .portrait
     }
 
-    func testDashboardShowsTwoCityColumnsAndFujianProbes() {
+    func testDashboardShowsFullWidthCitiesWithTwoColumnsOfServersAndFujianProbes() throws {
         let app = XCUIApplication()
         app.launchArguments = ["--demo"]
         app.launch()
         let elements = app.descendants(matching: .any)
-        let left = elements.matching(identifier: "city-美国 · 洛杉矶").firstMatch
-        let right = elements.matching(identifier: "city-美国 · 圣何塞").firstMatch
-        XCTAssertTrue(left.waitForExistence(timeout: 10))
-        XCTAssertTrue(right.waitForExistence(timeout: 5))
-        XCTAssertTrue(app.frame.contains(left.frame))
-        XCTAssertTrue(app.frame.contains(right.frame))
-        XCTAssertEqual(left.frame.midY, right.frame.midY, accuracy: 3)
-        XCTAssertLessThanOrEqual(left.frame.maxX, right.frame.minX)
-        let first = elements.matching(identifier: "node-demo-los-angeles").firstMatch
+        func element(_ id: String) -> XCUIElement { elements.matching(identifier: id).firstMatch }
+        let losAngeles = element("city-美国 · 洛杉矶")
+        XCTAssertTrue(losAngeles.waitForExistence(timeout: 10))
+        let first = element("node-demo-los-angeles")
         XCTAssertTrue(first.isHittable)
         XCTAssertTrue(first.label.contains("HHost"))
         XCTAssertTrue(elements.matching(NSPredicate(format: "label CONTAINS %@", "福建探测")).firstMatch.exists)
         XCTAssertFalse(elements.matching(NSPredicate(format: "label CONTAINS %@", "广东电信")).firstMatch.exists)
+        let screen = app.frame
+        XCTAssertGreaterThan(losAngeles.frame.width, screen.width * 0.75)
+        XCTAssertLessThanOrEqual(losAngeles.frame.maxY, first.frame.minY)
+        assertPair(first.frame, element("node-demo-los-angeles-2").frame, in: screen)
 
-        let shanghai = elements.matching(identifier: "city-中国 · 上海").firstMatch
-        let tokyo = elements.matching(identifier: "city-日本 · 东京").firstMatch
-        for _ in 0..<3 where !shanghai.exists { app.swipeUp() }
-        XCTAssertTrue(shanghai.exists)
-        XCTAssertTrue(tokyo.exists)
-        XCTAssertEqual(shanghai.frame.midY, tokyo.frame.midY, accuracy: 3)
-        XCTAssertLessThanOrEqual(shanghai.frame.maxX, tokyo.frame.minX)
+        let sanJose = element("city-美国 · 圣何塞")
+        scrollToHeader(sanJose, in: app)
+        try capture("CityFourServers.png")
+        let a = element("node-demo-san-jose").frame
+        let b = element("node-demo-san-jose-2").frame
+        let c = element("node-demo-san-jose-3").frame
+        let d = element("node-demo-san-jose-4").frame
+        XCTAssertLessThanOrEqual(sanJose.frame.maxY, a.minY)
+        assertPair(a, b, in: screen)
+        assertPair(c, d, in: screen)
+        XCTAssertEqual(a.minX, c.minX, accuracy: 3)
+        XCTAssertEqual(b.minX, d.minX, accuracy: 3)
+        XCTAssertLessThanOrEqual(max(a.maxY, b.maxY), min(c.minY, d.minY))
+
+        let shanghai = element("city-中国 · 上海")
+        scrollToHeader(shanghai, in: app)
+        try capture("CitySingleServer.png")
+        let single = element("node-demo-shanghai").frame
+        let next = element("city-日本 · 东京").frame
+        XCTAssertLessThanOrEqual(shanghai.frame.maxY, single.minY)
+        XCTAssertEqual(single.minX, a.minX, accuracy: 3)
+        XCTAssertEqual(single.width, a.width, accuracy: 3)
+        XCTAssertLessThanOrEqual(single.maxX, screen.midX)
+        XCTAssertLessThanOrEqual(single.maxY, next.minY)
+        XCTAssertGreaterThan(next.width, screen.width * 0.75)
+    }
+
+    private func assertPair(_ left: CGRect, _ right: CGRect, in screen: CGRect) {
+        XCTAssertEqual(left.minY, right.minY, accuracy: 3)
+        XCTAssertGreaterThan(left.width, screen.width * 0.35)
+        XCTAssertEqual(left.width, right.width, accuracy: 3)
+        XCTAssertLessThanOrEqual(left.maxX, screen.midX)
+        XCTAssertGreaterThanOrEqual(right.minX, screen.midX)
+    }
+
+    private func scrollToHeader(_ header: XCUIElement, in app: XCUIApplication) {
+        // A long flick may skip a lazy section. Drag from the gutter and hold
+        // before releasing, then correct for the collapsing navigation title.
+        let height = app.frame.height
+        for _ in 0..<6 {
+            let delta = header.exists ? header.frame.minY / height - 0.16 : 0.4
+            if abs(delta) < 0.035 { break }
+            let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: delta > 0 ? 0.82 : 0.26))
+            let end = start.withOffset(CGVector(dx: 0, dy: -min(0.52, max(-0.45, delta)) * height))
+            start.press(forDuration: 0.1, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.3)
+        }
+        XCTAssertTrue(header.exists)
+        XCTAssertTrue(app.frame.contains(header.frame))
+        XCTAssertGreaterThan(header.frame.width, app.frame.width * 0.75)
+    }
+
+    private func capture(_ name: String) throws {
+        let data = try XCTUnwrap(XCUIScreen.main.screenshot().image.pngData())
+        let attachment = XCTAttachment(data: data, uniformTypeIdentifier: "public.png")
+        attachment.name = name
+        attachment.lifetime = .keepAlways
+        add(attachment)
     }
 
     func testDashboardSearchAndOnlineFilterRemoveEmptyCities() {

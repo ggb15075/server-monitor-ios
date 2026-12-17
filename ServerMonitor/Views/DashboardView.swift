@@ -213,72 +213,88 @@ struct CityDashboardGrid: View {
                            GridItem(.flexible(minimum: 0), spacing: 12, alignment: .top)]
 
     var body: some View {
-        LazyVGrid(columns: columns, alignment: .leading, spacing: 14) {
+        // Each section starts a fresh row, including after an odd number of servers.
+        LazyVGrid(columns: columns, alignment: .leading, spacing: 12) {
             ForEach(groups) { group in
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 6) {
-                        Text(MonitorFormat.flag(group.city.countryCode))
-                        Text(group.city.title)
-                            .font(.system(size: 14, weight: .bold))
-                            .lineLimit(2).minimumScaleFactor(0.85)
-                        Spacer(minLength: 0)
-                        Text("\(group.nodes.count)")
-                            .font(.system(size: 10, weight: .semibold, design: .rounded))
-                            .foregroundColor(.secondary)
-                    }
-                    .accessibilityElement(children: .combine)
-                    .accessibilityIdentifier("city-" + group.city.title)
-
+                Section {
                     ForEach(group.nodes) { node in
-                        VStack(spacing: 0) {
-                            NavigationLink {
-                                NodeDetailView(nodeID: node.id)
-                            } label: {
-                                CityNodeCard(node: node, tcpReport: store.tcpReports[node.id],
-                                           tcpSummaryStale: store.tcpSummaryStale)
-                            }
-                            .accessibilityIdentifier("node-" + node.id)
-                            .buttonStyle(.plain)
-
-                            if let report = store.tcpReports[node.id], !report.rows.isEmpty {
-                                NavigationLink {
-                                    ScrollView {
-                                        if let current = store.nodes.first(where: { $0.id == node.id }) {
-                                            NodeNetworkView(node: current)
-                                                .padding(16).frame(maxWidth: 680)
-                                        } else {
-                                            Text("节点已移除")
-                                        }
-                                    }
-                                    .background(MonitorStyle.background)
-                                    .navigationTitle(node.name)
-                                    .navigationBarTitleDisplayMode(.inline)
-                                } label: {
-                                    HStack(spacing: 4) {
-                                        Text("全国三网").fontWeight(.medium)
-                                        Spacer(minLength: 1)
-                                        let clear = report.rows.filter { $0.band == .clear }.count
-                                        Text("\(clear)/\(report.rows.count) 零丢包")
-                                        Image(systemName: "chevron.right").font(.system(size: 9))
-                                    }
-                                    .font(.system(size: 10)).lineLimit(1).minimumScaleFactor(0.8)
-                                    .foregroundColor(store.tcpSummaryStale || (!store.isDemo && report.isStale())
-                                                     ? MonitorStyle.orange : MonitorStyle.mint)
-                                    .frame(minHeight: 38).padding(.horizontal, 10)
-                                    .background(MonitorStyle.mint.opacity(0.07))
-                                    .contentShape(Rectangle())
-                                }
-                                .accessibilityIdentifier("tcp-summary-" + node.id)
-                            }
-                        }
-                        .buttonStyle(.plain)
-                        .background(MonitorStyle.card)
-                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        serverTile(node)
                     }
+                } header: {
+                    cityHeader(group)
                 }
-                .frame(maxWidth: .infinity, alignment: .topLeading)
             }
         }
+    }
+
+    private func cityHeader(_ group: DashboardCityGroup) -> some View {
+        HStack(spacing: 8) {
+            Text(MonitorFormat.flag(group.city.countryCode))
+                .accessibilityHidden(true)
+            Text(group.city.title)
+                .font(.system(size: 15, weight: .bold))
+                .lineLimit(2).minimumScaleFactor(0.85)
+                .layoutPriority(1)
+            Rectangle()
+                .fill(Color(uiColor: .separator))
+                .frame(height: 1)
+                .accessibilityHidden(true)
+            Text("\(group.nodes.count) 台")
+                .font(.system(size: 12, weight: .medium, design: .rounded))
+                .foregroundColor(.secondary)
+                .fixedSize()
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isHeader)
+        .accessibilityIdentifier("city-" + group.city.title)
+    }
+
+    private func serverTile(_ node: ServerNode) -> some View {
+        VStack(spacing: 0) {
+            NavigationLink {
+                NodeDetailView(nodeID: node.id)
+            } label: {
+                CityNodeCard(node: node, tcpReport: store.tcpReports[node.id],
+                           tcpSummaryStale: store.tcpSummaryStale)
+            }
+            .accessibilityIdentifier("node-" + node.id)
+            .buttonStyle(.plain)
+
+            if let report = store.tcpReports[node.id], !report.rows.isEmpty {
+                NavigationLink {
+                    ScrollView {
+                        if let current = store.nodes.first(where: { $0.id == node.id }) {
+                            NodeNetworkView(node: current)
+                                .padding(16).frame(maxWidth: 680)
+                        } else {
+                            Text("节点已移除")
+                        }
+                    }
+                    .background(MonitorStyle.background)
+                    .navigationTitle(node.name)
+                    .navigationBarTitleDisplayMode(.inline)
+                } label: {
+                    HStack(spacing: 4) {
+                        Text("全国三网").fontWeight(.medium)
+                        Spacer(minLength: 1)
+                        let clear = report.rows.filter { $0.band == .clear }.count
+                        Text("\(clear)/\(report.rows.count) 零丢包")
+                        Image(systemName: "chevron.right").font(.system(size: 9))
+                    }
+                    .font(.system(size: 10)).lineLimit(1).minimumScaleFactor(0.8)
+                    .foregroundColor(store.tcpSummaryStale || (!store.isDemo && report.isStale())
+                                     ? MonitorStyle.orange : MonitorStyle.mint)
+                    .frame(minHeight: 38).padding(.horizontal, 10)
+                    .background(MonitorStyle.mint.opacity(0.07))
+                    .contentShape(Rectangle())
+                }
+                .accessibilityIdentifier("tcp-summary-" + node.id)
+            }
+        }
+        .buttonStyle(.plain)
+        .background(MonitorStyle.card)
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 }
 

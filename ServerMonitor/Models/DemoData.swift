@@ -35,7 +35,11 @@ enum DemoData {
         let time = ISO8601DateFormatter().string(from: Date())
         let location: (ip: String, country: String, code: String, region: String, city: String)
         switch nodeID {
+        case "demo-los-angeles-2": location = ("192.0.2.6", "美国", "US", "加利福尼亚", "洛杉矶")
         case "demo-san-jose": location = ("192.0.2.3", "美国", "US", "加利福尼亚", "圣何塞")
+        case "demo-san-jose-2": location = ("192.0.2.7", "美国", "US", "加利福尼亚", "圣何塞")
+        case "demo-san-jose-3": location = ("192.0.2.8", "美国", "US", "加利福尼亚", "圣何塞")
+        case "demo-san-jose-4": location = ("192.0.2.9", "美国", "US", "加利福尼亚", "圣何塞")
         case "demo-shanghai": location = ("192.0.2.4", "中国", "CN", "上海", "上海")
         case "demo-tokyo": location = ("192.0.2.2", "日本", "JP", "东京都", "东京")
         case "demo-singapore": location = ("192.0.2.5", "新加坡", "SG", "新加坡", "新加坡")
@@ -60,6 +64,14 @@ enum DemoData {
 
     static var nodes: [ServerNode] {
         let now = Date()
+        func edge(_ id: String, _ name: String, _ ip: Int, cpu: Double, memory: Double, disk: Double,
+                  up: Double, down: Double, telecom: Double, unicom: Double, mobile: Double) -> ServerNode {
+            ServerNode(id: id, name: name, region: "US", os: "Debian 12", cpuName: "AMD EPYC",
+                       tags: ["500 Mbps"], cpuCores: 4, isOnline: true, lastSeen: now, cpuPercent: cpu,
+                       memoryPercent: memory, diskPercent: disk, load1: 0.18, uploadBytesPerSecond: up,
+                       downloadBytesPerSecond: down, uptimeSeconds: 7 * 86400, ipv4: "192.0.2.\(ip)",
+                       ipv6: "2001:db8::\(ip)", pings: fujianPings(telecom: telecom, unicom: unicom, mobile: mobile))
+        }
         return [
             ServerNode(id: "demo-los-angeles", name: "HHost.LA.China-Optimized", region: "US", os: "Debian 12",
                        cpuName: "AMD EPYC", tags: ["200 Mbps", "演示节点"], cpuCores: 2,
@@ -72,12 +84,16 @@ enum DemoData {
                        trafficLimitType: "sum", trafficUsedBytes: 2_797_000_000,
                        pings: [ping(id: "gd-ct", name: "广东电信", base: 900, loss: 0)] +
                            fujianPings(telecom: 159, unicom: 140, mobile: 137, unicomLoss: 1.7)),
-            ServerNode(id: "demo-san-jose", name: "SJC · Edge 02", region: "US", os: "Debian 12",
-                       cpuName: "AMD EPYC", tags: ["圣何塞", "500 Mbps"], cpuCores: 4,
-                       isOnline: true, lastSeen: now, cpuPercent: 6.8, memoryPercent: 27, diskPercent: 33, load1: 0.18,
-                       uploadBytesPerSecond: 241_000, downloadBytesPerSecond: 1_340_000, uptimeSeconds: 7 * 86400,
-                       ipv4: "192.0.2.3", ipv6: "2001:db8::3",
-                       pings: fujianPings(telecom: 165, unicom: 162, mobile: 156)),
+            edge("demo-los-angeles-2", "LA · Edge 02", 6, cpu: 3.9, memory: 18, disk: 29,
+                 up: 321_000, down: 681_000, telecom: 161, unicom: 142, mobile: 155),
+            edge("demo-san-jose", "SJC · Edge 01", 3, cpu: 6.8, memory: 27, disk: 33,
+                 up: 241_000, down: 1_340_000, telecom: 165, unicom: 162, mobile: 156),
+            edge("demo-san-jose-2", "SJC · Edge 02", 7, cpu: 2.1, memory: 32, disk: 14,
+                 up: 543_000, down: 681_000, telecom: 158, unicom: 173, mobile: 161),
+            edge("demo-san-jose-3", "SJC · Edge 03", 8, cpu: 9.3, memory: 21, disk: 24,
+                 up: 28_000, down: 870_000, telecom: 167, unicom: 181, mobile: 170),
+            edge("demo-san-jose-4", "SJC · Edge 04", 9, cpu: 1.8, memory: 36, disk: 20,
+                 up: 601_000, down: 1_120_000, telecom: 162, unicom: 189, mobile: 165),
             ServerNode(id: "demo-shanghai", name: "上海 · 核心 01", region: "CN", os: "Ubuntu 24.04",
                        cpuName: "Intel Xeon", tags: ["上海", "100 Mbps"], cpuCores: 2,
                        isOnline: true, lastSeen: now, cpuPercent: 12.5, memoryPercent: 38, diskPercent: 46, load1: 0.25,
