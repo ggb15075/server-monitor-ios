@@ -24,6 +24,8 @@ actor KomariClient {
     private let session: URLSession
     private var pingCache = PingOverview()
     private var pingUpdatedAt: Date?
+    private var pingGeneration = UUID()
+    private var configuringFujian = false
 
     init(config: PanelConfig, token: String) throws {
         let panelURL = try config.validatedURL()
@@ -43,6 +45,46 @@ actor KomariClient {
 
     func cancel() { session.invalidateAndCancel() }
 
+    /// Called only after an administrator opts in. Never update or delete old task IDs.
+    func enableFujianProbes(nodeIDs: [String]) async throws -> Int {
+        guard !configuringFujian else { throw FujianSetupError.busy }
+        guard !token.isEmpty else { throw FujianSetupError.adminRequired }
+        let plan = try FujianSetup(nodeIDs: nodeIDs)
+        configuringFujian = true
+        defer {
+            configuringFujian = false
+            // A timed-out add may already have succeeded. Also invalidate any
+            // concurrent snapshot started before the new tasks were visible.
+            pingGeneration = UUID()
+            pingCache = PingOverview()
+            pingUpdatedAt = nil
+        }
+        try Task.checkCancellation()
+        let tasks: [AdminPingTask]
+        do {
+            tasks = try await call("admin:getAllPingTasks")
+        } catch MonitorError.unauthorized {
+            throw FujianSetupError.adminRequired
+        }
+        let missing = try plan.missingTargets(in: tasks)
+        var created = 0
+        for target in missing {
+            try Task.checkCancellation()
+            do {
+                let result: CreatedPingTask = try await call("admin:addPingTask", params: target.parameters(clients: plan.clients))
+                guard result.taskId > 0 else { throw MonitorError.invalidResponse }
+                created += 1
+            } catch {
+                try Task.checkCancellation()
+                if case MonitorError.unauthorized = error {
+                    throw FujianSetupError.adminRequired
+                }
+                throw FujianSetupError.unconfirmed(target.name, created)
+            }
+        }
+        return created
+    }
+
     func snapshot() async throws -> MonitorSnapshot {
         async let metadata: [String: KomariNodeDTO] = call("common:getNodes")
         async let statuses: [String: KomariStatusDTO] = call("common:getNodesLatestStatus")
@@ -50,12 +92,14 @@ actor KomariClient {
         try Task.checkCancellation()
         var warning: String?
         if pingUpdatedAt.map({ Date().timeIntervalSince($0) >= 60 }) ?? true {
+            let generation = pingGeneration
             do {
                 async let pingRecords: KomariPingRecordsDTO = call("common:getRecords", params: [
                     "type": "ping", "hours": 1, "maxCount": 6000
                 ])
                 async let pingTasks: [KomariPingTaskDTO] = call("public:getPublicPingTasks")
                 let (records, tasks) = try await (pingRecords, pingTasks)
+                guard generation == pingGeneration else { throw CancellationError() }
                 var nextCache = PingOverview(records)
                 for task in tasks {
                     if let id = task.id { nextCache.tasks[String(id)] = task }
@@ -65,7 +109,7 @@ actor KomariClient {
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
-                if Task.isCancelled { throw CancellationError() }
+                if Task.isCancelled || generation != pingGeneration { throw CancellationError() }
                 warning = "实时指标已更新；网络探测历史暂时无法读取，稍后自动重试。"
                 // Failed history refresh must not display an earlier window as current.
                 pingCache = PingOverview()
@@ -90,7 +134,7 @@ actor KomariClient {
         try await diagnostic("run", body: ["uuid": nodeID, "direction": "tcpquality"])
     }
 
-    func ipQuality(nodeID: String) async throws -> IPQualityResponse {
+    func ipQuality(nodeID: String? = nil) async throws -> IPQualityResponse {
         try await diagnostic("ip-quality", nodeID: nodeID)
     }
 

@@ -8,13 +8,6 @@ struct DashboardView: View {
     @State private var showSettings = false
     @State private var onlineOnly = false
 
-    private var filteredNodes: [ServerNode] {
-        store.nodes.filter { node in
-            (!onlineOnly || node.isOnline) &&
-            (search.isEmpty || "\(node.name) \(node.region) \(node.tags.joined(separator: " "))".localizedCaseInsensitiveContains(search))
-        }
-    }
-
     var body: some View {
         NavigationStack {
             ScrollView {
@@ -42,47 +35,20 @@ struct DashboardView: View {
                         }
                     } else {
                         searchBar
-                        if filteredNodes.isEmpty {
-                            emptyState(title: "没有匹配的服务器", subtitle: "试试其他名称、地区或标签。", symbol: "magnifyingglass")
+                        let groups = DashboardCityGroup.make(nodes: store.nodes, quality: store.cityQuality,
+                                                              search: search, onlineOnly: onlineOnly)
+                        if groups.isEmpty {
+                            emptyState(title: "没有匹配的服务器", subtitle: "试试其他名称、城市或标签。", symbol: "magnifyingglass")
                         } else {
-                            LazyVStack(spacing: 14) {
-                                ForEach(filteredNodes) { node in
-                                    VStack(spacing: 0) {
-                                        NavigationLink {
-                                            NodeDetailView(nodeID: node.id)
-                                        } label: {
-                                            ServerCard(node: node, tcpReport: store.tcpReports[node.id],
-                                                       tcpSummaryStale: store.tcpSummaryStale)
-                                        }
-                                        if let report = store.tcpReports[node.id], !report.rows.isEmpty {
-                                            NavigationLink {
-                                                ScrollView {
-                                                    if let current = store.nodes.first(where: { $0.id == node.id }) {
-                                                        NodeNetworkView(node: current)
-                                                            .padding(16).frame(maxWidth: 680)
-                                                    } else { Text("节点已移除") }
-                                                }
-                                                .background(MonitorStyle.background)
-                                                .navigationTitle(node.name)
-                                                .navigationBarTitleDisplayMode(.inline)
-                                            } label: {
-                                                TCPQualitySummary(report: report, demo: store.isDemo, stale: store.tcpSummaryStale)
-                                            }
-                                            .accessibilityIdentifier("tcp-summary-" + node.id)
-                                        }
-                                    }
-                                    .background(MonitorStyle.card, in: RoundedRectangle(cornerRadius: 17))
-                                    .buttonStyle(.plain)
-                                }
-                            }
+                            CityDashboardGrid(groups: groups)
                         }
                     }
                     footer
                 }
-                .padding(.horizontal, 16)
+                .padding(.horizontal, 12)
                 .padding(.top, 10)
                 .padding(.bottom, 24)
-                .frame(maxWidth: 680)
+                .frame(maxWidth: store.nodes.isEmpty ? 680 : 960)
                 .frame(maxWidth: .infinity)
             }
             .background(MonitorStyle.background)
@@ -104,7 +70,9 @@ struct DashboardView: View {
             .task(id: "\(store.connectionID)-\(scenePhase == .active)") {
                 guard scenePhase == .active, !store.isDemo else { return }
                 while !Task.isCancelled {
-                    await store.refreshTCPSummaries()
+                    async let quality: Void = store.refreshTCPSummaries()
+                    async let cities: Void = store.refreshCities()
+                    _ = await (quality, cities)
                     do { try await Task.sleep(nanoseconds: 60_000_000_000) } catch { return }
                 }
             }
@@ -115,7 +83,8 @@ struct DashboardView: View {
     private func refreshDashboard() async {
         async let metrics: Void = store.refresh()
         async let quality: Void = store.refreshTCPSummaries()
-        _ = await (metrics, quality)
+        async let cities: Void = store.refreshCities(force: true)
+        _ = await (metrics, quality, cities)
     }
 
     private var header: some View {
@@ -124,7 +93,7 @@ struct DashboardView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(store.isDemo ? "服务器监控 · 演示" : store.config.name)
                         .font(.system(size: 13, weight: .semibold)).foregroundColor(.secondary)
-                    Text("每一台，都在眼前。")
+                    Text("按城市分组 · 福建三网探测")
                         .font(.system(size: 13)).foregroundColor(.secondary)
                 }
                 Spacer()
@@ -156,7 +125,7 @@ struct DashboardView: View {
     private var searchBar: some View {
         HStack(spacing: 9) {
             Image(systemName: "magnifyingglass").foregroundColor(.secondary)
-            TextField("搜索名称、地区或标签", text: $search)
+            TextField("搜索名称、城市或标签", text: $search)
                 .font(.system(size: 13)).autocorrectionDisabled()
             if !search.isEmpty {
                 Button { search = "" } label: { Image(systemName: "xmark.circle.fill").foregroundColor(.secondary) }
@@ -234,5 +203,69 @@ struct DashboardView: View {
         }
         .font(.system(size: 10)).foregroundColor(.secondary)
         .frame(maxWidth: .infinity).padding(.top, 3)
+    }
+}
+
+@MainActor
+struct CityDashboardGrid: View {
+    @EnvironmentObject private var store: MonitorStore
+    let groups: [DashboardCityGroup]
+
+    private let columns = [GridItem(.flexible(minimum: 0), spacing: 12, alignment: .top),
+                           GridItem(.flexible(minimum: 0), spacing: 12, alignment: .top)]
+
+    var body: some View {
+        LazyVGrid(columns: columns, alignment: .leading, spacing: 14) {
+            ForEach(groups) { group in
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 6) {
+                        Text(MonitorFormat.flag(group.city.countryCode))
+                        Text(group.city.title)
+                            .font(.system(size: 13, weight: .bold))
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
+                        Text("\(group.nodes.count)")
+                            .font(.system(size: 10, weight: .semibold, design: .rounded))
+                            .foregroundColor(.secondary)
+                    }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityIdentifier("city-" + group.city.title)
+
+                    ForEach(group.nodes) { node in
+                        VStack(spacing: 0) {
+                            NavigationLink {
+                                NodeDetailView(nodeID: node.id)
+                            } label: {
+                                ServerCard(node: node, tcpReport: store.tcpReports[node.id],
+                                           tcpSummaryStale: store.tcpSummaryStale)
+                            }
+                            .accessibilityIdentifier("node-" + node.id)
+                            .buttonStyle(.plain)
+
+                            if let report = store.tcpReports[node.id], !report.rows.isEmpty {
+                                NavigationLink {
+                                    ScrollView {
+                                        if let current = store.nodes.first(where: { $0.id == node.id }) {
+                                            NodeNetworkView(node: current)
+                                                .padding(16).frame(maxWidth: 680)
+                                        } else {
+                                            Text("节点已移除")
+                                        }
+                                    }
+                                    .background(MonitorStyle.background)
+                                    .navigationTitle(node.name)
+                                    .navigationBarTitleDisplayMode(.inline)
+                                } label: {
+                                    TCPQualitySummary(report: report, demo: store.isDemo,
+                                                      stale: store.tcpSummaryStale)
+                                }
+                                .accessibilityIdentifier("tcp-summary-" + node.id)
+                            }
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .topLeading)
+            }
+        }
     }
 }

@@ -66,6 +66,7 @@ struct PingSeries: Identifiable, Equatable {
     var latestMilliseconds: Double?
     var lossPercent: Double?
     var samples: [PingSample] = []
+    var isAssigned: Bool = true
 }
 
 struct PingSample: Identifiable, Equatable {

@@ -33,20 +33,28 @@ enum DemoData {
 
     static func ipQuality(nodeID: String) throws -> IPQualityResponse {
         let time = ISO8601DateFormatter().string(from: Date())
+        let location: (ip: String, country: String, code: String, region: String, city: String)
+        switch nodeID {
+        case "demo-san-jose": location = ("192.0.2.3", "美国", "US", "加利福尼亚", "圣何塞")
+        case "demo-shanghai": location = ("192.0.2.4", "中国", "CN", "上海", "上海")
+        case "demo-tokyo": location = ("192.0.2.2", "日本", "JP", "东京都", "东京")
+        case "demo-singapore": location = ("192.0.2.5", "新加坡", "SG", "新加坡", "新加坡")
+        default: location = ("192.0.2.1", "美国", "US", "加利福尼亚", "洛杉矶")
+        }
         func source(_ name: String, data: [String: Any]) -> [String: Any] {
             ["status": "ok", "source": name, "checked_at": time, "last_success_at": time, "stale": false, "data": data]
         }
         let sources: [String: Any] = [
-            "native": source("IPPure", data: ["score": 60, "residential": false, "broadcast": false, "ip": "192.0.2.1"]),
+            "native": source("IPPure", data: ["score": 60, "residential": false, "broadcast": false, "ip": location.ip]),
             "risk": source("Proxycheck", data: ["score": 0, "proxy": false, "vpn": false, "hosting": true, "type": "Hosting", "provider": "演示服务商"]),
-            "geo": source("ipwho.is", data: ["country": "美国（演示）", "country_code": "US", "region": "加利福尼亚", "city": "洛杉矶", "asn": "AS4134", "isp": "演示 ISP", "organization": "示例机构"]),
+            "geo": source("ipwho.is", data: ["country": location.country, "country_code": location.code, "region": location.region, "city": location.city, "asn": "AS4134", "isp": "演示 ISP", "organization": "示例机构"]),
             "network": source("RIPEstat", data: ["prefix": "192.0.2.0/24", "asns": ["AS4134"]]),
             "blacklist": ["status": "not_configured", "message": "演示 · 黑名单数据源尚未接入。"]]
         let payload: [String: Any] = ["status": "success", "can_run": false, "configured": ["proxycheck": true],
             "schedule": ["timezone": "Asia/Shanghai", "interval_seconds": 3600],
             "nodes": [nodeID: ["uuid": nodeID, "status": "completed", "checked_at": time, "last_success_at": time,
-                "addresses": [["ip": "192.0.2.1", "version": 4, "status": "completed", "sources": sources]],
-                "history": [["checked_at": time, "ip": "192.0.2.1", "message": "演示 · 首次 IP 质量检测已完成。"]]]]]
+                "addresses": [["ip": location.ip, "version": 4, "status": "completed", "sources": sources]],
+                "history": [["checked_at": time, "ip": location.ip, "message": "演示 · 首次 IP 质量检测已完成。"]]]]]
         return try KomariClient.decodeDiagnostic(IPQualityResponse.self, data: JSONSerialization.data(withJSONObject: payload))
     }
 
@@ -62,7 +70,19 @@ enum DemoData {
                        ipv4: "192.0.2.1", ipv6: "2001:db8::1", price: 39, currency: "$", billingCycleDays: 365,
                        expiresAt: now.addingTimeInterval(352 * 86400), trafficLimitBytes: 400_000_000_000,
                        trafficLimitType: "sum", trafficUsedBytes: 2_797_000_000,
-                       pings: [ping(id: "ct", name: "电信", base: 159, loss: 0), ping(id: "cu", name: "联通", base: 140, loss: 1.7), ping(id: "cm", name: "移动", base: 137, loss: 0)]),
+                       pings: [ping(id: "gd-ct", name: "广东电信", base: 900, loss: 0)] +
+                           fujianPings(telecom: 159, unicom: 140, mobile: 137, unicomLoss: 1.7)),
+            ServerNode(id: "demo-san-jose", name: "SJC · Edge 02", region: "US", os: "Debian 12",
+                       cpuName: "AMD EPYC", tags: ["圣何塞", "500 Mbps"], cpuCores: 4,
+                       isOnline: true, lastSeen: now, cpuPercent: 6.8, memoryPercent: 27, diskPercent: 33, load1: 0.18,
+                       uploadBytesPerSecond: 241_000, downloadBytesPerSecond: 1_340_000, uptimeSeconds: 7 * 86400,
+                       ipv4: "192.0.2.3", ipv6: "2001:db8::3",
+                       pings: fujianPings(telecom: 165, unicom: 162, mobile: 156)),
+            ServerNode(id: "demo-shanghai", name: "上海 · 核心 01", region: "CN", os: "Ubuntu 24.04",
+                       cpuName: "Intel Xeon", tags: ["上海", "100 Mbps"], cpuCores: 2,
+                       isOnline: true, lastSeen: now, cpuPercent: 12.5, memoryPercent: 38, diskPercent: 46, load1: 0.25,
+                       uploadBytesPerSecond: 85_000, downloadBytesPerSecond: 672_000, uptimeSeconds: 3 * 86400,
+                       ipv4: "192.0.2.4", pings: fujianPings(telecom: 21, unicom: 25, mobile: 26)),
             ServerNode(id: "demo-tokyo", name: "Tokyo · Edge 01", region: "JP", os: "Ubuntu 24.04", cpuName: "AMD EPYC",
                        tags: ["东京", "1 Gbps"], cpuCores: 4, isOnline: true, lastSeen: now,
                        cpuPercent: 18.4, memoryPercent: 42, diskPercent: 28, load1: 0.31,
@@ -72,10 +92,10 @@ enum DemoData {
                        ipv4: "192.0.2.2", price: 5, currency: "$", billingCycleDays: 30,
                        expiresAt: now.addingTimeInterval(18 * 86400), trafficLimitBytes: 1_000_000_000_000,
                        trafficLimitType: "max", trafficUsedBytes: 87_000_000_000,
-                       pings: [ping(id: "ct", name: "电信", base: 61, loss: 0), ping(id: "cu", name: "联通", base: 48, loss: 0), ping(id: "cm", name: "移动", base: 52, loss: 0)]),
+                       pings: fujianPings(telecom: 61, unicom: 48, mobile: 52)),
             ServerNode(id: "demo-singapore", name: "Singapore · Backup", region: "SG", os: "Debian 12",
                        tags: ["备份节点"], cpuCores: 1, isOnline: false, lastSeen: now.addingTimeInterval(-1860),
-                       memoryTotalBytes: 1_073_741_824, diskTotalBytes: 21_474_836_480)
+                       memoryTotalBytes: 1_073_741_824, diskTotalBytes: 21_474_836_480, ipv4: "192.0.2.5")
         ]
     }
 
@@ -92,6 +112,14 @@ enum DemoData {
                                 cpuPercent: cpu, memoryPercent: memory,
                                 uploadBytesPerSecond: upload, downloadBytesPerSecond: download)
         }
+    }
+
+    private static func fujianPings(telecom: Double, unicom: Double, mobile: Double, unicomLoss: Double = 0) -> [PingSeries] {
+        [
+            ping(id: "ct", name: "福建电信", base: telecom, loss: 0),
+            ping(id: "cu", name: "福建联通", base: unicom, loss: unicomLoss),
+            ping(id: "cm", name: "福建移动", base: mobile, loss: 0)
+        ]
     }
 
     private static func ping(id: String, name: String, base: Double, loss: Double) -> PingSeries {

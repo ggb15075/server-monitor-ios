@@ -25,7 +25,8 @@ struct NodeDetailView: View {
                                tcpSummaryStale: store.tcpSummaryStale)
                     NodeNetworkView(node: node)
                     historySection
-                    if !node.pings.isEmpty { networkSection(node) }
+                    let tasks = FujianProbes(node: node, report: store.tcpReports[node.id]).tasks
+                    if !tasks.isEmpty { networkSection(tasks) }
                     informationSection(node)
                 } else {
                     VStack(spacing: 12) {
@@ -127,11 +128,11 @@ struct NodeDetailView: View {
         .background(MonitorStyle.card, in: RoundedRectangle(cornerRadius: 17))
     }
 
-    private func networkSection(_ node: ServerNode) -> some View {
+    private func networkSection(_ tasks: [PingSeries]) -> some View {
         VStack(alignment: .leading, spacing: 15) {
-            Label("网络探测", systemImage: "waveform.path")
+            Label("福建探测历史", systemImage: "waveform.path")
                 .font(.system(size: 14, weight: .semibold))
-            ForEach(node.pings) { ping in
+            ForEach(tasks) { ping in
                 VStack(alignment: .leading, spacing: 8) {
                     PingStrip(ping: ping)
                     HStack {
@@ -152,7 +153,7 @@ struct NodeDetailView: View {
         VStack(alignment: .leading, spacing: 13) {
             Label("服务器信息", systemImage: "info.circle")
                 .font(.system(size: 14, weight: .semibold))
-            informationRow("地区", node.region.isEmpty ? "—" : node.region)
+            informationRow("地区", DashboardCity.resolve(node: node, quality: store.cityQuality[node.id]).title)
             informationRow("系统", node.os.isEmpty ? "—" : node.os)
             informationRow("处理器", node.cpuName.isEmpty ? "—" : node.cpuName)
             informationRow("核心数", node.cpuCores > 0 ? "\(node.cpuCores)" : "—")

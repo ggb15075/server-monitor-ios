@@ -12,6 +12,8 @@ final class MonitorStore: ObservableObject {
     @Published private(set) var isDemo = false
     @Published private(set) var tcpReports: [String: TCPQualityReport] = [:]
     @Published private(set) var tcpSummaryStale = false
+    @Published private(set) var cityQuality: [String: IPQualityNode] = [:]
+    private var citiesUpdatedAt: Date?
 
     private let defaults: UserDefaults
     private let configKey = "monitor.panel.v1"
@@ -79,6 +81,7 @@ final class MonitorStore: ObservableObject {
             client = candidate
             config = normalized
             isDemo = false
+            clearCities()
             tcpReports = [:]
             tcpSummaryStale = false
             nodes = snapshot.nodes
@@ -122,10 +125,40 @@ final class MonitorStore: ObservableObject {
         }
     }
 
+    func enableFujianProbes() async throws -> Int {
+        guard !isDemo, let client, errorMessage == nil else { throw FujianSetupError.adminRequired }
+        let requestGeneration = generation
+        let count = try await client.enableFujianProbes(nodeIDs: nodes.map(\.id))
+        guard requestGeneration == generation, !Task.isCancelled else { throw CancellationError() }
+        await refresh()
+        return count
+    }
+
     func fetchHistory(nodeID: String) async throws -> [MetricSample] {
         if isDemo { return DemoData.history(nodeID: nodeID) }
         guard let client = client else { return [] }
         return try await client.history(nodeID: nodeID)
+    }
+
+    // One read of the panel's existing IP reports, never a new geolocation request per card.
+    func refreshCities(force: Bool = false) async {
+        guard !isDemo, let client, !Task.isCancelled else { return }
+        if !force, let citiesUpdatedAt, Date().timeIntervalSince(citiesUpdatedAt) < 900 { return }
+        let requestGeneration = generation
+        do {
+            let response = try await client.ipQuality()
+            guard generation == requestGeneration, !Task.isCancelled else { return }
+            cityQuality = response.nodes
+            citiesUpdatedAt = Date()
+        } catch {
+            guard generation == requestGeneration, !Task.isCancelled else { return }
+            if case MonitorError.unauthorized = error { clearCities() }
+        }
+    }
+
+    private func clearCities() {
+        cityQuality = [:]
+        citiesUpdatedAt = nil
     }
 
     // Read all visible reports once per dashboard update, independently of live metrics.
@@ -176,7 +209,10 @@ final class MonitorStore: ObservableObject {
         guard !isDemo, let client else { throw MonitorError.invalidResponse }
         let requestGeneration = generation
         let result = try await client.ipQuality(nodeID: nodeID)
-        guard requestGeneration == generation else { throw CancellationError() }
+        guard requestGeneration == generation, !Task.isCancelled else { throw CancellationError() }
+        if cityQuality[nodeID] != result.nodes[nodeID] {
+            cityQuality[nodeID] = result.nodes[nodeID]
+        }
         return result
     }
 
@@ -206,6 +242,7 @@ final class MonitorStore: ObservableObject {
     func useDemo() {
         stopCurrentRequests()
         isDemo = true
+        clearCities()
         nodes = DemoData.nodes
         tcpSummaryStale = false
         tcpReports = ["demo-los-angeles": DemoData.tcpQuality]
@@ -221,6 +258,7 @@ final class MonitorStore: ObservableObject {
         client = nil
         if let oldClient = oldClient { Task { await oldClient.cancel() } }
         config = PanelConfig()
+        clearCities()
         nodes = []
         tcpReports = [:]
         tcpSummaryStale = false

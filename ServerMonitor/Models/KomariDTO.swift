@@ -137,7 +137,8 @@ enum KomariMapper {
                 return PingSeries(id: id, name: task?.name ?? summary?.name ?? "探测 \(id)",
                                   kind: task?.type ?? "unknown",
                                   latestMilliseconds: samples.last?.value,
-                                  lossPercent: summary?.loss.map { min(100, max(0, $0)) }, samples: samples)
+                                  lossPercent: summary?.loss.map { min(100, max(0, $0)) }, samples: samples,
+                                  isAssigned: task?.clients?.contains(key) ?? (task != nil))
             }
             let tcp: Int?
             if let total = status?.connections, let udp = status?.connectionsUdp { tcp = max(0, total - udp) }

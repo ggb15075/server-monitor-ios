@@ -221,7 +221,7 @@ struct MessageBanner: View {
     }
 }
 
-private struct DashboardRouteBadges: View {
+struct DashboardRouteBadges: View {
     let report: RouteReport?
     let tcp: TCPQualityReport?
     let refreshFailed: Bool
@@ -311,21 +311,78 @@ struct ServerCard: View {
                     }
                 }
             }
-            if !node.pings.isEmpty {
-                Divider()
-                VStack(spacing: 9) {
-                    ForEach(node.pings.prefix(3)) { PingStrip(ping: $0) }
-                }
-            } else {
-                HStack(spacing: 5) {
-                    Image(systemName: "waveform.path")
-                    Text("尚未配置网络探测")
-                }.font(.system(size: 10)).foregroundColor(.secondary)
-            }
+            Divider()
+            FujianProbePanel(node: node, report: tcpReport, stale: tcpSummaryStale, compact: false)
         }
         .padding(15)
         .background(MonitorStyle.card, in: RoundedRectangle(cornerRadius: 17))
         .overlay(RoundedRectangle(cornerRadius: 17).stroke(Color.primary.opacity(0.035), lineWidth: 1))
         .contentShape(RoundedRectangle(cornerRadius: 17))
+    }
+}
+
+struct FujianProbePanel: View {
+    let node: ServerNode
+    let report: TCPQualityReport?
+    let stale: Bool
+    var compact = false
+
+    private var probes: FujianProbes { FujianProbes(node: node, report: report) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: compact ? 7 : 9) {
+            HStack(spacing: 5) {
+                Image(systemName: "antenna.radiowaves.left.and.right")
+                    .foregroundColor(MonitorStyle.mint)
+                Text("福建探测")
+                    .font(.system(size: compact ? 11 : 13, weight: .semibold))
+                Spacer(minLength: 0)
+                if probes.tasks.isEmpty {
+                    Text("未配置").foregroundColor(.secondary)
+                } else {
+                    Text("ICMP · 60 秒").foregroundColor(.secondary)
+                }
+            }
+            if probes.tasks.isEmpty {
+                if let scheduled = probes.report {
+                    HStack(spacing: 6) {
+                        Text("最近报告")
+                        ForEach(FujianTarget.all, id: \.name) { target in
+                            let point = scheduled.byProvince("福建").first { $0.carrier == target.carrier }
+                            Text("\(target.carrier) \(point?.rttLabel ?? "—")")
+                        }
+                    }
+                    .font(.system(size: 9)).foregroundColor(.secondary)
+                    Text("福建三网报告 · \(TCPQualityReport.dateLabel(scheduled.checkedAt))")
+                        .font(.system(size: 9)).foregroundColor(.secondary)
+                } else {
+                    Text("请在连接设置中启用福建三网探测。")
+                        .font(.system(size: 10)).foregroundColor(.secondary)
+                }
+            } else {
+                ForEach(probes.tasks) { ping in
+                    PingStrip(ping: ping)
+                }
+                if probes.tasks.allSatisfy({ $0.samples.isEmpty }), let scheduled = probes.report {
+                    HStack(spacing: 6) {
+                        Text("最近报告")
+                        ForEach(FujianTarget.all, id: \.name) { target in
+                            let point = scheduled.byProvince("福建").first { $0.carrier == target.carrier }
+                            Text("\(target.carrier) \(point?.rttLabel ?? "—")")
+                        }
+                    }
+                    .font(.system(size: 9)).foregroundColor(.secondary)
+                    Text("福建三网报告 · \(TCPQualityReport.dateLabel(scheduled.checkedAt))")
+                        .font(.system(size: 9)).foregroundColor(.secondary)
+                }
+            }
+            if stale && !probes.tasks.isEmpty {
+                Text("网络历史读取失败，保留最近成功结果。")
+                    .font(.system(size: 9)).foregroundColor(.orange)
+            }
+        }
+        .font(.system(size: 10))
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("福建探测")
     }
 }
