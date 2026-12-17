@@ -94,6 +94,16 @@ jobs:
               let fullRect = CGRect(x: 0, y: 0, width: CGFloat(pixels.width), height: CGFloat(pixels.height))
               try recognize("full_primary", rect: fullRect, languages: ["zh-Hans", "en-US"],
                             minimumHeight: isOfficialReport ? 0.001 : 0.008)
+              if screenshot.lastPathComponent == "Dashboard.png",
+                 required.contains(where: { !passTexts[0].contains($0) }) {
+                  // Dense probe strips can make Vision misread the entire screen upside down.
+                  // Check the original header and first row separately, retaining all required words.
+                  let header = CGRect(x: 0, y: 0, width: fullRect.width, height: floor(fullRect.height * 0.4))
+                  let firstRow = CGRect(x: 0, y: floor(fullRect.height * 0.35), width: fullRect.width,
+                                        height: floor(fullRect.height * 0.27))
+                  try recognize("dashboard_header", rect: header, languages: ["zh-Hans", "en-US"], minimumHeight: 0.008)
+                  try recognize("dashboard_first_row", rect: firstRow, languages: ["en-US"], minimumHeight: 0.008)
+              }
               if isPortraitReport {
                   // Vision's default minimum is 1/32 of image height. A report
                   // fitted to portrait contains smaller text. Recognize fixed
@@ -129,7 +139,7 @@ jobs:
                   "complete_report_link_count": linkCount, "rejected": rejected,
                   "body_content_required_groups": bodyContentGroups, "body_content_matches": bodyContentMatches,
                   "source": isOfficialReport ? "original_official_webpage" : "explicit_demo",
-                  "recognition_method": isPortraitReport ? "vision_original_pixels_multi_pass_v1" : "vision_original_pixels_v1",
+                  "recognition_method": passes.count > 1 ? "vision_original_pixels_multi_pass_v1" : "vision_original_pixels_v1",
                   "source_image_sha256": sourceHash, "source_image_width": pixels.width, "source_image_height": pixels.height,
                   "ocr_passes": passes,
                   "ready": ready, "recognized_text": text]
