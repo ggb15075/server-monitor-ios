@@ -108,9 +108,12 @@ systemctl is-active --quiet vnstat.service || fail "Existing vnStat is inactive.
 getent group vnstat >/dev/null || fail "The vnstat system group is missing."
 # A new database may take a save interval to appear. Never clear or recreate an interface.
 attempt=0
-until /usr/bin/python3 -I -B "$source" --interface "$iface" --check >/dev/null 2>&1; do
-    [ "$attempt" -lt 36 ] || fail "No vnStat sample after six minutes. Check vnstat --dbiflist and vnstat.service."
-    if [ "$attempt" = 0 ]; then echo "Waiting for vnStat to save the first sample."; fi
+until problem=$(/usr/bin/python3 -I -B "$source" --interface "$iface" --check 2>&1 >/dev/null); do
+    if [ "$attempt" = 0 ] || [ "$attempt" = 36 ]; then
+        printf '%s\n' "$problem" >&2
+    fi
+    [ "$attempt" -lt 36 ] || fail "No usable vnStat sample after six minutes. Check vnstat --dbiflist and vnstat.service."
+    if [ "$attempt" = 0 ]; then echo "Waiting for vnStat to save a current sample."; fi
     attempt=$((attempt + 1))
     sleep 10
 done

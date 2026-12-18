@@ -1,4 +1,5 @@
 import contextlib
+from datetime import datetime
 import io
 import json
 from pathlib import Path
@@ -38,17 +39,44 @@ class TrafficWorkerTests(unittest.TestCase):
                          {"interface": "enp1s0", "rx_bytes": 9100000000000123,
                           "tx_bytes": 0, "measured_at": 1712012345})
 
-    def test_legacy_2x_timestamp_uses_utc_and_explicit_interface(self):
+    def test_legacy_2x_timestamp_uses_local_time_and_explicit_interface(self):
         output = fixture()
         output["vnstatversion"] = "2.6"
         output["interfaces"][1]["updated"] = {"date": {"year": 2024, "month": 1, "day": 1},
                                               "time": {"hour": 0, "minute": 3}}
         with mock.patch.object(worker.subprocess, "run") as run:
             run.return_value.stdout = json.dumps(output).encode()
-            self.assertEqual(worker.read_sample("enp1s0")["measured_at"], 1704067380)
-            self.assertEqual(run.call_args.kwargs["env"]["TZ"], "UTC")
+            self.assertEqual(worker.read_sample("enp1s0")["measured_at"], int(datetime(2024, 1, 1, 0, 3).timestamp()))
+            self.assertNotIn("TZ", run.call_args.kwargs["env"])
             self.assertEqual(run.call_args.args[0], ["/usr/bin/vnstat", "-i", "enp1s0", "--json", "s"])
             self.assertTrue(run.call_args.kwargs["check"])
+
+    def test_daemon_local_clock_is_not_reinterpreted_as_utc(self):
+        # The CLI converts the daemon's local database time to a Unix timestamp.
+        # Simulate west and east offsets and ensure no fixed correction is applied.
+        now = 1_800_000_000
+        for offset in [-18000, 28800, 0]:
+            def cli(*args, **kwargs):
+                env = kwargs["env"]
+                data = fixture()
+                data["interfaces"][1]["updated"]["timestamp"] = now + (offset if "TZ" in env else 0)
+                return mock.Mock(stdout=json.dumps(data).encode())
+            with self.subTest(offset=offset), mock.patch.object(worker.subprocess, "run", side_effect=cli), \
+                    mock.patch.object(worker.time, "time", return_value=now), \
+                    mock.patch.object(worker, "publish") as publish:
+                self.assertEqual(worker.main(self.args), 0)
+                self.assertEqual(publish.call_args.args[1]["measured_at"], now)
+
+    def test_actual_stale_and_future_samples_remain_rejected_with_diagnostic(self):
+        for age in (18000, 901, -121, -28800):
+            sample = worker.parse_sample(fixture(), "enp1s0")
+            with self.subTest(age=age), mock.patch.object(worker, "read_sample", return_value=sample), \
+                    mock.patch.object(worker.time, "time", return_value=sample["measured_at"] + age), \
+                    mock.patch.object(worker, "publish") as publish, contextlib.redirect_stderr(io.StringIO()) as error:
+                self.assertEqual(worker.main(self.args + ["--check"]), 3)
+                self.assertIn(f"age={age}s", error.getvalue())
+                self.assertNotIn("fixture-only", error.getvalue())
+                publish.assert_not_called()
 
     def test_missing_duplicate_legacy_or_invalid_samples_rejected(self):
         invalid = [None, {}, {**fixture(), "vnstatversion": "1.18"}, {**fixture(), "jsonversion": "1"}]

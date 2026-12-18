@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
+from datetime import datetime
 import http.client
 import json
 from pathlib import Path
@@ -32,15 +32,13 @@ def _number(value: object) -> int:
 
 
 def _updated_at(updated: dict) -> int:
-    # Newer vnStat versions include the exact Unix timestamp. Older versions
-    # render the local date and time in the CLI's timezone, forced to UTC below.
+    # Prefer the epoch calculated by vnStat. The legacy date is local wall time.
     if "timestamp" in updated:
         result = _number(updated["timestamp"])
     else:
         date, time = updated["date"], updated["time"]
         result = int(datetime(_number(date["year"]), _number(date["month"]), _number(date["day"]),
-                              _number(time["hour"]), _number(time["minute"]), _number(time.get("second", 0)),
-                              tzinfo=timezone.utc).timestamp())
+                              _number(time["hour"]), _number(time["minute"]), _number(time.get("second", 0))).timestamp())
     if result <= 0:
         raise ValueError("Missing last update")
     return result
@@ -66,9 +64,12 @@ def parse_sample(data: dict, interface: str) -> dict:
 def read_sample(interface: str) -> dict:
     if not valid_interface(interface):
         raise ValueError("Choose one billing interface.")
+    # vnStat 2.10 normally stores local wall time in SQLite. Its reader
+    # converts that value into an epoch using the host timezone. Do not force
+    # UTC or inherit a shell-only TZ override that differs from vnstatd.
     result = subprocess.run(["/usr/bin/vnstat", "-i", interface, "--json", "s"],
                             capture_output=True, check=True, timeout=10,
-                            env={"LC_ALL": "C", "TZ": "UTC", "PATH": "/usr/bin:/bin"})
+                            env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"})
     return parse_sample(json.loads(result.stdout), interface)
 
 
@@ -132,10 +133,16 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     try:
         sample = read_sample(args.interface)
-        if not -120 <= int(time.time()) - sample["measured_at"] <= 900:
-            raise ValueError("No current vnStat sample.")
-    except (OSError, ValueError, subprocess.SubprocessError):
-        print("No valid vnStat 2.x sample for this interface. Check the local database.", file=sys.stderr)
+    except (OSError, subprocess.SubprocessError):
+        print("Cannot query vnStat. Check vnstat.service, vnstat --dbiflist and database permissions.", file=sys.stderr)
+        return 3
+    except ValueError:
+        print("Invalid vnStat 2.x JSON or missing billing interface. Check vnstat --dbiflist.", file=sys.stderr)
+        return 3
+    age = int(time.time()) - sample["measured_at"]
+    if not -120 <= age <= 900:
+        print(f"vnStat sample age={age}s outside -120..900s. Check host time, vnstatd timezone and last update.",
+              file=sys.stderr)
         return 3
     if args.check:
         print(json.dumps(sample))

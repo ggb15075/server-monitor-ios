@@ -25,8 +25,14 @@ ip() {
 }
 getent() { [ "$*" = 'group vnstat' ]; }
 fake_apt_get() { exit 90; }
-sleep() { exit 91; }
-check_worker() { [ "$6" = --check-config ] || [ "$6" = --check ]; }
+sleep() { [ "$SAMPLE_FAIL" = yes ] || exit 91; }
+check_worker() {
+    if [ "$6" = --check ] && [ "$SAMPLE_FAIL" = yes ]; then
+        echo "vnStat sample age=18000s" >&2
+        return 3
+    fi
+    [ "$6" = --check-config ] || [ "$6" = --check ]
+}
 systemctl() {
     case "$1" in
         --version) echo 'systemd 252' ;;
@@ -99,11 +105,11 @@ class TrafficInstallerTests(unittest.TestCase):
         script = script.replace("export PATH\n", "export PATH\n" + FIXTURES)
         (self.root / "deploy/install.sh").write_bytes(script.encode())
 
-    def execute(self, arg="auto", *, ipv4=IP4, ipv6=IP6, fail_start=False, error=None):
+    def execute(self, arg="auto", *, ipv4=IP4, ipv6=IP6, fail_start=False, error=None, sample_fail=False):
         result = subprocess.run(
             ["sh", "deploy/install.sh", arg], cwd=self.root, timeout=20,
             env=dict(os.environ, IP4=ipv4, IP6=ipv6, FAIL_START="yes" if fail_start else "no",
-                     TEST_PYTHON=Path(sys.executable).as_posix()),
+                     TEST_PYTHON=Path(sys.executable).as_posix(), SAMPLE_FAIL="yes" if sample_fail else "no"),
             encoding="utf-8", errors="replace", capture_output=True)
         self.assertEqual(self.config.read_bytes(), b"unchanged agent")
         self.assertEqual(self.db.read_bytes(), b"unchanged vnstat")
@@ -162,6 +168,12 @@ class TrafficInstallerTests(unittest.TestCase):
         self.execute(error="no device mapping")
         self.execute("ens3")
         self.assertIn("--interface ens3 ", self.service.read_text())
+
+    def test_stale_sample_prints_reason_and_stops_before_any_unit_install(self):
+        result = self.execute(sample_fail=True, error="No usable vnStat sample")
+        self.assertEqual(result.stderr.count("age=18000s"), 2)
+        for path in (self.worker_dir, self.timer, self.service, self.actions):
+            self.assertFalse(path.exists())
 
     def test_first_upload_failure_rolls_back_without_enabling_timer(self):
         self.execute(fail_start=True, error="")
