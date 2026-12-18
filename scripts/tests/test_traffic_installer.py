@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -23,7 +24,7 @@ ip() {
     esac
 }
 getent() { [ "$*" = 'group vnstat' ]; }
-apt-get() { exit 90; }
+fake_apt_get() { exit 90; }
 sleep() { exit 91; }
 check_worker() { [ "$6" = --check-config ] || [ "$6" = --check ]; }
 systemctl() {
@@ -36,18 +37,33 @@ systemctl() {
             [ "$1" != start ] || [ "$FAIL_START" != yes ] ;;
     esac
 }
-# macOS has shasum. Windows MinGit ships only the compatible b2sum CLI.
+# Use real SHA-256 also on macOS and Windows shells without GNU coreutils.
 if ! command -v sha256sum >/dev/null; then
-    if command -v shasum >/dev/null; then
-        sha256sum() { shasum -a 256 "$@"; }
-    else
-        sha256sum() {
-            if [ "$1" = --check ]; then b2sum "$@"; else b2sum -l 256 "$@"; fi
-        }
-    fi
+    printf '%s' "$test_root" > "$test_root/label"
+    sha256sum() { "$TEST_PYTHON" -I -B "$test_root/checksum.py" "$@"; }
 fi
 if ! command -v install >/dev/null; then install() { cp "$3" "$4"; }; fi
 if ! command -v chmod >/dev/null; then chmod() { :; }; fi
+"""
+
+CHECKSUM = r"""
+import hashlib
+from pathlib import Path
+import sys
+root = Path(__file__).parent
+label = (root / 'label').read_text()
+def digest(filename):
+    return hashlib.sha256(Path(filename).read_bytes()).hexdigest()
+if sys.argv[1] == '--check':
+    assert sys.argv[1:4] == ['--check', '--status', '--strict']
+    for line in Path(sys.argv[4]).read_text().splitlines():
+        expected, name = line.split('  ', 1)
+        if expected != digest(root / name.removeprefix(label + '/')):
+            sys.exit(1)
+else:
+    for name in sys.argv[1:]:
+        display = label + '/' + Path(name).relative_to(root).as_posix()
+        sys.stdout.buffer.write((digest(name) + '  ' + display + '\n').encode())
 """
 
 
@@ -70,7 +86,9 @@ class TrafficInstallerTests(unittest.TestCase):
         self.config.write_bytes(b"unchanged agent")
         self.db.write_bytes(b"unchanged vnstat")
         (self.root / "scripts/traffic_worker.py").write_bytes(b"# fixture\n")
+        (self.root / "checksum.py").write_bytes(CHECKSUM.encode())
         script = INSTALLER.read_text(encoding="utf-8")
+        script = script.replace("apt-get ", "fake_apt_get ")
         for prefix in ("/run/", "/sys/", "/opt/", "/etc/"):
             self.assertIn(prefix, script)
             script = script.replace(prefix, "$test_root" + prefix)
@@ -84,7 +102,8 @@ class TrafficInstallerTests(unittest.TestCase):
     def execute(self, arg="auto", *, ipv4=IP4, ipv6=IP6, fail_start=False, error=None):
         result = subprocess.run(
             ["sh", "deploy/install.sh", arg], cwd=self.root, timeout=20,
-            env=dict(os.environ, IP4=ipv4, IP6=ipv6, FAIL_START="yes" if fail_start else "no"),
+            env=dict(os.environ, IP4=ipv4, IP6=ipv6, FAIL_START="yes" if fail_start else "no",
+                     TEST_PYTHON=Path(sys.executable).as_posix()),
             encoding="utf-8", errors="replace", capture_output=True)
         self.assertEqual(self.config.read_bytes(), b"unchanged agent")
         self.assertEqual(self.db.read_bytes(), b"unchanged vnstat")
