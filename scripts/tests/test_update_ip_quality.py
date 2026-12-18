@@ -29,6 +29,7 @@ class BundleTests(unittest.TestCase):
         self.assertEqual(hub, set(web.HUB_MODULES))
         self.assertEqual(worker, set(web.WORKER_MODULES))
         self.assertIn("tcpquality_report.py", hub & worker)
+        self.assertIn("traffic_admin.py", hub)
         self.assertFalse((hub | worker) & {"detect_routes.py", "netquality_route.py", "nexttrace_route.sh"})
         for relative in updater.FILES:
             self.assertTrue((DEPLOY.parents[1] / updater.SOURCE_FILES.get(relative, relative)).is_file(), relative)

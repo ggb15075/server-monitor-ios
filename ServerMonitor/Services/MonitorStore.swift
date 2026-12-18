@@ -12,6 +12,9 @@ final class MonitorStore: ObservableObject {
     @Published private(set) var isDemo = false
     @Published private(set) var tcpReports: [String: TCPQualityReport] = [:]
     @Published private(set) var tcpSummaryStale = false
+    @Published private(set) var trafficReports: [String: TrafficReport] = [:]
+    @Published private(set) var trafficReportsTruncated = false
+    @Published private(set) var canCalibrate = false
     @Published private(set) var cityQuality: [String: IPQualityNode] = [:]
     private var citiesUpdatedAt: Date?
 
@@ -87,6 +90,9 @@ final class MonitorStore: ObservableObject {
             isDemo = false
             clearCities()
             tcpReports = [:]
+            trafficReports = [:]
+            trafficReportsTruncated = false
+            canCalibrate = false
             tcpSummaryStale = false
             nodes = snapshot.nodes
             warningMessage = snapshot.pingWarning
@@ -183,10 +189,14 @@ final class MonitorStore: ObservableObject {
             guard generation == requestGeneration, !Task.isCancelled else { return }
             let reports = status.tcpqualityReports ?? [:]
             if tcpReports != reports { tcpReports = reports }
+            let truncated = status.canRun && status.trafficReportsTruncated == true
+            if trafficReportsTruncated != truncated { trafficReportsTruncated = truncated }
+            updateTraffic(status.trafficReports, admin: status.canRun)
             if tcpSummaryStale { tcpSummaryStale = false }
         } catch {
             guard generation == requestGeneration, !Task.isCancelled else { return }
             if case MonitorError.unauthorized = error, !tcpReports.isEmpty { tcpReports = [:] }
+            invalidateTraffic(error)
             if !tcpSummaryStale { tcpSummaryStale = true }
         }
     }
@@ -209,13 +219,68 @@ final class MonitorStore: ObservableObject {
         } catch {
             guard requestGeneration == generation, !Task.isCancelled else { throw CancellationError() }
             if case MonitorError.unauthorized = error { tcpReports[nodeID] = nil }
+            invalidateTraffic(error, nodeID: nodeID)
             throw error
         }
         guard requestGeneration == generation, !Task.isCancelled else { throw CancellationError() }
         if tcpReports[nodeID] != result.tcpqualityReports?[nodeID] {
             tcpReports[nodeID] = result.tcpqualityReports?[nodeID]
         }
+        updateTraffic(result.trafficReports, admin: result.canRun, nodeID: nodeID)
         return result
+    }
+
+    func calibrate(nodeID: String, calibration: TrafficCalibration, connection: String) async throws {
+        guard let client, !isDemo, connectionID == connection, canCalibrate,
+              trafficReports[nodeID]?.allowsCalibration == true else { throw MonitorError.unauthorized }
+        try await client.calibrate(nodeID: nodeID, calibration: calibration)
+        guard connectionID == connection else { throw CancellationError() }
+        _ = try? await fetchRouteStatus(nodeID: nodeID)
+    }
+
+    private func updateTraffic(_ reports: TrafficReports?, admin: Bool, nodeID: String? = nil) {
+        let permitted = admin && reports?.values != nil
+        if canCalibrate != permitted { canCalibrate = permitted }
+        if !admin {
+            trafficReportsTruncated = false
+            if !trafficReports.isEmpty { trafficReports = [:] }
+            return
+        }
+        // Older hubs omit the extension. Corrupt data should never look like a fresh reading.
+        if let reports, reports.values == nil {
+            invalidateTraffic(MonitorError.invalidResponse, nodeID: nodeID)
+            return
+        }
+        let values = reports?.values ?? [:]
+        if let nodeID {
+            if trafficReports[nodeID] != values[nodeID] { trafficReports[nodeID] = values[nodeID] }
+        } else {
+            // A summary page intentionally omits nodes beyond the first 32.
+            // Keep any detail fetched for those nodes until the next full response.
+            var updated = values
+            if trafficReportsTruncated {
+                let visible = Set(nodes.map(\.id))
+                for (key, report) in trafficReports where visible.contains(key) && values[key] == nil {
+                    updated[key] = report.staleCopy
+                }
+            }
+            if trafficReports != updated { trafficReports = updated }
+        }
+    }
+
+    private func invalidateTraffic(_ error: Error, nodeID: String? = nil) {
+        if case MonitorError.unauthorized = error {
+            canCalibrate = false
+            trafficReportsTruncated = false
+            trafficReports = [:]
+        } else if let nodeID {
+            if let report = trafficReports[nodeID], report.state != .stale {
+                trafficReports[nodeID] = report.staleCopy
+            }
+        } else {
+            let stale = trafficReports.mapValues(\.staleCopy)
+            if trafficReports != stale { trafficReports = stale }
+        }
     }
 
     func fetchIPQuality(nodeID: String) async throws -> IPQualityResponse {
@@ -260,6 +325,15 @@ final class MonitorStore: ObservableObject {
         nodes = DemoData.nodes
         tcpSummaryStale = false
         tcpReports = ["demo-los-angeles": DemoData.tcpQuality]
+        let now = Int(Date().timeIntervalSince1970)
+        trafficReports = [
+            "demo-los-angeles-2": TrafficReport(source: .vnstat, state: .estimated, measuredAt: now,
+                                                 usedBytes: 38_860_000_000, limitBytes: 400_000_000_000,
+                                                 nextReset: now + 864_000, unitBase: 1000),
+            "demo-shanghai": TrafficReport(source: .manual, state: .unlimited, measuredAt: now)
+        ]
+        canCalibrate = false
+        trafficReportsTruncated = false
         errorMessage = nil
         warningMessage = nil
         lastUpdated = Date()
@@ -275,6 +349,9 @@ final class MonitorStore: ObservableObject {
         clearCities()
         nodes = []
         tcpReports = [:]
+        canCalibrate = false
+        trafficReports = [:]
+        trafficReportsTruncated = false
         tcpSummaryStale = false
         isDemo = false
         errorMessage = nil

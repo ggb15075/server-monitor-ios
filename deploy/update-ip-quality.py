@@ -19,12 +19,14 @@ import time
 from urllib.request import ProxyHandler, Request, build_opener
 
 
-VERSION = "1.6.0"
-ASSET_VERSION = "1.6.0"
+VERSION = "1.7.0"
+ASSET_VERSION = "1.7.0"
 FILES = {
     "scripts/ip_quality.py": Path("/opt/yunshao-route-hub/ip_quality.py"),
     "scripts/native_quality.py": Path("/opt/yunshao-route-hub/native_quality.py"),
     "scripts/route_hub.py": Path("/opt/yunshao-route-hub/route_hub.py"),
+    "scripts/traffic_ledger.py": Path("/opt/yunshao-route-hub/traffic_ledger.py"),
+    "scripts/traffic_admin.py": Path("/opt/yunshao-route-hub/traffic_admin.py"),
     "scripts/tcpquality_report.py": Path("/opt/yunshao-route-hub/tcpquality_report.py"),
     "scripts/route_jobs.py": Path("/opt/yunshao-route-hub/route_jobs.py"),
     "assets/routes.js": Path("/srv/yunshao-web/yunshao-routes/routes.js"),
@@ -42,10 +44,10 @@ SOURCE_FILES = {"worker/" + name: "scripts/" + name for name in (
     "route_worker.py", "collect_ip_quality.py", "nodequality_report.py", "tcpquality_report.py", "enroll_agent.py")}
 SOURCE_FILES["alias/upgrade-route-worker.sh"] = "deploy/upgrade-route-worker.sh"
 CUSTOM_PATTERN = r"<!-- yunshao-route-ui-v\d+ -->.*?<!-- /yunshao-route-ui-v\d+ -->"
-FRAGMENT = ('<!-- yunshao-route-ui-v160 -->\n'
-            '<link rel="stylesheet" href="/yunshao-routes/routes.css?v=1.6.0">\n'
-            '<script defer src="/yunshao-routes/routes.js?v=1.6.0"></script>\n'
-            '<!-- /yunshao-route-ui-v160 -->')
+FRAGMENT = ('<!-- yunshao-route-ui-v170 -->\n'
+            '<link rel="stylesheet" href="/yunshao-routes/routes.css?v=1.7.0">\n'
+            '<script defer src="/yunshao-routes/routes.js?v=1.7.0"></script>\n'
+            '<!-- /yunshao-route-ui-v170 -->')
 
 
 def digest(data):
@@ -153,7 +155,7 @@ def main():
     backup = None
     if changed or next_custom != old_custom:
         backup = Path("/var/backups/yunshao-routes") / (
-            datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ") + "-ip-quality-v160")
+            datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ") + "-ip-quality-v170")
         backup.mkdir(parents=True, mode=0o700)
         write(backup / "custom-body-before.json", json.dumps(old_custom, ensure_ascii=False).encode("utf8"))
         for relative, data in previous.items():
@@ -207,7 +209,7 @@ def main():
               "node_count": len(quality["nodes"]),
               "proxycheck_configured": quality.get("configured", {}).get("proxycheck", False),
               "checked_at": datetime.now(timezone.utc).isoformat()}
-    write(source / ".ip-quality-v160-publication.json", json.dumps(result, indent=2).encode())
+    write(source / ".ip-quality-v170-publication.json", json.dumps(result, indent=2).encode())
     print(json.dumps(result))
 
 

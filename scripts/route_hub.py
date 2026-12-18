@@ -30,6 +30,7 @@ import uuid
 from route_jobs import (RouteJobs, JobError, ReportGone, ReportNotFound, official_report_url,
                         WORKER_TASKS, OPTIONAL_TASKS)
 from ip_quality import IPQuality, QualityConfig, QualityError, NativeJobError, public_addresses
+from traffic_ledger import MAX_STATUS_REPORTS, TrafficLedger
 
 
 ROUTE_PATH = "/api/yunshao/routes"
@@ -39,6 +40,7 @@ MAX_NODEQUALITY_BODY = 32 * 1024 * 1024
 MAX_NODEQUALITY_REPORT = 24 * 1024 * 1024
 MAX_AGENT_BODY = 2 * 1024 * 1024
 MAX_RPC_BODY = 16 * 1024 * 1024
+MAX_STATUS_RESPONSE_BYTES = 512 * 1024
 NODE_ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
 REPORT_ID = re.compile(r"[A-Za-z0-9_-]{24,80}\Z")
 
@@ -310,7 +312,7 @@ class KomariRPC:
 class RouteHub:
     def __init__(self, rpc: Any, *, database: TokenDatabase | None = None,
                  clock: Any = utc_now, jobs: RouteJobs | None = None,
-                 quality: IPQuality | None = None):
+                 quality: IPQuality | None = None, traffic: TrafficLedger | None = None):
         self.rpc = rpc
         self.database = database
         self.clock = clock
@@ -318,6 +320,42 @@ class RouteHub:
         self.stop = threading.Event()
         self.jobs = jobs or RouteJobs()
         self.quality = quality
+        self.traffic = traffic
+
+    def traffic_record(self, body: Any) -> None:
+        if self.traffic is None:
+            raise HubError("Metering is offline.")
+        if not isinstance(body, dict) or set(body) != {"token", "interface", "rx_bytes", "tx_bytes", "measured_at"}:
+            raise InvalidReport("Invalid agent reading.")
+        identifier = self.authenticate(body["token"])
+        try:
+            self.traffic.record(identifier, {k: v for k, v in body.items() if k != "token"},
+                                int(self.clock().timestamp()))
+        except ValueError as error:
+            raise InvalidReport("Invalid reading.") from error
+
+    def traffic_calibrate(self, headers: Any, body: Any) -> None:
+        if self.traffic is None:
+            raise HubError("Metering is offline.")
+        if not isinstance(self.rpc.caller("admin:listClients", headers), list):
+            raise Unauthorized("Administrator required.")
+        if not isinstance(body, dict) or set(body) != {
+                "uuid", "used_bytes", "limit_bytes", "direction", "next_reset", "unit_base", "monthly", "timezone"}:
+            raise InvalidReport("Invalid calibration fields.")
+        identifier = body["uuid"]
+        visible = self.rpc.caller("common:getNodes", headers)
+        if (not isinstance(visible, dict) or not isinstance(identifier, str)
+                or not NODE_ID.fullmatch(identifier) or identifier not in visible):
+            raise Unauthorized("Unknown node.")
+        now = int(self.clock().timestamp())
+        if (type(body["monthly"]) is not bool or not isinstance(body["timezone"], str)
+                or not re.fullmatch(r"[a-zA-Z0-9_+./-]{1,64}", body["timezone"])
+                or type(body["next_reset"]) is not int or not now < body["next_reset"] <= now + 370 * 86400):
+            raise InvalidReport("Invalid reset settings.")
+        try:
+            self.traffic.calibrate(identifier, now=now, **{k: v for k, v in body.items() if k != "uuid"})
+        except (ValueError, OverflowError, KeyError, TypeError) as error:
+            raise InvalidReport("Check usage, reset time and vnStat sample freshness.") from error
 
     def quality_access(self, headers: Any, *, administrator: bool = False) -> dict[str, Any]:
         if self.quality is None:
@@ -532,6 +570,17 @@ class RouteHub:
             pass
         result = self.jobs.status(self.clock(), set(visible), identifier)
         result.update({"status": "success", "can_run": can_run})
+        # Billing information is only visible to a panel administrator, scoped to this request.
+        if can_run and self.traffic is not None:
+            try:
+                traffic_nodes = {identifier} if identifier is not None else set(visible)
+                result["traffic_reports"] = self.traffic.reports(
+                    traffic_nodes, int(self.clock().timestamp()))
+                if identifier is None and len(traffic_nodes) > MAX_STATUS_REPORTS:
+                    result["traffic_reports_truncated"] = True
+            except (sqlite3.Error, OSError, ValueError):
+                # An unavailable usage database must not disable unrelated network reports.
+                result["traffic_reports"] = None
         return result
 
     def route_report(self, report_id: str, headers: Any) -> dict[str, Any]:
@@ -641,7 +690,7 @@ class RouteHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         if self.path == "/health":
-            self.respond(200, {"status": "ok", "version": "1.6.0"})
+            self.respond(200, {"status": "ok", "version": "1.7.0"})
             return
         parts = urlsplit(self.path)
         report_match = re.fullmatch(re.escape(ROUTE_PATH) + r"/reports/([A-Za-z0-9_-]+)(/data)?", parts.path)
@@ -683,6 +732,11 @@ class RouteHandler(BaseHTTPRequestHandler):
                 result = self.server.hub.quality_status(self.headers, identifier)
             else:
                 result = self.server.hub.status(self.headers, identifier)
+            if (parts.path == ROUTE_PATH + "/status"
+                    and len(json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+                    > MAX_STATUS_RESPONSE_BYTES):
+                self.respond(502, {"status": "error", "message": "Status response is too large."})
+                return
             self.respond(200, result)
         except Unauthorized:
             self.respond(401, {"status": "error", "message": "请登录面板后查看检测状态。"})
@@ -712,6 +766,7 @@ class RouteHandler(BaseHTTPRequestHandler):
         request_path = urlsplit(self.path).path
         revoke_match = re.fullmatch(re.escape(ROUTE_PATH) + r"/reports/([A-Za-z0-9_-]+)/revoke", request_path)
         if request_path not in {ROUTE_PATH, AGENT_PATH, ROUTE_PATH + "/poll",
+                             ROUTE_PATH + "/traffic/report", ROUTE_PATH + "/traffic/calibrate",
                              ROUTE_PATH + "/run", ROUTE_PATH + "/job-result", ROUTE_PATH + "/heartbeat", ROUTE_PATH + "/nodequality/report",
                              ROUTE_PATH + "/tcpquality/report", ROUTE_PATH + "/ip-quality/run", ROUTE_PATH + "/ip-quality/config",
                              ROUTE_PATH + "/ip-quality/poll", ROUTE_PATH + "/ip-quality/report"} and not revoke_match:
@@ -740,7 +795,8 @@ class RouteHandler(BaseHTTPRequestHandler):
                 raise InvalidReport("Incomplete request body.")
             # Consume the bounded request first. Closing a socket with unread
             # POST data can replace the 403 with a reset on Windows.
-            if (request_path in {ROUTE_PATH + "/run", ROUTE_PATH + "/ip-quality/run", ROUTE_PATH + "/ip-quality/config"}
+            if (request_path in {ROUTE_PATH + "/run", ROUTE_PATH + "/ip-quality/run", ROUTE_PATH + "/ip-quality/config",
+                                ROUTE_PATH + "/traffic/calibrate"}
                     or revoke_match) and not self.same_origin():
                 self.respond(403, {"status": "error", "message": "请从面板内发起检测。"})
                 return
@@ -752,6 +808,12 @@ class RouteHandler(BaseHTTPRequestHandler):
                 self.respond(400, {"status": "error", "message": "独立线路实测已停用。"})
             elif request_path == ROUTE_PATH + "/poll":
                 self.respond(200, self.server.hub.poll(json_object(raw)))
+            elif request_path == ROUTE_PATH + "/traffic/report":
+                self.server.hub.traffic_record(json_object(raw))
+                self.respond(200, {"status": "success"})
+            elif request_path == ROUTE_PATH + "/traffic/calibrate":
+                self.server.hub.traffic_calibrate(self.headers, json_object(raw))
+                self.respond(200, {"status": "success"})
             elif request_path == ROUTE_PATH + "/nodequality/report":
                 self.server.hub.receive_nodequality(json_object(raw))
                 self.respond(200, {"status": "success"})
@@ -801,6 +863,7 @@ def main() -> int:
     for name in ("--nexttrace", "--source", "--cache"):
         parser.add_argument(name, help=argparse.SUPPRESS)
     parser.add_argument("--jobs", type=Path, default=Path("/var/lib/yunshao-route-hub/jobs.db"))
+    parser.add_argument("--traffic-db", type=Path, default=Path("/var/lib/yunshao-route-hub/traffic.db"))
     parser.add_argument("--ip-quality-db", type=Path, default=Path("/var/lib/yunshao-route-hub/ip-quality.db"))
     parser.add_argument("--ip-quality-config", type=Path, default=Path("/var/lib/yunshao-route-hub/ip-quality-config.json"))
     parser.add_argument("--port", type=int, default=25776)
@@ -811,6 +874,7 @@ def main() -> int:
         rpc = KomariRPC(arguments.endpoint, arguments.credentials)
         hub = RouteHub(rpc, database=TokenDatabase(arguments.database) if arguments.database else None,
                        jobs=RouteJobs(arguments.jobs),
+                       traffic=TrafficLedger(arguments.traffic_db),
                        quality=IPQuality(arguments.ip_quality_db, QualityConfig(arguments.ip_quality_config)))
         server = RouteHTTPServer(("127.0.0.1", arguments.port), hub)
     except (HubError, QualityError, OSError, ValueError):

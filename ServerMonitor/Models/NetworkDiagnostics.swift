@@ -107,6 +107,8 @@ struct RouteStatusResponse: Decodable, Equatable {
     var tcpqualityReports: [String: TCPQualityReport]? = nil
     var tcpqualityJobs: [String: RouteJob]? = nil
     var tcpqualitySchedule: TCPQualitySchedule? = nil
+    var trafficReports: TrafficReports? = nil
+    var trafficReportsTruncated: Bool? = nil
 
     func tcpJob(for id: String) -> RouteJob? {
         guard let job = tcpqualityJobs?[id], job.uuid == id, job.direction == "tcpquality" else { return nil }

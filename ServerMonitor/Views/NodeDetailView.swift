@@ -8,6 +8,7 @@ struct NodeDetailView: View {
     @State private var history: [MetricSample] = []
     @State private var isLoadingHistory = false
     @State private var historyError: String?
+    @State private var calibrating = false
 
     private var node: ServerNode? { store.nodes.first { $0.id == nodeID } }
 
@@ -22,7 +23,20 @@ struct NodeDetailView: View {
                         MessageBanner(text: "\(error) 当前显示上次成功获取的数据。", color: .red)
                     }
                     ServerCard(node: node, tcpReport: store.tcpReports[node.id],
-                               tcpSummaryStale: store.tcpSummaryStale)
+                               tcpSummaryStale: store.tcpSummaryStale,
+                               trafficReport: store.trafficReports[node.id])
+                    if store.canCalibrate, let report = store.trafficReports[node.id], report.allowsCalibration {
+                        Button {
+                            calibrating = true
+                        } label: {
+                            Label("校准账期流量", systemImage: "slider.horizontal.3")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .sheet(isPresented: $calibrating) {
+                            TrafficCalibrationView(node: node, report: report, connection: store.connectionID)
+                        }
+                    }
                     NodeNetworkView(node: node)
                     historySection
                     let tasks = FujianProbes(node: node, report: store.tcpReports[node.id]).tasks

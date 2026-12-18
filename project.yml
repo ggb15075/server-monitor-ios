@@ -8,8 +8,8 @@ settings:
     SWIFT_VERSION: '5.0'
     IPHONEOS_DEPLOYMENT_TARGET: '16.0'
     TARGETED_DEVICE_FAMILY: '1,2'
-    MARKETING_VERSION: '1.6.4'
-    CURRENT_PROJECT_VERSION: '16'
+    MARKETING_VERSION: '1.7.0'
+    CURRENT_PROJECT_VERSION: '17'
     CODE_SIGNING_ALLOWED: NO
 targets:
   ServerMonitor:
@@ -35,7 +35,7 @@ targets:
           - UIInterfaceOrientationPortrait
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
-        NSLocalNetworkUsageDescription: 连接你的 NAS Komari 面板，读取服务器监控数据。
+        NSLocalNetworkUsageDescription: 连接你配置的 Komari 面板，读取服务器监控数据。
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
   ServerMonitorTests:

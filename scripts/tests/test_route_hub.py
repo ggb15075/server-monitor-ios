@@ -18,6 +18,8 @@ from urllib.request import Request, urlopen
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPTS))
+from traffic_ledger import TrafficLedger
+
 SPEC = importlib.util.spec_from_file_location("route_hub", SCRIPTS / "route_hub.py")
 hub_module = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(hub_module)
@@ -65,11 +67,20 @@ class FakeRPC:
         return 200, json.dumps({"jsonrpc": "2.0", "id": body.get("id"),
                                 "result": {"status": "success"}}).encode()
 
+    def caller(self, method, headers):
+        authorization = headers.get("Authorization", "")
+        if method == "common:getNodes" and authorization in {"Bearer viewer", "Bearer admin"}:
+            return self.nodes()
+        if method == "admin:listClients" and authorization == "Bearer admin":
+            return []
+        raise hub_module.Unauthorized("denied")
+
 
 class HubHTTPTests(unittest.TestCase):
     def setUp(self):
         self.rpc = FakeRPC()
-        self.hub = hub_module.RouteHub(self.rpc, clock=lambda: NOW)
+        self.traffic = TrafficLedger(":memory:")
+        self.hub = hub_module.RouteHub(self.rpc, clock=lambda: NOW, traffic=self.traffic)
         self.server = hub_module.RouteHTTPServer(("127.0.0.1", 0), self.hub)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
@@ -79,6 +90,7 @@ class HubHTTPTests(unittest.TestCase):
         self.server.shutdown()
         self.server.server_close()
         self.thread.join(timeout=2)
+        self.traffic.close()
 
     def post(self, body, path=hub_module.ROUTE_PATH):
         raw = body if isinstance(body, bytes) else json.dumps(body, ensure_ascii=False).encode()
@@ -116,6 +128,87 @@ class HubHTTPTests(unittest.TestCase):
         finally:
             connection.close()
         self.assertEqual(self.rpc.edits, [])
+
+    def test_traffic_status_is_admin_only_and_uses_node_token_identity(self):
+        sample = {"token": TOKEN, "interface": "ens3", "rx_bytes": 123,
+                  "tx_bytes": 456, "measured_at": int(NOW.timestamp())}
+        self.assertEqual(self.post(sample, hub_module.ROUTE_PATH + "/traffic/report"),
+                         (200, {"status": "success"}))
+        def get_status(role):
+            request = Request(self.origin + hub_module.ROUTE_PATH + "/status",
+                              headers={"Authorization": "Bearer " + role}, method="GET")
+            with urlopen(request, timeout=5) as response:
+                return response.status, json.loads(response.read())
+        _, viewer = get_status("viewer")
+        _, admin = get_status("admin")
+        self.assertNotIn("traffic_reports", viewer)
+        self.assertEqual(admin["traffic_reports"][NODE]["source"], "vnstat")
+        self.assertNotIn(TOKEN, json.dumps(admin))
+        self.assertNotIn("interface", json.dumps(admin))
+
+    def test_native_traffic_calibration_requires_admin_bearer(self):
+        now = int(NOW.timestamp())
+        self.hub.traffic_record({"token": TOKEN, "interface": "ens3", "rx_bytes": 1,
+                                 "tx_bytes": 2, "measured_at": now})
+        plan = {"uuid": NODE, "used_bytes": 10, "limit_bytes": 100, "direction": "sum",
+                "next_reset": now + 3600, "unit_base": 1000, "monthly": False, "timezone": "UTC"}
+
+        def request_for(role):
+            return Request(self.origin + hub_module.ROUTE_PATH + "/traffic/calibrate",
+                           data=json.dumps(plan).encode(), method="POST",
+                           headers={"Content-Type": "application/json", "Authorization": "Bearer " + role})
+
+        with self.assertRaises(HTTPError) as raised:
+            urlopen(request_for("viewer"), timeout=5)
+        self.assertEqual(raised.exception.code, 401)
+        self.assertEqual(self.traffic.reports({NODE}, now)[NODE]["state"], "uncalibrated")
+        with urlopen(request_for("admin"), timeout=5) as response:
+            self.assertEqual(response.status, 200)
+            self.assertEqual(json.loads(response.read()), {"status": "success"})
+        report = self.traffic.reports({NODE}, now)[NODE]
+        self.assertEqual((report["state"], report["used_bytes"]), ("estimated", 10))
+
+    def test_status_response_body_has_a_fixed_size_limit(self):
+        large = {"jobs": "x" * (hub_module.MAX_STATUS_RESPONSE_BYTES + 1)}
+        with patch.object(self.hub, "status", return_value=large):
+            request = Request(self.origin + hub_module.ROUTE_PATH + "/status",
+                              headers={"Authorization": "Bearer admin"}, method="GET")
+            with self.assertRaises(HTTPError) as raised:
+                urlopen(request, timeout=5)
+        self.assertEqual(raised.exception.code, 502)
+        body = raised.exception.read()
+        self.assertLess(len(body), 512)
+        self.assertNotIn(b"x" * 64, body)
+
+    def test_cross_origin_traffic_calibration_is_rejected_without_writing(self):
+        self.hub.traffic_record({"token": TOKEN, "interface": "ens3", "rx_bytes": 1,
+                                 "tx_bytes": 2, "measured_at": int(NOW.timestamp())})
+        plan = {"uuid": NODE, "used_bytes": 10, "limit_bytes": 100, "direction": "sum",
+                "next_reset": int(NOW.timestamp()) + 3600, "unit_base": 1000,
+                "monthly": False, "timezone": "UTC"}
+        raw = json.dumps(plan).encode()
+        request = Request(self.origin + hub_module.ROUTE_PATH + "/traffic/calibrate", data=raw,
+                          headers={"Content-Type": "application/json", "Origin": "https://attacker.invalid",
+                                   "Authorization": "Bearer admin"},
+                          method="POST")
+        with self.assertRaises(HTTPError) as raised:
+            urlopen(request, timeout=5)
+        self.assertEqual(raised.exception.code, 403)
+        self.assertEqual(self.traffic.reports({NODE}, int(NOW.timestamp()))[NODE]["state"], "uncalibrated")
+
+    def test_oversized_traffic_report_is_rejected_before_panel_access(self):
+        self.rpc.fail_nodes = True
+        connection = HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
+        try:
+            connection.putrequest("POST", hub_module.ROUTE_PATH + "/traffic/report")
+            connection.putheader("Content-Type", "application/json")
+            connection.putheader("Content-Length", "8193")
+            connection.endheaders()
+            response = connection.getresponse()
+            self.assertEqual(response.status, 413)
+            response.read()
+        finally:
+            connection.close()
 
     def test_normal_agent_metrics_are_relayed_byte_for_byte(self):
         raw = b'{ "jsonrpc": "2.0", "id": 42, "token": "other-secret", "method": "agent.report", "params": { "cpu": 2.5 } }'

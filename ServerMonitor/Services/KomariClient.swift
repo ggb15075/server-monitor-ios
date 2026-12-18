@@ -130,6 +130,11 @@ actor KomariClient {
         try await diagnostic("status", nodeID: nodeID)
     }
 
+    func calibrate(nodeID: String, calibration: TrafficCalibration) async throws {
+        let _: DiagnosticEnvelopeStatus = try await diagnostic("traffic/calibrate",
+            body: calibration.parameters(nodeID: nodeID))
+    }
+
     func runTCPQuality(nodeID: String) async throws -> RouteRunResponse {
         try await diagnostic("run", body: ["uuid": nodeID, "direction": "tcpquality"])
     }

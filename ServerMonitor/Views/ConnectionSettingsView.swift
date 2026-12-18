@@ -4,7 +4,7 @@ import SwiftUI
 struct ConnectionSettingsView: View {
     @EnvironmentObject private var store: MonitorStore
     @Environment(\.dismiss) private var dismiss
-    @State private var name = "我的 NAS"
+    @State private var name = "我的云主控"
     @State private var address = ""
     @State private var token = ""
     @State private var refreshInterval = 5.0
@@ -34,7 +34,7 @@ struct ConnectionSettingsView: View {
     }
 
     private var config: PanelConfig {
-        PanelConfig(name: name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "我的 NAS" : name.trimmingCharacters(in: .whitespacesAndNewlines), baseURL: address.trimmingCharacters(in: .whitespacesAndNewlines), refreshInterval: refreshInterval)
+        PanelConfig(name: name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "我的云主控" : name.trimmingCharacters(in: .whitespacesAndNewlines), baseURL: address.trimmingCharacters(in: .whitespacesAndNewlines), refreshInterval: refreshInterval)
     }
 
     var body: some View {
@@ -46,7 +46,7 @@ struct ConnectionSettingsView: View {
                             .font(.system(size: 28)).foregroundColor(MonitorStyle.mint)
                         VStack(alignment: .leading, spacing: 4) {
                             Text("连接 Komari").font(.headline)
-                            Text("从 NAS 读取服务器监控数据").font(.caption).foregroundColor(.secondary)
+                            Text("从云主控读取服务器监控数据").font(.caption).foregroundColor(.secondary)
                         }
                     }.padding(.vertical, 8)
                 }
@@ -74,7 +74,7 @@ struct ConnectionSettingsView: View {
                 } header: {
                     Text("数据更新")
                 } footer: {
-                    Text("App 在前台时自动刷新。网络探测与历史记录由 NAS 后端持续采集。")
+                    Text("App 在前台时自动刷新。网络探测与历史记录由云主控与 Agent 持续采集。")
                 }
                 Section {
                     Button {

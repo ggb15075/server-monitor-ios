@@ -22,11 +22,14 @@ struct DashboardView: View {
                     if let warning = store.warningMessage {
                         MessageBanner(text: warning)
                     }
+                    if store.trafficReportsTruncated {
+                        MessageBanner(text: "流量摘要为控制响应大小只显示前 32 台。打开节点详情可查看其单台状态。")
+                    }
                     if store.nodes.isEmpty {
                         if store.isLoading {
                             VStack(spacing: 14) {
                                 ProgressView()
-                                Text("正在读取 NAS 监控数据…").font(.subheadline).foregroundColor(.secondary)
+                                Text("正在读取云主控监控数据…").font(.subheadline).foregroundColor(.secondary)
                             }.frame(maxWidth: .infinity).padding(.vertical, 80)
                         } else if store.config.baseURL.isEmpty && !store.isDemo {
                             welcome
@@ -146,13 +149,13 @@ struct DashboardView: View {
                 .frame(width: 82, height: 82)
                 .background(MonitorStyle.mint.opacity(0.08), in: RoundedRectangle(cornerRadius: 22))
             VStack(alignment: .leading, spacing: 8) {
-                Text("连接你的 NAS")
+                Text("连接云主控")
                     .font(.title2.bold())
-                Text("将 NAS 上的 Komari 面板连到云哨，即可随时查看服务器状态、流量和网络质量。")
+                Text("将已运行的 Komari 面板连到云哨，即可随时查看服务器状态、流量和网络质量。")
                     .font(.subheadline).foregroundColor(.secondary).lineSpacing(4)
             }
             VStack(alignment: .leading, spacing: 12) {
-                welcomeStep("1", "在 NAS Docker 中运行 Komari")
+                welcomeStep("1", "在云主控运行 Komari")
                 welcomeStep("2", "在服务器安装采集 Agent")
                 welcomeStep("3", "填入面板地址，开始监控")
             }
@@ -256,8 +259,8 @@ struct CityDashboardGrid: View {
             NavigationLink {
                 NodeDetailView(nodeID: node.id)
             } label: {
-                CityNodeCard(node: node, tcpReport: report,
-                           tcpSummaryStale: store.tcpSummaryStale)
+                CityNodeCard(node: node, tcpReport: report, tcpSummaryStale: store.tcpSummaryStale,
+                             trafficReport: store.trafficReports[node.id])
             }
             .accessibilityIdentifier("node-" + node.id)
             .buttonStyle(.plain)
@@ -318,6 +321,7 @@ private struct CityNodeCard: View {
     let node: ServerNode
     let tcpReport: TCPQualityReport?
     let tcpSummaryStale: Bool
+    let trafficReport: TrafficReport?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
@@ -345,19 +349,8 @@ private struct CityNodeCard: View {
                 rate("arrow.up", node.uploadBytesPerSecond, MonitorStyle.mint)
                 rate("arrow.down", node.downloadBytesPerSecond, MonitorStyle.blue)
             }
-            if let quota = TrafficQuota(node: node) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("流量配额").font(.system(size: 10)).foregroundColor(.secondary)
-                    Text("\(MonitorFormat.bytes(quota.used)) / \(MonitorFormat.bytes(quota.limit))")
-                        .font(.system(size: 11, weight: .semibold, design: .rounded))
-                        .lineLimit(1).minimumScaleFactor(0.75)
-                    if let fraction = quota.fractionUsed {
-                        ProgressView(value: fraction)
-                            .progressViewStyle(.linear)
-                            .tint(fraction >= 1 ? MonitorStyle.orange : MonitorStyle.mint)
-                            .accessibilityHidden(true)
-                    }
-                }.frame(maxWidth: .infinity, alignment: .leading)
+            if let traffic = TrafficSummary(node: node, report: trafficReport) {
+                TrafficSummaryView(traffic: traffic, compact: true)
             }
             Divider()
             FujianProbePanel(node: node, report: tcpReport, stale: tcpSummaryStale, compact: true)

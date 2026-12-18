@@ -256,10 +256,49 @@ struct DashboardRouteBadges: View {
     }
 }
 
+struct TrafficSummaryView: View {
+    let traffic: TrafficSummary
+    let compact: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(traffic.title).font(.system(size: 10)).foregroundColor(.secondary)
+            Text(traffic.value)
+                .font(.system(size: compact ? 11 : 13, weight: .semibold, design: .rounded))
+                .foregroundColor(traffic.warning ? MonitorStyle.orange : .primary)
+                .lineLimit(1).minimumScaleFactor(0.75)
+            if let fraction = traffic.fraction {
+                ProgressView(value: fraction)
+                    .progressViewStyle(.linear)
+                    .tint(fraction >= 1 ? MonitorStyle.orange : MonitorStyle.mint)
+                    .accessibilityHidden(true)
+            }
+            if let counters = traffic.agentCounters {
+                Text("探针累计 / 面板配额").font(.system(size: 10)).foregroundColor(.secondary)
+                Text(counters).font(.system(size: 11, weight: .semibold, design: .rounded))
+                    .lineLimit(1).minimumScaleFactor(0.75)
+            }
+            if !compact {
+                Group {
+                    if let note = traffic.note { Text(note) }
+                    if let measured = traffic.measuredAt {
+                        Text("采集时间（本地） \(measured.formatted(date: .numeric, time: .shortened))")
+                    }
+                    if let reset = traffic.resetAt {
+                        Text("下次重置（本地） \(reset.formatted(date: .numeric, time: .shortened))")
+                    }
+                }.font(.system(size: 11)).foregroundColor(.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
 struct ServerCard: View {
     let node: ServerNode
     let tcpReport: TCPQualityReport?
     let tcpSummaryStale: Bool
+    let trafficReport: TrafficReport?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 13) {
@@ -295,7 +334,7 @@ struct ServerCard: View {
             HStack(spacing: 9) {
                 PairStat(firstIcon: "arrow.up", first: MonitorFormat.speed(node.uploadBytesPerSecond), secondIcon: "arrow.down", second: MonitorFormat.speed(node.downloadBytesPerSecond), color: MonitorStyle.mint)
                 Divider()
-                PairStat(firstIcon: "arrow.up.to.line", first: MonitorFormat.bytes(node.totalUploadBytes), secondIcon: "arrow.down.to.line", second: MonitorFormat.bytes(node.totalDownloadBytes))
+                PairStat(firstIcon: "arrow.up.to.line", first: TrafficSummary.amount(node.totalUploadBytes), secondIcon: "arrow.down.to.line", second: TrafficSummary.amount(node.totalDownloadBytes))
                 Divider()
                 PairStat(firstIcon: "calendar", first: MonitorFormat.expiry(node.expiresAt), secondIcon: "creditcard", second: MonitorFormat.price(node), color: MonitorStyle.mint)
                 Divider()
@@ -312,18 +351,8 @@ struct ServerCard: View {
                     .foregroundColor(node.isOnline ? MonitorStyle.mint : .secondary)
             }
             .font(.system(size: 10)).foregroundColor(.secondary)
-            if let limit = node.trafficLimitBytes, limit > 0 {
-                VStack(spacing: 6) {
-                    HStack {
-                        Text("累计流量 / 配额")
-                        Spacer()
-                        Text("\(MonitorFormat.bytes(node.trafficUsedBytes)) / \(MonitorFormat.bytes(limit))")
-                    }.font(.system(size: 10)).foregroundColor(.secondary)
-                    SegmentedBar(percent: node.trafficUsedBytes.map { $0 / limit * 100 }, color: MonitorStyle.mint, count: 30)
-                    if node.trafficUsedBytes == nil {
-                        Text("探针累计用量未提供").font(.system(size: 9)).foregroundColor(.secondary).frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                }
+            if let traffic = TrafficSummary(node: node, report: trafficReport) {
+                TrafficSummaryView(traffic: traffic, compact: false)
             }
             Divider()
             FujianProbePanel(node: node, report: tcpReport, stale: tcpSummaryStale, compact: false)

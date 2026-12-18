@@ -30,7 +30,8 @@ def write(path, value, mode=0o600):
     temporary.replace(path)
 
 
-HUB_MODULES = ('route_hub.py', 'route_jobs.py', 'ip_quality.py', 'native_quality.py', 'tcpquality_report.py')
+HUB_MODULES = ('route_hub.py', 'route_jobs.py', 'ip_quality.py', 'native_quality.py', 'tcpquality_report.py',
+               'traffic_ledger.py', 'traffic_admin.py')
 WORKER_MODULES = ('route_worker.py', 'enroll_agent.py', 'collect_ip_quality.py',
                   'nodequality_report.py', 'tcpquality_report.py')
 
@@ -129,7 +130,7 @@ def main():
         compile((source/'scripts'/filename).read_text(encoding='utf8'), filename, 'exec')
     run('sh', '-n', str(source/'deploy/upgrade-route-worker.sh'))
     run('bash', '-n', str(source/'deploy/install.sh'))
-    backup = Path('/var/backups/yunshao-routes') / datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ-web-v160')
+    backup = Path('/var/backups/yunshao-routes') / datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ-web-v170')
     backup.mkdir(parents=True, mode=0o700)
     snapshots = [caddy, Path('/opt/yunshao-route-hub'), Path('/srv/yunshao-web/yunshao-routes'),
                  Path('/etc/systemd/system/yunshao-route-hub.service')]
@@ -168,10 +169,10 @@ def main():
     files[Path('/etc/systemd/system/yunshao-route-hub.service')] = (
         (source/'deploy/yunshao-route-hub.service').read_bytes(), 0o644)
     install_files(files, caddy, backup)
-    fragment = ('<!-- yunshao-route-ui-v160 -->\n'
-                '<link rel="stylesheet" href="/yunshao-routes/routes.css?v=1.6.0">\n'
-                '<script defer src="/yunshao-routes/routes.js?v=1.6.0"></script>\n'
-                '<!-- /yunshao-route-ui-v160 -->')
+    fragment = ('<!-- yunshao-route-ui-v170 -->\n'
+                '<link rel="stylesheet" href="/yunshao-routes/routes.css?v=1.7.0">\n'
+                '<script defer src="/yunshao-routes/routes.js?v=1.7.0"></script>\n'
+                '<!-- /yunshao-route-ui-v170 -->')
     custom = re.sub(r'<!-- yunshao-route-ui-v\d+ -->.*?<!-- /yunshao-route-ui-v\d+ -->',
                     '', custom, flags=re.S).rstrip() + '\n' + fragment
     rpc.call('admin:editSettings', {'custom_body': custom})

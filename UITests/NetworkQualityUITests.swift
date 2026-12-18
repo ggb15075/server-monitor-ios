@@ -29,8 +29,10 @@ final class NetworkQualityUITests: XCTestCase {
         XCTAssertTrue(second.isHittable)
         let quotaDescription = first.label
         XCTAssertTrue(quotaDescription.contains("流量配额"), quotaDescription)
-        XCTAssertTrue(quotaDescription.contains("2.60 GB / 373 GB"), quotaDescription)
+        XCTAssertTrue(quotaDescription.contains("2.60 GiB / 373 GiB"), quotaDescription)
         XCTAssertFalse(second.label.contains("流量配额"))
+        XCTAssertTrue(second.label.contains("估算用量"), second.label)
+        XCTAssertTrue(second.label.contains("38.86 GB / 400 GB"), second.label)
         try capture("CityTrafficQuota.png")
 
         let sanJose = element("city-美国 · 圣何塞")
@@ -50,7 +52,11 @@ final class NetworkQualityUITests: XCTestCase {
         let shanghai = element("city-中国 · 上海")
         scrollToHeader(shanghai, in: app)
         try capture("CitySingleServer.png")
-        let single = element("node-demo-shanghai").frame
+        let shanghaiNode = element("node-demo-shanghai")
+        XCTAssertTrue(shanghaiNode.label.contains("累计流量"), shanghaiNode.label)
+        XCTAssertTrue(shanghaiNode.label.contains("6 GiB") && shanghaiNode.label.contains("12 GiB"), shanghaiNode.label)
+        XCTAssertFalse(shanghaiNode.label.contains("流量配额"))
+        let single = shanghaiNode.frame
         let next = element("city-日本 · 东京").frame
         XCTAssertLessThanOrEqual(shanghai.frame.maxY, single.minY)
         XCTAssertEqual(single.minX, a.minX, accuracy: 3)
