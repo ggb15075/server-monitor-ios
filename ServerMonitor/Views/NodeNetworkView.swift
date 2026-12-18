@@ -249,7 +249,8 @@ struct NodeNetworkView: View {
                 Spacer(minLength: 4)
                 Text(source?.statusTitle ?? "未知").font(.system(size: 9)).foregroundColor(.secondary)
             }
-            if source?.isStale() == true || ["error", "ip_mismatch"].contains(source?.status ?? "") {
+            if source?.isStale(maximumAge: quality?.schedule?.ipQualityMaximumAge ?? 90 * 60) == true ||
+                ["error", "ip_mismatch"].contains(source?.status ?? "") {
                 note(source?.hasData == true ? "旧值 · 本次未获得有效新结果，下方保留上次成功数据。" : "本次未获得有效结果，属性未知。", color: .orange)
             }
             if key == "native" {

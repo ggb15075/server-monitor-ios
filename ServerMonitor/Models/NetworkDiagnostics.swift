@@ -7,6 +7,8 @@ struct DiagnosticSchedule: Decodable, Equatable {
     var nextRunAt: String?
     var enabled: Bool?
 
+    var ipQualityMaximumAge: TimeInterval { intervalSeconds == 86_400 ? 25 * 60 * 60 : 90 * 60 }
+
     var ipQualityScheduleLabel: String {
         if enabled == false { return "自动检测未启用" }
         if let dailyAt, dailyAt.range(of: #"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$"#, options: .regularExpression) != nil {
@@ -228,10 +230,10 @@ struct IPQualitySource: Decodable, Equatable {
     var statusTitle: String { DiagnosticStatus.title(status ?? "unknown") }
     var hasData: Bool { data != nil && (status == "ok" || KomariDate.parse(lastSuccessAt) != nil) }
 
-    func isStale(at date: Date = Date()) -> Bool {
+    func isStale(at date: Date = Date(), maximumAge: TimeInterval = 90 * 60) -> Bool {
         if stale == true { return true }
         guard let time = KomariDate.parse(lastSuccessAt) ?? KomariDate.parse(checkedAt) else { return false }
-        return date.timeIntervalSince(time) > 90 * 60
+        return date.timeIntervalSince(time) > maximumAge
     }
 }
 
@@ -307,6 +309,7 @@ enum DiagnosticStatus {
         case "ip_mismatch": return "出口 IP 不匹配"
         case "not_configured": return "未配置"
         case "not_supported": return "未接入"
+        case "not_checked": return "尚未检测"
         case "no_address": return "暂无可查询公网 IP"
         default: return "未知"
         }
