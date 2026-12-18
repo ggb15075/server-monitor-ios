@@ -1,50 +1,18 @@
-# 七台已有 VPS 的流量采集器
+# VPS 流量采集器通用命令
 
-请先确认主控接收端已升级到 1.7.0，再在每台 VPS 的 root 终端执行一次。上海主控自身无需安装。适用于已安装云哨 Agent 的 Debian 12 或 13，需有 curl、iproute2、Python 3、systemd 和 HTTPS 面板配置。每条命令相同，由各机本地配置识别节点，不要把任何密钥贴到终端命令或聊天中。
+## 安装或续装
 
-命令锁定[采集器提交 bf442729cd](https://github.com/ggb15075/server-monitor-ios/commit/bf442729cd9aa333cea39404bf3abc98c6289e9e)。两个文件均通过 SHA-256 校验后才运行。脚本自动选择唯一有设备映射的默认路由网卡。请核对打印的网卡名与商家计费口一致。若有歧义会停止，确认后可将末尾的 `auto` 改为真实接口名。缺少 vnStat 时会通过 apt 安装，首次采样可能需要约六分钟。
+主控接收端升级到 1.7.0 后，在每台尚未上报的 VPS 的 root 终端执行同一条命令。已正常上报的机器和上海主控无需执行。在 Debian 12 或 13 上，需要已配置 HTTPS 的云哨 Agent、curl、iproute2、Python 3 和 systemd。采集器通过本机 Agent 配置识别节点，无需粘贴任何密钥。
 
-## VPS 1
-
-```sh
-(set -eu; umask 077; [ "$(id -u)" = 0 ] || { echo "Run as root"; exit 1; }; d=$(mktemp -d); trap 'rm -rf -- "$d"' EXIT; cd "$d"; mkdir deploy scripts; url=https://raw.githubusercontent.com/ggb15075/server-monitor-ios/bf442729cd9aa333cea39404bf3abc98c6289e9e; for f in deploy/install-traffic-worker.sh scripts/traffic_worker.py; do curl -qfsSL --proto '=https' --proto-redir '=https' --retry 2 --connect-timeout 15 --max-time 90 "$url/$f" -o "$f"; done; printf '%s\n' 'faa6133088ef4485fa74a80a7a560448428d1982ba5f3abfea0ab753797fc7b5  deploy/install-traffic-worker.sh' '26c13c6101f30c07cd520795aa4d188ff09fccbddcdd57a96251d924fdc1db3c  scripts/traffic_worker.py' | sha256sum -c --strict -; sh deploy/install-traffic-worker.sh auto)
-```
-
-## VPS 2
+如果旧版提示 `No vnStat sample after six minutes`，可直接运行下方命令。修正版按系统时区读取 vnStat，无需调整时区、卸载软件或重建数据库。已有正常安装会受到保护。
 
 ```sh
-(set -eu; umask 077; [ "$(id -u)" = 0 ] || { echo "Run as root"; exit 1; }; d=$(mktemp -d); trap 'rm -rf -- "$d"' EXIT; cd "$d"; mkdir deploy scripts; url=https://raw.githubusercontent.com/ggb15075/server-monitor-ios/bf442729cd9aa333cea39404bf3abc98c6289e9e; for f in deploy/install-traffic-worker.sh scripts/traffic_worker.py; do curl -qfsSL --proto '=https' --proto-redir '=https' --retry 2 --connect-timeout 15 --max-time 90 "$url/$f" -o "$f"; done; printf '%s\n' 'faa6133088ef4485fa74a80a7a560448428d1982ba5f3abfea0ab753797fc7b5  deploy/install-traffic-worker.sh' '26c13c6101f30c07cd520795aa4d188ff09fccbddcdd57a96251d924fdc1db3c  scripts/traffic_worker.py' | sha256sum -c --strict -; sh deploy/install-traffic-worker.sh auto)
+(set -eu; umask 077; [ "$(id -u)" = 0 ] || { echo "Run as root"; exit 1; }; d=$(mktemp -d); trap 'rm -rf -- "$d"' EXIT; cd "$d"; mkdir deploy scripts; url=https://raw.githubusercontent.com/ggb15075/server-monitor-ios/03f63ba8e47ee998e4b2340f9630295196ee557b; for f in deploy/install-traffic-worker.sh scripts/traffic_worker.py; do curl -qfsSL --proto '=https' --proto-redir '=https' --retry 2 --connect-timeout 15 --max-time 90 "$url/$f" -o "$f"; done; printf '%s\n' 'a20a3b2b8ccd1a81eee5fd8d70dbc43a4fc74588c2c11f1c4cb0aeb4a542fda5  deploy/install-traffic-worker.sh' '588143ec813ec9755107ed24bc2611b1354b67277ca013a928737995b614b519  scripts/traffic_worker.py' | sha256sum -c --strict -; sh deploy/install-traffic-worker.sh auto)
 ```
 
-## VPS 3
+命令固定到[采集器提交 03f63ba8e4](https://github.com/ggb15075/server-monitor-ios/commit/03f63ba8e47ee998e4b2340f9630295196ee557b)，两个文件均通过 SHA-256 校验后才运行。脚本只自动选择唯一有设备映射的默认路由网卡。请核对打印的网卡名与商家计费口一致。存在歧义时会停止，确认后可将末尾的 `auto` 改为实际接口名。缺少 vnStat 时会通过 apt 安装，首次采样最多等待约六分钟。
 
-```sh
-(set -eu; umask 077; [ "$(id -u)" = 0 ] || { echo "Run as root"; exit 1; }; d=$(mktemp -d); trap 'rm -rf -- "$d"' EXIT; cd "$d"; mkdir deploy scripts; url=https://raw.githubusercontent.com/ggb15075/server-monitor-ios/bf442729cd9aa333cea39404bf3abc98c6289e9e; for f in deploy/install-traffic-worker.sh scripts/traffic_worker.py; do curl -qfsSL --proto '=https' --proto-redir '=https' --retry 2 --connect-timeout 15 --max-time 90 "$url/$f" -o "$f"; done; printf '%s\n' 'faa6133088ef4485fa74a80a7a560448428d1982ba5f3abfea0ab753797fc7b5  deploy/install-traffic-worker.sh' '26c13c6101f30c07cd520795aa4d188ff09fccbddcdd57a96251d924fdc1db3c  scripts/traffic_worker.py' | sha256sum -c --strict -; sh deploy/install-traffic-worker.sh auto)
-```
-
-## VPS 4
-
-```sh
-(set -eu; umask 077; [ "$(id -u)" = 0 ] || { echo "Run as root"; exit 1; }; d=$(mktemp -d); trap 'rm -rf -- "$d"' EXIT; cd "$d"; mkdir deploy scripts; url=https://raw.githubusercontent.com/ggb15075/server-monitor-ios/bf442729cd9aa333cea39404bf3abc98c6289e9e; for f in deploy/install-traffic-worker.sh scripts/traffic_worker.py; do curl -qfsSL --proto '=https' --proto-redir '=https' --retry 2 --connect-timeout 15 --max-time 90 "$url/$f" -o "$f"; done; printf '%s\n' 'faa6133088ef4485fa74a80a7a560448428d1982ba5f3abfea0ab753797fc7b5  deploy/install-traffic-worker.sh' '26c13c6101f30c07cd520795aa4d188ff09fccbddcdd57a96251d924fdc1db3c  scripts/traffic_worker.py' | sha256sum -c --strict -; sh deploy/install-traffic-worker.sh auto)
-```
-
-## VPS 5
-
-```sh
-(set -eu; umask 077; [ "$(id -u)" = 0 ] || { echo "Run as root"; exit 1; }; d=$(mktemp -d); trap 'rm -rf -- "$d"' EXIT; cd "$d"; mkdir deploy scripts; url=https://raw.githubusercontent.com/ggb15075/server-monitor-ios/bf442729cd9aa333cea39404bf3abc98c6289e9e; for f in deploy/install-traffic-worker.sh scripts/traffic_worker.py; do curl -qfsSL --proto '=https' --proto-redir '=https' --retry 2 --connect-timeout 15 --max-time 90 "$url/$f" -o "$f"; done; printf '%s\n' 'faa6133088ef4485fa74a80a7a560448428d1982ba5f3abfea0ab753797fc7b5  deploy/install-traffic-worker.sh' '26c13c6101f30c07cd520795aa4d188ff09fccbddcdd57a96251d924fdc1db3c  scripts/traffic_worker.py' | sha256sum -c --strict -; sh deploy/install-traffic-worker.sh auto)
-```
-
-## VPS 6
-
-```sh
-(set -eu; umask 077; [ "$(id -u)" = 0 ] || { echo "Run as root"; exit 1; }; d=$(mktemp -d); trap 'rm -rf -- "$d"' EXIT; cd "$d"; mkdir deploy scripts; url=https://raw.githubusercontent.com/ggb15075/server-monitor-ios/bf442729cd9aa333cea39404bf3abc98c6289e9e; for f in deploy/install-traffic-worker.sh scripts/traffic_worker.py; do curl -qfsSL --proto '=https' --proto-redir '=https' --retry 2 --connect-timeout 15 --max-time 90 "$url/$f" -o "$f"; done; printf '%s\n' 'faa6133088ef4485fa74a80a7a560448428d1982ba5f3abfea0ab753797fc7b5  deploy/install-traffic-worker.sh' '26c13c6101f30c07cd520795aa4d188ff09fccbddcdd57a96251d924fdc1db3c  scripts/traffic_worker.py' | sha256sum -c --strict -; sh deploy/install-traffic-worker.sh auto)
-```
-
-## VPS 7
-
-```sh
-(set -eu; umask 077; [ "$(id -u)" = 0 ] || { echo "Run as root"; exit 1; }; d=$(mktemp -d); trap 'rm -rf -- "$d"' EXIT; cd "$d"; mkdir deploy scripts; url=https://raw.githubusercontent.com/ggb15075/server-monitor-ios/bf442729cd9aa333cea39404bf3abc98c6289e9e; for f in deploy/install-traffic-worker.sh scripts/traffic_worker.py; do curl -qfsSL --proto '=https' --proto-redir '=https' --retry 2 --connect-timeout 15 --max-time 90 "$url/$f" -o "$f"; done; printf '%s\n' 'faa6133088ef4485fa74a80a7a560448428d1982ba5f3abfea0ab753797fc7b5  deploy/install-traffic-worker.sh' '26c13c6101f30c07cd520795aa4d188ff09fccbddcdd57a96251d924fdc1db3c  scripts/traffic_worker.py' | sha256sum -c --strict -; sh deploy/install-traffic-worker.sh auto)
-```
+如果持续提示 `sample age=…s`，请核对系统时间、vnstatd 的时区与数据库最后更新时间。正数表示样本早于当前时间，负数表示晚于当前时间。超过 900 秒或超前 120 秒以上的样本会被拒绝。
 
 ## 验收和移除
 
@@ -59,5 +27,5 @@ systemctl is-active yunshao-traffic.timer && systemctl show yunshao-traffic.serv
 需要卸载时在对应主机执行下面一行，仅移除本采集器，保留 vnStat 数据库、系统软件包和 Agent。文件被手工改过时会拒绝卸载。
 
 ```sh
-(set -eu; umask 077; [ "$(id -u)" = 0 ] || { echo "Run as root"; exit 1; }; d=$(mktemp -d); trap 'rm -rf -- "$d"' EXIT; cd "$d"; mkdir deploy scripts; url=https://raw.githubusercontent.com/ggb15075/server-monitor-ios/bf442729cd9aa333cea39404bf3abc98c6289e9e; for f in deploy/install-traffic-worker.sh scripts/traffic_worker.py; do curl -qfsSL --proto '=https' --proto-redir '=https' --retry 2 --connect-timeout 15 --max-time 90 "$url/$f" -o "$f"; done; printf '%s\n' 'faa6133088ef4485fa74a80a7a560448428d1982ba5f3abfea0ab753797fc7b5  deploy/install-traffic-worker.sh' '26c13c6101f30c07cd520795aa4d188ff09fccbddcdd57a96251d924fdc1db3c  scripts/traffic_worker.py' | sha256sum -c --strict -; sh deploy/install-traffic-worker.sh --remove)
+(set -eu; umask 077; [ "$(id -u)" = 0 ] || { echo "Run as root"; exit 1; }; d=$(mktemp -d); trap 'rm -rf -- "$d"' EXIT; cd "$d"; mkdir deploy scripts; url=https://raw.githubusercontent.com/ggb15075/server-monitor-ios/03f63ba8e47ee998e4b2340f9630295196ee557b; for f in deploy/install-traffic-worker.sh scripts/traffic_worker.py; do curl -qfsSL --proto '=https' --proto-redir '=https' --retry 2 --connect-timeout 15 --max-time 90 "$url/$f" -o "$f"; done; printf '%s\n' 'a20a3b2b8ccd1a81eee5fd8d70dbc43a4fc74588c2c11f1c4cb0aeb4a542fda5  deploy/install-traffic-worker.sh' '588143ec813ec9755107ed24bc2611b1354b67277ca013a928737995b614b519  scripts/traffic_worker.py' | sha256sum -c --strict -; sh deploy/install-traffic-worker.sh --remove)
 ```
