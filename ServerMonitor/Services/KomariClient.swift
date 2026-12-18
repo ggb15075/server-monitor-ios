@@ -170,6 +170,14 @@ actor KomariClient {
         try await diagnostic("run", body: ["uuid": nodeID, "direction": "tcpquality"])
     }
 
+    func runSpeedTest(nodeID: String, options: SpeedOptions, requestID: UUID) async throws -> RouteRunResponse {
+        try Task.checkCancellation()
+        return try await diagnostic("run", body: [
+            "uuid": nodeID, "direction": "speedtest", "options": options.parameters,
+            "request_id": requestID.uuidString.lowercased()
+        ])
+    }
+
     func ipQuality(nodeID: String? = nil) async throws -> IPQualityResponse {
         try await diagnostic("ip-quality", nodeID: nodeID)
     }

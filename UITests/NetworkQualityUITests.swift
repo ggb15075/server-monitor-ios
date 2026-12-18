@@ -8,6 +8,30 @@ final class NetworkQualityUITests: XCTestCase {
         XCUIDevice.shared.orientation = .portrait
     }
 
+    func testManualSpeedTabPreservesOtherTabsAndNeverSubmitsInDemo() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["--demo-node-detail"]
+        app.launch()
+        let tabs = app.segmentedControls.firstMatch
+        XCTAssertTrue(tabs.buttons["三网质量"].waitForExistence(timeout: 12))
+        XCTAssertTrue(tabs.buttons["三网质量"].isSelected)
+        let speed = tabs.buttons["单线程测速"]
+        XCTAssertLessThan(tabs.buttons["三网质量"].frame.midX, speed.frame.midX)
+        XCTAssertLessThan(speed.frame.midX, tabs.buttons["IP 质量"].frame.midX)
+        speed.tap()
+        let run = app.buttons["speedtest-run"]
+        XCTAssertTrue(run.waitForExistence(timeout: 8))
+        XCTAssertFalse(run.isEnabled)
+        XCTAssertTrue(app.buttons["nodequality-report"].exists)
+        let filter = app.buttons["speedtest-carrier-电信"]
+        if !filter.isHittable { app.swipeUp() }
+        XCTAssertTrue(filter.waitForExistence(timeout: 5))
+        if filter.isHittable {
+            filter.tap()
+            XCTAssertTrue(filter.isSelected)
+        }
+    }
+
     func testDashboardShowsFullWidthCitiesWithTwoColumnsOfServersAndFujianProbes() throws {
         let app = XCUIApplication()
         app.launchArguments = ["--demo"]
@@ -284,7 +308,7 @@ final class NetworkQualityUITests: XCTestCase {
         XCTAssertTrue(report.isEnabled)
         XCTAssertEqual(app.buttons.matching(identifier: "nodequality-report").count, 1)
         XCTAssertLessThan(report.frame.maxY, tabs.frame.minY)
-        XCTAssertEqual(tabs.buttons.count, 2)
+        XCTAssertEqual(tabs.buttons.count, 3)
         XCTAssertTrue(tabs.buttons["三网质量"].isSelected)
         XCTAssertFalse(app.staticTexts["线路实测"].exists)
         XCTAssertFalse(app.buttons["nodequality-run"].isEnabled)

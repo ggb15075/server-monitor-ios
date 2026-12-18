@@ -45,6 +45,7 @@ struct RouteJob: Decodable, Equatable, Identifiable {
         switch direction {
         case "nodequality": return "完整检测报告"
         case "tcpquality": return "三网质量"
+        case "speedtest": return "单线程测速"
         case "forward": return "去程"
         case "return": return "回程"
         default: return "网络检测"
@@ -109,6 +110,22 @@ struct RouteStatusResponse: Decodable, Equatable {
     var tcpqualitySchedule: TCPQualitySchedule? = nil
     var trafficReports: TrafficReports? = nil
     var trafficReportsTruncated: Bool? = nil
+
+    var speedtestAvailable: [String]? = nil
+    var speedtestExcluded: Bool? = nil
+    var speedtestJobs: [String: RouteJob]? = nil
+    var speedtestReports: [String: SpeedReport]? = nil
+
+    func speedJob(for id: String) -> RouteJob? {
+        guard let job = speedtestJobs?[id], job.uuid == id, job.direction == "speedtest" else { return nil }
+        return job
+    }
+
+    func allowsSpeedTest(for id: String) -> Bool {
+        canRun && speedtestExcluded == false && speedtestAvailable?.contains(id) == true &&
+        speedJob(for: id)?.isActive != true && tcpJob(for: id)?.isActive != true &&
+        nodeQualityJob(for: id)?.isActive != true
+    }
 
     func tcpJob(for id: String) -> RouteJob? {
         guard let job = tcpqualityJobs?[id], job.uuid == id, job.direction == "tcpquality" else { return nil }

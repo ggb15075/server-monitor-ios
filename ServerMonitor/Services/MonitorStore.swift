@@ -265,6 +265,14 @@ final class MonitorStore: ObservableObject {
         return result
     }
 
+    func runSpeedTest(nodeID: String, options: SpeedOptions, requestID: UUID) async throws -> RouteRunResponse {
+        guard !isDemo, let client, options.isValid else { throw MonitorError.invalidResponse }
+        let requestGeneration = generation
+        let result = try await client.runSpeedTest(nodeID: nodeID, options: options, requestID: requestID)
+        guard generation == requestGeneration, !Task.isCancelled else { throw CancellationError() }
+        return result
+    }
+
     func fetchRouteStatus(nodeID: String) async throws -> RouteStatusResponse {
         if isDemo { return try DemoData.routeStatus(nodeID: nodeID) }
         guard !isDemo, let client else { throw MonitorError.invalidResponse }

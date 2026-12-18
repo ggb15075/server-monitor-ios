@@ -5,7 +5,13 @@ struct NodeNetworkView: View {
     @EnvironmentObject private var store: MonitorStore
     @Environment(\.scenePhase) private var scenePhase
     let node: ServerNode
-    @State private var tab: Int
+    private enum NetworkTab: Hashable { case quality, speedTest, ipQuality }
+    @State private var tab: NetworkTab
+    @State private var speedOperation: Task<Void, Never>?
+    @State private var speedMessage: String?
+    @State private var submittingSpeed = false
+    @State private var speedSubmissionScope: String?
+    @State private var pendingSpeedRequest: UUID?
     @State private var routes: RouteStatusResponse?
     @State private var quality: IPQualityResponse?
     @State private var routeError: String?
@@ -28,7 +34,7 @@ struct NodeNetworkView: View {
 
     init(node: ServerNode, showIPQuality: Bool = false) {
         self.node = node
-        _tab = State(initialValue: showIPQuality ? 1 : 0)
+        _tab = State(initialValue: showIPQuality ? .ipQuality : .quality)
     }
 
     private var qualityNode: IPQualityNode? { quality?.nodes[node.id] }
@@ -57,12 +63,17 @@ struct NodeNetworkView: View {
                         .disabled(loading)
                 }
                 Picker("网络详情类别", selection: $tab) {
-                    Text("三网质量").tag(0)
-                    Text("IP 质量").tag(1)
+                    Text("三网质量").tag(NetworkTab.quality)
+                    Text("单线程测速").tag(NetworkTab.speedTest)
+                    Text("IP 质量").tag(NetworkTab.ipQuality)
                 }.pickerStyle(.segmented)
-                if tab == 0 {
+                if tab == .quality {
                     TCPQualityPanel(nodeID: node.id, status: routes, demo: store.isDemo,
                                     submitting: submittingTCP, error: routeError, message: tcpMessage, run: runTCP)
+                } else if tab == .speedTest {
+                    SpeedTestPanel(nodeID: node.id, status: routes, demo: store.isDemo,
+                                   submitting: submittingSpeed, error: routeError, message: speedMessage,
+                                   run: runSpeed).id(scope)
                 } else { qualityContent }
             }
             .padding(17)
@@ -74,6 +85,9 @@ struct NodeNetworkView: View {
                 routes = nil; quality = nil; routeError = nil; qualityError = nil
                 reportMessage = nil; qualityMessage = nil; tcpMessage = nil
                 selectedReport = nil
+                speedOperation?.cancel()
+                submittingSpeed = false; speedMessage = nil
+                speedSubmissionScope = nil; pendingSpeedRequest = nil
                 loadedScope = scope
             }
             await refresh()
@@ -86,7 +100,7 @@ struct NodeNetworkView: View {
                 await refresh()
             }
         }
-        .onDisappear { reportOperation?.cancel(); qualityOperation?.cancel(); tcpOperation?.cancel() }
+        .onDisappear { reportOperation?.cancel(); qualityOperation?.cancel(); tcpOperation?.cancel(); speedOperation?.cancel() }
         .sheet(item: $selectedReport) { job in
             NavigationStack { RouteReportView(job: job, nodeName: node.name) }
                 .environmentObject(store)
@@ -138,7 +152,7 @@ struct NodeNetworkView: View {
             }
             if let reportMessage { note(reportMessage) }
             if let routeError {
-                if tab == 1 { note(routeError, color: .orange) }
+                if tab == .ipQuality { note(routeError, color: .orange) }
             } else if let routes, !store.isDemo {
                 if !routes.supportsNodeQuality(node.id) {
                     note("节点未接入完整检测或暂时离线。")
@@ -415,6 +429,41 @@ struct NodeNetworkView: View {
             } catch {
                 guard !Task.isCancelled, !(error is CancellationError) else { return }
                 tcpMessage = "提交结果尚未确认，请刷新状态后再试。"
+            }
+            await refreshRoutes()
+        }
+    }
+
+    private func runSpeed(_ options: SpeedOptions) {
+        guard options.isValid, !store.isDemo, !submittingSpeed, !submittingTCP, !submittingReport,
+              scenePhase == .active, loadedScope == scope, routeError == nil,
+              routes?.allowsSpeedTest(for: node.id) == true else { return }
+        let origin = scope
+        let requestID = UUID()
+        pendingSpeedRequest = requestID
+        speedSubmissionScope = origin
+        submittingSpeed = true
+        speedMessage = nil
+        speedOperation = Task {
+            defer {
+                if speedSubmissionScope == origin && pendingSpeedRequest == requestID {
+                    submittingSpeed = false
+                    pendingSpeedRequest = nil
+                }
+            }
+            do {
+                let result = try await store.runSpeedTest(nodeID: node.id, options: options, requestID: requestID)
+                guard origin == scope, !Task.isCancelled else { return }
+                speedMessage = result.accepted(nodeID: node.id, direction: "speedtest")
+                    ? "已提交，等待节点领取。"
+                    : "未提交测速：节点不支持、忙碌或任务已存在。"
+            } catch {
+                guard origin == scope, !Task.isCancelled, !(error is CancellationError) else { return }
+                if case MonitorError.unauthorized = error {
+                    speedMessage = "当前权限不能下发测速。"
+                } else {
+                    speedMessage = "未确认提交结果，请先查看任务状态。App 不会自动重试。"
+                }
             }
             await refreshRoutes()
         }
