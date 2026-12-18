@@ -22,6 +22,10 @@ struct PanelConfig: Codable, Equatable {
     }
 }
 
+enum ProbeReadState: Equatable, Sendable {
+    case loading, ready, unavailable, stale
+}
+
 struct ServerNode: Identifiable, Equatable {
     var id: String
     var name: String
@@ -56,6 +60,7 @@ struct ServerNode: Identifiable, Equatable {
     /// Agent counters, whose reset policy is configured on the server. Not necessarily monthly.
     var trafficUsedBytes: Double?
     var pings: [PingSeries] = []
+    var probeReadState: ProbeReadState = .ready
     var routeReport: RouteReport?
 }
 
@@ -72,7 +77,7 @@ struct TrafficQuota: Equatable {
     var fractionUsed: Double? { used.map { min($0, limit) / limit } }
 }
 
-struct PingSeries: Identifiable, Equatable {
+struct PingSeries: Identifiable, Equatable, Codable, Sendable {
     var id: String
     var name: String
     var kind: String = "unknown"
@@ -82,7 +87,7 @@ struct PingSeries: Identifiable, Equatable {
     var isAssigned: Bool = true
 }
 
-struct PingSample: Identifiable, Equatable {
+struct PingSample: Identifiable, Equatable, Codable, Sendable {
     var id: String
     var time: Date
     /// A negative value means the probe failed; zero is a valid measurement.

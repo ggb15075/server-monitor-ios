@@ -55,7 +55,7 @@ enum DemoData {
             "network": source("RIPEstat", data: ["prefix": "192.0.2.0/24", "asns": ["AS4134"]]),
             "blacklist": ["status": "not_configured", "message": "演示 · 黑名单数据源尚未接入。"]]
         let payload: [String: Any] = ["status": "success", "can_run": false, "configured": ["proxycheck": true],
-            "schedule": ["timezone": "Asia/Shanghai", "interval_seconds": 3600],
+            "schedule": ["timezone": "Asia/Shanghai", "daily_at": "10:00", "interval_seconds": 86400, "enabled": true],
             "nodes": [nodeID: ["uuid": nodeID, "status": "completed", "checked_at": time, "last_success_at": time,
                 "addresses": [["ip": location.ip, "version": 4, "status": "completed", "sources": sources]],
                 "history": [["checked_at": time, "ip": location.ip, "message": "演示 · 首次 IP 质量检测已完成。"]]]]]

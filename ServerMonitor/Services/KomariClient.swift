@@ -5,6 +5,27 @@ struct MonitorSnapshot {
     var pingWarning: String?
 }
 
+struct ProbeRefresh: Sendable {
+    var series: [String: [PingSeries]]
+    var state: [String: ProbeReadState]
+    var warning: String?
+    var accessDenied: Bool = false
+}
+
+private enum ProbeRead<T> {
+    case success(T), failed, unauthorized
+
+    var value: T? {
+        if case .success(let value) = self { return value }
+        return nil
+    }
+
+    var denied: Bool {
+        if case .unauthorized = self { return true }
+        return false
+    }
+}
+
 private struct DiagnosticEnvelopeStatus: Decodable { var status: String }
 
 /// Do not forward a panel key to another origin, including HTTP redirects.
@@ -23,10 +44,14 @@ actor KomariClient {
     private let token: String
     private let session: URLSession
     private let liveSession: URLSession
+    private let probeSession: URLSession
+    private var latestNodeIDs: Set<String> = []
     private var latestStatuses: [String: KomariStatusDTO] = [:]
     private var pingWarning: String?
     private var pingCache = PingOverview()
     private var pingUpdatedAt: Date?
+    private var probeStates: [String: ProbeReadState] = [:]
+    private var pingRetryCursor = 0
     private var pingGeneration = UUID()
     private var configuringFujian = false
 
@@ -47,16 +72,22 @@ actor KomariClient {
         configuration.timeoutIntervalForRequest = 7
         configuration.timeoutIntervalForResource = 10
         self.liveSession = URLSession(configuration: configuration, delegate: NoRedirectDelegate(), delegateQueue: nil)
+        // Read-only probe recovery must never delay live metrics or detail reports.
+        configuration.timeoutIntervalForRequest = 5
+        configuration.timeoutIntervalForResource = 7
+        self.probeSession = URLSession(configuration: configuration, delegate: NoRedirectDelegate(), delegateQueue: nil)
     }
 
     deinit {
         session.invalidateAndCancel()
         liveSession.invalidateAndCancel()
+        probeSession.invalidateAndCancel()
     }
 
     func cancel() {
         session.invalidateAndCancel()
         liveSession.invalidateAndCancel()
+        probeSession.invalidateAndCancel()
     }
 
     /// Called only after an administrator opts in. Never update or delete old task IDs.
@@ -72,6 +103,7 @@ actor KomariClient {
             pingGeneration = UUID()
             pingCache = PingOverview()
             pingUpdatedAt = nil
+            probeStates = [:]
         }
         try Task.checkCancellation()
         let tasks: [AdminPingTask]
@@ -105,49 +137,189 @@ actor KomariClient {
         let (meta, live) = try await (metadata, statuses)
         try Task.checkCancellation()
         latestStatuses = live
+        latestNodeIDs = Set(meta.keys)
         if includeProbes { _ = try await refreshProbes() }
         try Task.checkCancellation()
-        return MonitorSnapshot(nodes: KomariMapper.nodes(meta, statuses: live, pings: pingCache), pingWarning: pingWarning)
+        let nodes = KomariMapper.nodes(meta, statuses: live, pings: pingCache).map { item in
+            var node = item
+            node.probeReadState = probeStates[node.id] ?? .loading
+            return node
+        }
+        return MonitorSnapshot(nodes: nodes, pingWarning: pingWarning)
     }
 
-    /// Runs independently of the live snapshot. Never replay an earlier CPU or traffic reading.
-    func refreshProbes() async throws -> (series: [String: [PingSeries]], warning: String?)? {
+    /// The live status endpoint only returns the last *successful* latency.
+    /// Read actual stored samples; never request a new probe or substitute the
+    /// success-only value for a missing/failed measurement.
+    func refreshProbes(onPartial: (@Sendable (ProbeRefresh) async -> Void)? = nil) async throws -> ProbeRefresh? {
         try Task.checkCancellation()
-        if pingUpdatedAt.map({ Date().timeIntervalSince($0) >= 60 }) ?? true {
-            let generation = pingGeneration
-            do {
-                async let pingRecords: KomariPingRecordsDTO = call("common:getRecords", params: [
-                    "type": "ping", "hours": 1, "maxCount": 6000
-                ])
-                async let pingTasks: [KomariPingTaskDTO] = call("public:getPublicPingTasks")
-                let (records, tasks) = try await (pingRecords, pingTasks)
-                guard generation == pingGeneration else { throw CancellationError() }
-                var nextCache = PingOverview(records)
-                for task in tasks {
-                    if let id = task.id { nextCache.tasks[String(id)] = task }
-                }
-                try Task.checkCancellation()
-                pingWarning = nil
-                pingCache = nextCache
-                pingUpdatedAt = Date()
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {
-                if Task.isCancelled || generation != pingGeneration { throw CancellationError() }
-                pingWarning = "实时指标已更新；网络探测历史暂时无法读取，稍后自动重试。"
-                // Failed history refresh must not display an earlier window as current.
-                pingCache = PingOverview()
-                pingUpdatedAt = nil
-            }
-            let ids = Set(latestStatuses.keys).union(pingCache.records.keys)
-                .union(pingCache.tasks.values.flatMap { $0.clients ?? [] })
-            var series: [String: [PingSeries]] = [:]
-            for id in ids {
-                series[id] = KomariMapper.pingSeries(for: id, status: latestStatuses[id], pings: pingCache)
-            }
-            return (series, pingWarning)
+        let retryInterval: TimeInterval = pingWarning == nil ? 60 : 15
+        let hasNewNodes = latestNodeIDs.contains(where: { probeStates[$0] == nil })
+        guard hasNewNodes || (pingUpdatedAt.map({ Date().timeIntervalSince($0) >= retryInterval }) ?? true) else {
+            return nil
         }
-        return nil
+        let generation = pingGeneration
+        let nodeIDs = latestNodeIDs
+        async let broad = readProbes(KomariPingRecordsDTO.self, method: "common:getRecords",
+            parameters: ["type": "ping", "hours": 1, "maxCount": 6000])
+        async let configured = readProbes([KomariPingTaskDTO].self, method: "public:getPublicPingTasks")
+        let (history, taskList) = await (broad, configured)
+        try Task.checkCancellation()
+        guard generation == pingGeneration else { throw CancellationError() }
+
+        var next = history.value.map(PingOverview.init) ?? PingOverview()
+        if next.tasks.isEmpty && taskList.value == nil && !history.denied {
+            next.tasks = pingCache.tasks
+        }
+        for task in taskList.value ?? [] {
+            if let id = task.id {
+                // An older public response can omit clients; do not erase
+                // assignments explicitly returned with the history.
+                var merged = task
+                if merged.clients == nil { merged.clients = next.tasks[String(id)]?.clients }
+                next.tasks[String(id)] = merged
+            }
+        }
+        next.records = next.records.filter { nodeIDs.contains($0.key) }
+
+        let now = Date()
+        let missing = nodeIDs.sorted().filter { id in
+            let tasks = Self.fujianTaskIDs(nodeID: id, tasks: next.tasks, status: latestStatuses[id])
+            return tasks.contains { task in
+                next.records[id]?[task]?.last.map { now.timeIntervalSince($0.time) > 300 } ?? true
+            }
+        }
+        let scoped = history.denied ? [] : probeBatch(missing)
+        if let onPartial, history.value != nil, !scoped.isEmpty {
+            let covered = nodeIDs.subtracting(missing)
+            if !covered.isEmpty {
+                pingCache.tasks = next.tasks
+                for id in covered {
+                    pingCache.records[id] = next.records[id]
+                    probeStates[id] = .ready
+                }
+                let published = Self.makeProbeRefresh(nodeIDs: covered, cache: pingCache, statuses: latestStatuses,
+                                                      states: probeStates, warning: pingWarning)
+                await onPartial(published)
+                try Task.checkCancellation()
+                guard generation == pingGeneration else { throw CancellationError() }
+            }
+        }
+        // Strictly bound parallelism and total requests per refresh; rotate
+        // the batch when a larger panel has more uncovered nodes.
+        var recoveredNodes: Set<String> = []
+        var failedNodes: Set<String> = []
+        for offset in stride(from: 0, to: scoped.count, by: 3) {
+            try Task.checkCancellation()
+            let page = Array(scoped[offset..<min(offset + 3, scoped.count)])
+            await withTaskGroup(of: (String, KomariPingRecordsDTO?).self) { group in
+                for id in page {
+                    group.addTask { [self] in
+                        let result = await readProbes(KomariPingRecordsDTO.self, method: "common:getRecords",
+                            parameters: ["type": "ping", "uuid": id, "hours": 1, "maxCount": 480])
+                        return (id, result.value)
+                    }
+                }
+                for await (id, result) in group {
+                    guard let result else { failedNodes.insert(id); continue }
+                    recoveredNodes.insert(id)
+                    let scopedRecords = PingOverview(result).records[id, default: [:]]
+                    let targets = Self.fujianTaskIDs(nodeID: id, tasks: next.tasks, status: latestStatuses[id])
+                    for task in targets where scopedRecords[task] != nil {
+                        let rows = scopedRecords[task, default: []]
+                        // The broad result may be fresher than this node read.
+                        // Keep all genuine timestamps without duplicate history bars.
+                        var byID = Dictionary(next.records[id]?[task]?.map { ($0.id, $0) } ?? [],
+                                              uniquingKeysWith: { _, new in new })
+                        for row in rows { byID[row.id] = row }
+                        next.records[id, default: [:]][task] = byID.values.sorted { $0.time < $1.time }
+                    }
+                }
+            }
+        }
+        try Task.checkCancellation()
+        guard generation == pingGeneration else { throw CancellationError() }
+        let postponedNodes = Set(missing).subtracting(scoped)
+        var states: [String: ProbeReadState] = [:]
+        for id in nodeIDs {
+            if history.denied {
+                next.records[id] = nil
+                states[id] = .unavailable
+                continue
+            }
+            let failed = failedNodes.contains(id) || postponedNodes.contains(id)
+                || history.value == nil && !recoveredNodes.contains(id)
+            if failed {
+                // Only retain recent verified samples for valid, still
+                // assigned task IDs; no cross-panel or stale auth cache.
+                let tasks = Self.fujianTaskIDs(nodeID: id, tasks: next.tasks, status: latestStatuses[id])
+                for task in tasks {
+                    let current = next.records[id]?[task]?.last?.time ?? .distantPast
+                    if let saved = pingCache.records[id]?[task],
+                       let cached = saved.last,
+                       now.timeIntervalSince(cached.time) <= 3600,
+                       cached.time > current {
+                        next.records[id, default: [:]][task] = saved.filter { now.timeIntervalSince($0.time) <= 3600 }
+                    }
+                }
+                let hasData = tasks.contains { !(next.records[id]?[$0]?.isEmpty ?? true) }
+                states[id] = hasData ? .stale : .unavailable
+            } else if taskList.value == nil && next.tasks.isEmpty {
+                states[id] = .unavailable
+            } else {
+                states[id] = .ready
+            }
+        }
+        pingWarning = history.value == nil || !failedNodes.isEmpty || !postponedNodes.isEmpty || taskList.value == nil && next.tasks.isEmpty
+            ? "部分福建探测历史暂未读取，保留可用记录，稍后自动重试。" : nil
+        probeStates = states
+        pingCache = next
+        pingUpdatedAt = Date()
+        var update = Self.makeProbeRefresh(nodeIDs: nodeIDs, cache: next, statuses: latestStatuses,
+                                          states: states, warning: pingWarning)
+        update.accessDenied = history.denied
+        return update
+    }
+
+    private static func makeProbeRefresh(nodeIDs: Set<String>, cache: PingOverview, statuses: [String: KomariStatusDTO],
+                                         states: [String: ProbeReadState], warning: String?) -> ProbeRefresh {
+        let series = nodeIDs.reduce(into: [String: [PingSeries]]()) { result, id in
+            result[id] = KomariMapper.pingSeries(for: id, status: statuses[id], pings: cache)
+        }
+        return ProbeRefresh(series: series, state: states, warning: warning)
+    }
+
+    private func probeBatch(_ ids: [String]) -> [String] {
+        let limit = 9
+        guard ids.count > limit else { pingRetryCursor = 0; return ids }
+        let first = pingRetryCursor % ids.count
+        pingRetryCursor = (first + limit) % ids.count
+        return (0..<limit).map { ids[(first + $0) % ids.count] }
+    }
+
+    private static func fujianTaskIDs(nodeID: String, tasks: [String: KomariPingTaskDTO],
+                                      status: KomariStatusDTO?) -> [String] {
+        FujianTarget.all.compactMap { target in
+            let matches = tasks.filter { key, task in
+                let assigned = task.clients?.contains(nodeID) ?? (status?.ping?[key] != nil)
+                return assigned
+                    && task.name?.trimmingCharacters(in: .whitespacesAndNewlines) == target.name
+                    && (task.type?.lowercased() ?? "icmp") == "icmp"
+            }
+            return matches.count == 1 ? matches.first?.key : nil
+        }
+    }
+
+    private func readProbes<T: Decodable>(_ type: T.Type, method: String,
+                                           parameters: [String: Any] = [:]) async -> ProbeRead<T> {
+        do {
+            let result: T = try await call(method, params: parameters, probeHistory: true)
+            return .success(result)
+        } catch MonitorError.unauthorized {
+            return .unauthorized
+        } catch {
+            return .failed
+        }
     }
 
     func history(nodeID: String) async throws -> [MetricSample] {
@@ -221,7 +393,8 @@ actor KomariClient {
         return value
     }
 
-    private func call<T: Decodable>(_ method: String, params: [String: Any] = [:]) async throws -> T {
+    private func call<T: Decodable>(_ method: String, params: [String: Any] = [:],
+                                    probeHistory: Bool = false) async throws -> T {
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -231,7 +404,8 @@ actor KomariClient {
             "jsonrpc": "2.0", "id": UUID().uuidString, "method": method, "params": params
         ])
         try Task.checkCancellation()
-        let transport = (method == "common:getNodes" || method == "common:getNodesLatestStatus") ? liveSession : session
+        let transport = probeHistory ? probeSession :
+            (method == "common:getNodes" || method == "common:getNodesLatestStatus") ? liveSession : session
         let (data, response) = try await transport.data(for: request)
         try Task.checkCancellation()
         guard let response = response as? HTTPURLResponse else { throw MonitorError.invalidResponse }

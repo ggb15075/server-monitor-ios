@@ -1,12 +1,17 @@
 import Foundation
+import CryptoKit
 
 /// Public Komari responses omit the destination. Only use dedicated, explicitly
 /// named tasks, never the first three IDs or a generic carrier summary.
 struct FujianProbes {
     let tasks: [PingSeries]
     let report: TCPQualityReport?
+    let readState: ProbeReadState
+    private let freshnessCutoff: Date
 
-    init(node: ServerNode, report: TCPQualityReport?) {
+    init(node: ServerNode, report: TCPQualityReport?, now: Date = Date()) {
+        readState = node.probeReadState
+        freshnessCutoff = now.addingTimeInterval(-300)
         let selected = FujianTarget.all.compactMap { target -> PingSeries? in
             let matches = node.pings.filter {
                 $0.isAssigned && $0.name.trimmingCharacters(in: .whitespacesAndNewlines) == target.name
@@ -25,7 +30,50 @@ struct FujianProbes {
         }
     }
 
+    var hasSamples: Bool { tasks.contains { !$0.samples.isEmpty } }
+    var hasOldSamples: Bool { tasks.contains(where: isStale) }
+
+    func isStale(_ series: PingSeries) -> Bool {
+        guard let latest = series.samples.last else { return false }
+        return readState == .stale || latest.time < freshnessCutoff
+    }
+
     func task(for target: FujianTarget) -> PingSeries? {
         tasks.first { $0.name.trimmingCharacters(in: .whitespacesAndNewlines) == target.name }
+    }
+}
+
+/// Keep a small, short-lived cache of genuine Fujian samples only. The scope
+/// fingerprint binds it to the exact panel URL and credential without storing either.
+struct FujianProbeArchive: Codable {
+    static let maxBytes = 256 * 1024
+    let scope: String
+    let entries: [String: [PingSeries]]
+
+    static func owner(panel: String, token: String) -> String {
+        let token = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        let scope = Data(("YunShao Fujian cache v1|" + panel + "|" + token).utf8)
+        return SHA256.hash(data: scope).map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func cacheable(_ series: [PingSeries], at now: Date) -> [PingSeries] {
+        FujianTarget.all.compactMap { target in
+            let matches = series.filter {
+                $0.isAssigned && $0.kind.lowercased() == "icmp"
+                    && $0.name.trimmingCharacters(in: .whitespacesAndNewlines) == target.name
+            }
+            guard matches.count == 1, var result = matches.first else { return nil }
+            let valid = result.samples.filter {
+                let age = now.timeIntervalSince($0.time)
+                return (-60...3600).contains(age) && $0.value.isFinite
+            }.sorted { $0.time < $1.time }
+            guard let latest = valid.last else { return nil }
+            result.samples = Array(valid.suffix(24))
+            result.latestMilliseconds = latest.value
+            if let loss = result.lossPercent, !loss.isFinite || !(0...100).contains(loss) {
+                result.lossPercent = nil
+            }
+            return result
+        }
     }
 }

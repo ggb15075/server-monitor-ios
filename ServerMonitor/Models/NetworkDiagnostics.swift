@@ -6,6 +6,16 @@ struct DiagnosticSchedule: Decodable, Equatable {
     var intervalSeconds: Int?
     var nextRunAt: String?
     var enabled: Bool?
+
+    var ipQualityScheduleLabel: String {
+        if enabled == false { return "自动检测未启用" }
+        if let dailyAt, dailyAt.range(of: #"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$"#, options: .regularExpression) != nil {
+            let clock = timezone == "Asia/Shanghai" ? "北京时间 " : ""
+            return "自动检测：每天 " + clock + dailyAt
+        }
+        if intervalSeconds == 3_600 { return "自动检测：每小时" }
+        return "自动检测：按主控日程"
+    }
 }
 
 struct RouteJob: Decodable, Equatable, Identifiable {

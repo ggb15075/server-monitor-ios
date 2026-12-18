@@ -20,6 +20,9 @@ final class MonitorStore: ObservableObject {
 
     private let defaults: UserDefaults
     private let configKey = "monitor.panel.v1"
+    private let probeCacheKey = "monitor.fujian-history.v1"
+    private var probeCacheOwner: String?
+    private var savedProbes: [String: [PingSeries]] = [:]
     private var client: KomariClient?
     private var pollingTask: Task<Void, Never>?
     private var refreshTask: Task<MonitorSnapshot, Error>?
@@ -47,7 +50,9 @@ final class MonitorStore: ObservableObject {
             var normalized = saved
             normalized.refreshInterval = saved.refreshInterval.isFinite ? min(60, max(3, saved.refreshInterval)) : 5
             config = normalized
-            client = try? KomariClient(config: normalized, token: KeychainStore.read(account: url.absoluteString))
+            let token = KeychainStore.read(account: url.absoluteString)
+            client = try? KomariClient(config: normalized, token: token)
+            setProbeCacheScope(panel: url.absoluteString, token: token)
         }
     }
 
@@ -77,7 +82,7 @@ final class MonitorStore: ObservableObject {
     func testConnection(_ config: PanelConfig, token: String) async throws -> Int {
         let candidate = try KomariClient(config: config, token: token)
         do {
-            let result = try await candidate.snapshot()
+            let result = try await candidate.snapshot(includeProbes: false)
             await candidate.cancel()
             return result.nodes.count
         } catch {
@@ -94,7 +99,7 @@ final class MonitorStore: ObservableObject {
         normalized.refreshInterval = newConfig.refreshInterval.isFinite ? min(60, max(3, newConfig.refreshInterval)) : 5
         let candidate = try KomariClient(config: normalized, token: token)
         do {
-            let snapshot = try await candidate.snapshot()
+            let snapshot = try await candidate.snapshot(includeProbes: false)
             try Task.checkCancellation()
             try KeychainStore.save(token.trimmingCharacters(in: .whitespacesAndNewlines), account: normalized.baseURL)
             let persisted = try JSONEncoder().encode(normalized)
@@ -109,7 +114,8 @@ final class MonitorStore: ObservableObject {
             trafficReportsTruncated = false
             canCalibrate = false
             tcpSummaryStale = false
-            nodes = snapshot.nodes
+            setProbeCacheScope(panel: normalized.baseURL, token: token)
+            nodes = withSavedProbes(snapshot.nodes)
             warningMessage = snapshot.pingWarning
             errorMessage = nil
             lastUpdated = Date()
@@ -144,7 +150,8 @@ final class MonitorStore: ObservableObject {
         do {
             let result = try await withTaskCancellationHandler(operation: { try await task.value }, onCancel: { task.cancel() })
             guard generation == requestGeneration, !Task.isCancelled else { return }
-            if nodes != result.nodes { nodes = result.nodes }
+            let current = withSavedProbes(result.nodes)
+            if nodes != current { nodes = current }
             if warningMessage != result.pingWarning { warningMessage = result.pingWarning }
             if errorMessage != nil { errorMessage = nil }
             lastUpdated = Date()
@@ -155,8 +162,15 @@ final class MonitorStore: ObservableObject {
             let message = Self.friendlyError(error)
             if errorMessage != message { errorMessage = message }
             // Retained data is explicitly stale: never continue showing an unverified online badge.
-            if nodes.contains(where: \.isOnline) {
-                nodes = nodes.map { var node = $0; node.isOnline = false; return node }
+            if case MonitorError.unauthorized = error {
+                savedProbes = [:]
+                defaults.removeObject(forKey: probeCacheKey)
+                nodes = nodes.map { var node = $0; node.isOnline = false; node.pings = []
+                    node.probeReadState = .unavailable; return node }
+            } else if nodes.contains(where: \.isOnline) {
+                nodes = nodes.map { var node = $0; node.isOnline = false
+                    if node.pings.contains(where: { !$0.samples.isEmpty }) { node.probeReadState = .stale }
+                    return node }
             }
         }
     }
@@ -165,17 +179,82 @@ final class MonitorStore: ObservableObject {
         guard probeTask == nil else { return }
         let ticket = generation
         probeTask = Task { [weak self] in
-            let update = try? await client.refreshProbes()
+            let update = try? await client.refreshProbes { [weak self] partial in
+                await self?.applyProbeRefresh(partial, generation: ticket)
+            }
             guard let self, self.generation == ticket else { return }
             self.probeTask = nil
-            guard let update, !Task.isCancelled else { return }
-            var current = self.nodes
-            for index in current.indices {
-                current[index].pings = update.series[current[index].id] ?? []
-            }
-            if current != self.nodes { self.nodes = current }
-            if self.warningMessage != update.warning { self.warningMessage = update.warning }
+            if let update { self.applyProbeRefresh(update, generation: ticket) }
         }
+    }
+
+    private func applyProbeRefresh(_ update: ProbeRefresh, generation ticket: UUID) {
+        guard generation == ticket, !Task.isCancelled else { return }
+        var current = nodes
+        let before = savedProbes
+        if update.accessDenied { savedProbes = [:] }
+        for index in current.indices {
+            let id = current[index].id
+            guard let series = update.series[id] else { continue }
+            current[index].pings = series
+            current[index].probeReadState = update.state[id] ?? .unavailable
+            if !update.accessDenied && current[index].probeReadState == .ready && probeCacheOwner != nil {
+                let genuine = FujianProbeArchive.cacheable(series, at: Date())
+                savedProbes[id] = genuine.isEmpty ? nil : genuine
+            }
+        }
+        if savedProbes != before { persistProbeCache() }
+        current = withSavedProbes(current)
+        if current != nodes { nodes = current }
+        if warningMessage != update.warning { warningMessage = update.warning }
+    }
+
+    private func setProbeCacheScope(panel: String, token: String) {
+        let owner = FujianProbeArchive.owner(panel: panel, token: token)
+        probeCacheOwner = owner
+        guard let data = defaults.data(forKey: probeCacheKey),
+              data.count <= FujianProbeArchive.maxBytes,
+              let saved = try? JSONDecoder().decode(FujianProbeArchive.self, from: data), saved.scope == owner else {
+            savedProbes = [:]
+            defaults.removeObject(forKey: probeCacheKey)
+            return
+        }
+        savedProbes = saved.entries
+    }
+
+    private func withSavedProbes(_ readings: [ServerNode], now: Date = Date()) -> [ServerNode] {
+        guard probeCacheOwner != nil, !savedProbes.isEmpty else { return readings }
+        return readings.map { reading in
+            var node = reading
+            guard node.probeReadState != .ready,
+                  let current = savedProbes[node.id],
+                  !node.pings.contains(where: { !$0.samples.isEmpty }) else { return node }
+            let valid = FujianProbeArchive.cacheable(current, at: now)
+            guard !valid.isEmpty else { return node }
+            // An observed historical chart is not proof the last probe succeeded.
+            node.pings = valid
+            node.probeReadState = .stale
+            return node
+        }
+    }
+
+    private func persistProbeCache() {
+        guard let owner = probeCacheOwner else { return }
+        let now = Date()
+        let visible = Set(nodes.map(\.id))
+        let limited = savedProbes.keys.filter(visible.contains).sorted().prefix(24)
+        let entries = limited.reduce(into: [String: [PingSeries]]()) { result, id in
+            let values = FujianProbeArchive.cacheable(savedProbes[id] ?? [], at: now)
+            if !values.isEmpty { result[id] = values }
+        }
+        savedProbes = entries
+        guard !entries.isEmpty,
+              let data = try? JSONEncoder().encode(FujianProbeArchive(scope: owner, entries: entries)),
+              data.count <= FujianProbeArchive.maxBytes else {
+            defaults.removeObject(forKey: probeCacheKey)
+            return
+        }
+        defaults.set(data, forKey: probeCacheKey)
     }
 
     // Share report reads between the timer, pull to refresh and the toolbar.
@@ -410,6 +489,9 @@ final class MonitorStore: ObservableObject {
         client = nil
         if let oldClient = oldClient { Task { await oldClient.cancel() } }
         config = PanelConfig()
+        probeCacheOwner = nil
+        savedProbes = [:]
+        defaults.removeObject(forKey: probeCacheKey)
         clearCities()
         nodes = []
         tcpReports = [:]

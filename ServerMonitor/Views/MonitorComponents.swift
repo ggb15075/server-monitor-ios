@@ -373,7 +373,17 @@ struct FujianProbePanel: View, Equatable {
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.compact == rhs.compact && lhs.reportIsStale == rhs.reportIsStale &&
-            lhs.probes.tasks == rhs.probes.tasks && lhs.probes.report == rhs.probes.report
+            lhs.probes.tasks == rhs.probes.tasks && lhs.probes.report == rhs.probes.report &&
+            lhs.probes.readState == rhs.probes.readState && lhs.probes.hasOldSamples == rhs.probes.hasOldSamples
+    }
+
+    private var label: String {
+        if probes.report != nil { return "大包报告" }
+        if probes.readState == .loading { return "读取中" }
+        if probes.readState == .unavailable { return "暂不可读" }
+        if probes.hasOldSamples { return "含旧值" }
+        if probes.hasSamples { return "最近记录" }
+        return probes.tasks.isEmpty ? "暂无数据" : "等待上报"
     }
 
     var body: some View {
@@ -382,8 +392,8 @@ struct FujianProbePanel: View, Equatable {
                 Image(systemName: "waveform.path.ecg").foregroundColor(MonitorStyle.mint)
                 Text("福建探测").fontWeight(.semibold)
                 Spacer(minLength: 1)
-                Text(probes.report != nil ? "大包报告" : probes.tasks.isEmpty ? "暂无数据" : "最近记录")
-                    .foregroundColor(.secondary)
+                Text(label)
+                    .foregroundColor(probes.hasOldSamples ? MonitorStyle.orange : .secondary)
             }
             .font(.system(size: compact ? 11 : 13))
             .lineLimit(1).minimumScaleFactor(0.85)
@@ -399,18 +409,28 @@ struct FujianProbePanel: View, Equatable {
                 }
                 Text((reportIsStale ? "旧值 · " : "") + TCPQualityReport.dateLabel(snapshot.checkedAt) + " 北京")
                     .foregroundColor(reportIsStale ? MonitorStyle.orange : .secondary)
-                Text(probes.tasks.isEmpty ? "实时探测可在连接设置中启用" : "等待实时探测上报")
+                Text(probes.readState == .loading ? "正在读取实时探测记录"
+                    : probes.readState == .unavailable ? "实时记录暂不可读"
+                    : probes.tasks.isEmpty ? "实时探测可在连接设置中启用" : "等待实时探测上报")
                     .foregroundColor(.secondary)
             } else if probes.tasks.isEmpty {
-                Text("请在连接设置中启用福建三网探测。").foregroundColor(.secondary)
+                Text(probes.readState == .loading ? "正在读取福建三网已有记录。"
+                    : probes.readState == .unavailable ? "探测记录暂不可读，稍后自动重试。"
+                    : "请在连接设置中启用福建三网探测。")
+                    .foregroundColor(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             } else {
                 ForEach(FujianTarget.all, id: \.name) { target in
                     if let task = probes.task(for: target) {
                         if compact {
-                            PingStrip(ping: task, compactName: target.carrier)
+                            PingStrip(ping: task, compactName: target.carrier + (probes.isStale(task) ? " · 旧值" : ""))
                         } else {
-                            PingStrip(ping: task)
+                            VStack(alignment: .leading, spacing: 2) {
+                                PingStrip(ping: task)
+                                if probes.isStale(task) {
+                                    Text("旧值").foregroundColor(MonitorStyle.orange)
+                                }
+                            }
                         }
                     } else {
                         Text(target.carrier + " · 未配置或任务重名").foregroundColor(.secondary)

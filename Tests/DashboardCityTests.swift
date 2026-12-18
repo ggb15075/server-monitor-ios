@@ -51,7 +51,7 @@ final class DashboardCityTests: XCTestCase {
 
     func testMatchingGeoPrefersIPv4ThenIPv6AndIgnoresStaleOrReplacedAddresses() throws {
         var quality = try qualitySample()
-        var node = ServerNode(id: "a", name: "SJC", region: "US", ipv4: "192.0.2.1", ipv6: "2001:db8::1")
+        var node = ServerNode(id: "a", name: "edge", region: "US", ipv4: "192.0.2.1", ipv6: "2001:db8::1")
         XCTAssertEqual(DashboardCity.resolve(node: node, quality: quality).city, "西雅图")
         node.ipv4 = "192.0.2.2"
         XCTAssertEqual(DashboardCity.resolve(node: node, quality: quality).city, "洛杉矶")
@@ -59,10 +59,10 @@ final class DashboardCityTests: XCTestCase {
         quality.addresses[1].sources["geo"]?.stale = true
         XCTAssertEqual(DashboardCity.resolve(node: node, quality: quality).city, "洛杉矶")
         quality.addresses[0].sources["geo"]?.lastSuccessAt = "2000-01-01T00:00:00Z"
-        XCTAssertEqual(DashboardCity.resolve(node: node, quality: quality).city, "圣何塞")
+        XCTAssertEqual(DashboardCity.resolve(node: node, quality: quality).city, "城市待识别")
         node.id = "other"
         let other = try qualitySample()
-        XCTAssertEqual(DashboardCity.resolve(node: node, quality: other).city, "圣何塞")
+        XCTAssertEqual(DashboardCity.resolve(node: node, quality: other).city, "城市待识别")
     }
 
     func testTraditionalAndEnglishNamesInGeoShareTheSimplifiedCity() throws {
@@ -74,7 +74,9 @@ final class DashboardCityTests: XCTestCase {
         XCTAssertEqual(groups.first?.nodes.count, 3)
         geo.addresses[1].sources["geo"]?.data?.city = "萬錦"
         geo.addresses[1].sources["geo"]?.data?.countryCode = "CA"
-        XCTAssertEqual(DashboardCity.resolve(node: hosts[0], quality: geo).title, "加拿大 · 万锦")
+        var exact = hosts[0]
+        exact.ipv4 = "192.0.2.1"
+        XCTAssertEqual(DashboardCity.resolve(node: exact, quality: geo).title, "加拿大 · 万锦")
     }
 
     func testGeoOnlyCityIsGroupedAndSearchable() throws {
@@ -82,6 +84,84 @@ final class DashboardCityTests: XCTestCase {
         let quality = try qualitySample()
         let groups = DashboardCityGroup.make(nodes: [node], quality: ["a": quality], search: "西雅图", onlineOnly: false)
         XCTAssertEqual(groups.first?.city.title, "美国 · 西雅图")
+    }
+
+    func testQualifiedLocationWinsAgainstIPRegistryAndNodeNickname() throws {
+        let quality = try qualitySample()
+        let node = ServerNode(id: "a", name: "SJC-to-SEA", region: "加拿大 · Greater Toronto",
+                              ipv4: "192.0.2.1")
+        XCTAssertEqual(DashboardCity.resolve(node: node, quality: quality).title, "加拿大 · Greater Toronto")
+        var flagged = node
+        flagged.region = "🇨🇦 万锦市"
+        XCTAssertEqual(DashboardCity.resolve(node: flagged, quality: quality).title, "加拿大 · 万锦")
+        flagged.tags = ["国家：加拿大", "城市：多伦多"]
+        XCTAssertEqual(DashboardCity.resolve(node: flagged, quality: quality).title, "加拿大 · 多伦多")
+    }
+
+    func testKnownMetroNameDoesNotReshuffleWhenIPRegistryDiffers() throws {
+        let quality = try qualitySample()
+        let node = ServerNode(id: "a", name: "CN2-LAX-01", region: "US", ipv4: "192.0.2.1")
+        let first = DashboardCity.resolve(node: node, quality: nil)
+        XCTAssertEqual(first.title, "美国 · 洛杉矶")
+        XCTAssertEqual(DashboardCity.resolve(node: node, quality: quality), first)
+        var competing = node
+        competing.name = "LAX-SJC-CN2"
+        XCTAssertEqual(DashboardCity.resolve(node: competing, quality: nil).city, "城市待识别")
+    }
+
+    func testPanelCountrySurvivesWrongGeoAndGenericProviderLabel() throws {
+        var quality = try qualitySample()
+        quality.addresses[1].sources["geo"]?.data?.countryCode = "CA"
+        quality.addresses[1].sources["geo"]?.data?.city = "Burlington"
+        let node = ServerNode(id: "a", name: "Tier 3T CN2", region: "US", ipv4: "192.0.2.1", ipv6: "2001:db8::2")
+        XCTAssertEqual(DashboardCity.resolve(node: node, quality: quality).title, "美国 · 城市待识别")
+        let unanchored = ServerNode(id: "a", name: "Burlington CN2")
+        XCTAssertEqual(DashboardCity.resolve(node: unanchored, quality: nil).title, "城市待识别")
+        let canada = ServerNode(id: "a", name: "CA host", region: "CA", ipv4: "192.0.2.1")
+        XCTAssertEqual(DashboardCity.resolve(node: canada, quality: quality).title, "加拿大 · Burlington")
+    }
+
+    func testDisagreeingCountriesAndDuplicateResultsDoNotInventACity() throws {
+        var quality = try qualitySample()
+        quality.addresses[0].sources["geo"]?.data?.countryCode = "CA"
+        quality.addresses[0].sources["geo"]?.data?.city = "Toronto"
+        let hidden = ServerNode(id: "a", name: "edge")
+        XCTAssertEqual(DashboardCity.resolve(node: hidden, quality: quality).title, "城市待识别")
+        var visible = hidden
+        visible.ipv6 = "2001:0DB8:0:0:0:0:0:1"
+        XCTAssertEqual(DashboardCity.resolve(node: visible, quality: quality).title, "加拿大 · 多伦多")
+        visible.ipv4 = "192.0.2.1"
+        XCTAssertEqual(DashboardCity.resolve(node: visible, quality: quality).title, "城市待识别")
+        quality.addresses.reverse()
+        XCTAssertEqual(DashboardCity.resolve(node: visible, quality: quality).title, "城市待识别")
+    }
+
+    func testDatedKnownAddressGeoSurvivesShortOutageButCannotFollowReassignedIP() throws {
+        var quality = try qualitySample()
+        quality.addresses[1].sources["geo"]?.status = "error"
+        quality.addresses[1].sources["geo"]?.stale = true
+        quality.addresses[1].sources["geo"]?.lastSuccessAt = "2026-12-18T12:00:00Z"
+        let now = try XCTUnwrap(KomariDate.parse("2026-12-18T15:00:00Z"))
+        var node = ServerNode(id: "a", name: "edge", region: "US", ipv4: "192.0.2.1", ipv6: "2001:db8::2")
+        XCTAssertEqual(DashboardCity.resolve(node: node, quality: quality, now: now).title, "美国 · 西雅图")
+        XCTAssertEqual(DashboardCity.resolve(node: node, quality: quality, now: now.addingTimeInterval(8 * 86400)).title,
+                       "美国 · 城市待识别")
+        node.ipv4 = "192.0.2.2"
+        XCTAssertEqual(DashboardCity.resolve(node: node, quality: quality, now: now).title, "美国 · 城市待识别")
+        node.ipv4 = "192.0.2.1"
+        quality.addresses[1].sources["geo"]?.status = "ip_mismatch"
+        XCTAssertEqual(DashboardCity.resolve(node: node, quality: quality, now: now).title, "美国 · 城市待识别")
+    }
+
+    func testCaseAndAccentDoNotSplitTyposInTheSameConfiguredCity() {
+        let nodes = [
+            ServerNode(id: "a", name: "node a", region: "CA", tags: ["city=Montréal"]),
+            ServerNode(id: "b", name: "node b", region: "CA", tags: ["city=montreal"]),
+            ServerNode(id: "c", name: "node c", region: "US", tags: ["city=Montreal"])
+        ]
+        let groups = DashboardCityGroup.make(nodes: nodes, quality: [:], search: "", onlineOnly: false)
+        XCTAssertEqual(groups.map { $0.nodes.map(\.id) }, [["a", "b"], ["c"]])
+        XCTAssertEqual(groups.first?.city.title, "加拿大 · Montréal")
     }
 
     private func qualitySample() throws -> IPQualityNode {

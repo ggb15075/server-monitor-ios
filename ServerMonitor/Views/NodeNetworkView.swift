@@ -175,8 +175,12 @@ struct NodeNetworkView: View {
             actionButton(qualityBusy ? "IP 检测中…" : "立即检测 IP", symbol: "checkmark.shield",
                          disabled: qualityBusy || quality?.canRun != true || qualityError != nil || store.isDemo) { runQuality() }
                 .accessibilityIdentifier("ip-quality-run")
-            note("自动检测：每小时北京时间整点")
-            if let next = quality?.schedule?.nextRunAt { timestamp("下次", next) }
+            if let schedule = quality?.schedule {
+                note(schedule.ipQualityScheduleLabel)
+                if schedule.enabled != false, let next = schedule.nextRunAt { timestamp("下次", next) }
+            } else {
+                note("正在等待读取主控的自动检测日程。")
+            }
             if store.isDemo { note("演示数据 · 分数及地址仅供预览。", color: MonitorStyle.violet) }
             else if quality?.canRun == false { note("使用面板管理员 API Token 连接后可手动检测。") }
             if let qualityMessage { note(qualityMessage, color: MonitorStyle.mint) }
