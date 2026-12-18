@@ -14,8 +14,9 @@ struct NodeNetworkView: View {
     @State private var qualityMessage: String?
     @State private var submittingReport = false
     @State private var submittingQuality = false
-    @State private var loading = false
-    @State private var loadedConnection = ""
+    @State private var loadingRequest: UUID?
+    @State private var refreshSignal = UUID()
+    @State private var loadedScope = ""
     @State private var reportOperation: Task<Void, Never>?
     @State private var qualityOperation: Task<Void, Never>?
     @State private var selectedReport: RouteJob?
@@ -38,7 +39,9 @@ struct NodeNetworkView: View {
         routes?.canRun == true && routes?.supportsNodeQuality(node.id) == true
     }
     private var qualityBusy: Bool { submittingQuality || qualityNode?.isBusy == true }
-    private var taskID: String { "\(store.connectionID)-\(node.id)-\(scenePhase == .active)" }
+    private var loading: Bool { loadingRequest != nil }
+    private var scope: String { "\(store.connectionID)-\(node.id)" }
+    private var taskID: String { "\(scope)-\(scenePhase == .active)-\(refreshSignal)" }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -49,7 +52,7 @@ struct NodeNetworkView: View {
                         .font(.system(size: 14, weight: .semibold))
                     Spacer()
                     if loading { ProgressView().scaleEffect(0.75) }
-                    Button { Task { await refresh() } } label: { Image(systemName: "arrow.clockwise") }
+                    Button { refreshSignal = UUID() } label: { Image(systemName: "arrow.clockwise") }
                         .accessibilityLabel("刷新检测报告、三网质量和 IP 质量")
                         .disabled(loading)
                 }
@@ -66,12 +69,12 @@ struct NodeNetworkView: View {
             .background(MonitorStyle.card, in: RoundedRectangle(cornerRadius: 17))
         }
         .task(id: taskID) {
-            guard scenePhase == .active else { return }
-            if loadedConnection != store.connectionID {
+            guard !Task.isCancelled, scenePhase == .active else { return }
+            if loadedScope != scope {
                 routes = nil; quality = nil; routeError = nil; qualityError = nil
                 reportMessage = nil; qualityMessage = nil; tcpMessage = nil
                 selectedReport = nil
-                loadedConnection = store.connectionID
+                loadedScope = scope
             }
             await refresh()
             guard !store.isDemo else { return }
@@ -322,9 +325,12 @@ struct NodeNetworkView: View {
     }
 
     private func refresh() async {
-        guard !loading else { return }
-        loading = true
-        defer { loading = false }
+        // Manual refresh and foreground entry both restart the view's structured task.
+        // The old pair of requests can still be unwinding when its replacement starts.
+        guard !Task.isCancelled else { return }
+        let requestID = UUID()
+        loadingRequest = requestID
+        defer { if loadingRequest == requestID { loadingRequest = nil } }
         async let route: Void = refreshRoutes()
         async let ip: Void = refreshQuality()
         _ = await (route, ip)
@@ -332,6 +338,7 @@ struct NodeNetworkView: View {
 
     private func refreshRoutes() async {
         // A poll started before a manual submission must not replace its newer status.
+        guard !Task.isCancelled else { return }
         let requestID = UUID()
         routeRequestID = requestID
         do {
@@ -349,6 +356,7 @@ struct NodeNetworkView: View {
     }
 
     private func refreshQuality() async {
+        guard !Task.isCancelled else { return }
         let requestID = UUID()
         qualityRequestID = requestID
         do {

@@ -125,21 +125,7 @@ enum KomariMapper {
             let trafficType = meta.trafficLimitType ?? "max"
             var tags = (meta.tags ?? "").split(separator: ";").map(String.init)
             if let group = meta.group, !group.isEmpty, !tags.contains(group) { tags.insert(group, at: 0) }
-            let assignedTasks = pings.tasks.filter { $0.value.clients?.contains(key) == true }.keys
-            let pingIDs = Set((status?.ping ?? [:]).keys)
-                .union(pings.records[key, default: [:]].keys).union(assignedTasks)
-            let series: [PingSeries] = pingIDs.sorted().map { id in
-                let summary = status?.ping?[id]
-                let task = pings.tasks[id]
-                let samples = pings.records[key]?[id] ?? []
-                // The status API's `latest` means last successful ping in 1.6.1.
-                // Prefer the most recent actual sample so a failed latest probe stays failed.
-                return PingSeries(id: id, name: task?.name ?? summary?.name ?? "探测 \(id)",
-                                  kind: task?.type ?? "unknown",
-                                  latestMilliseconds: samples.last?.value,
-                                  lossPercent: summary?.loss.map { min(100, max(0, $0)) }, samples: samples,
-                                  isAssigned: task?.clients?.contains(key) ?? (task != nil))
-            }
+            let series = pingSeries(for: key, status: status, pings: pings)
             let tcp: Int?
             if let total = status?.connections, let udp = status?.connectionsUdp { tcp = max(0, total - udp) }
             else { tcp = nil }
@@ -160,6 +146,24 @@ enum KomariMapper {
                 trafficLimitBytes: MetricMath.nonnegative(meta.trafficLimit).flatMap { $0 > 0 ? $0 : nil },
                 trafficLimitType: trafficType, trafficUsedBytes: MetricMath.traffic(up: up, down: down, type: trafficType),
                 pings: series, routeReport: RouteReportParser.parse(meta.publicRemark))
+        }
+    }
+
+    static func pingSeries(for key: String, status: KomariStatusDTO?, pings: PingOverview) -> [PingSeries] {
+        let assignedTasks = pings.tasks.filter { $0.value.clients?.contains(key) == true }.keys
+        let pingIDs = Set((status?.ping ?? [:]).keys)
+            .union(pings.records[key, default: [:]].keys).union(assignedTasks)
+        return pingIDs.sorted().map { id in
+            let summary = status?.ping?[id]
+            let task = pings.tasks[id]
+            let samples = pings.records[key]?[id] ?? []
+            // The status API's `latest` means last successful ping in 1.6.1.
+            // Prefer the most recent actual sample so a failed latest probe stays failed.
+            return PingSeries(id: id, name: task?.name ?? summary?.name ?? "探测 \(id)",
+                              kind: task?.type ?? "unknown",
+                              latestMilliseconds: samples.last?.value,
+                              lossPercent: summary?.loss.map { min(100, max(0, $0)) }, samples: samples,
+                              isAssigned: task?.clients?.contains(key) ?? (task != nil))
         }
     }
 

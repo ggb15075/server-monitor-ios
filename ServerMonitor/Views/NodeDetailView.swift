@@ -4,13 +4,18 @@ import Charts
 @MainActor
 struct NodeDetailView: View {
     @EnvironmentObject private var store: MonitorStore
+    @Environment(\.scenePhase) private var scenePhase
     let nodeID: String
     @State private var history: [MetricSample] = []
-    @State private var isLoadingHistory = false
+    @State private var historyRequest: UUID?
+    @State private var historyRetry = UUID()
+    @State private var loadedHistoryScope = ""
     @State private var historyError: String?
     @State private var calibrating = false
 
     private var node: ServerNode? { store.nodes.first { $0.id == nodeID } }
+    private var isLoadingHistory: Bool { historyRequest != nil }
+    private var historyScope: String { "\(store.connectionID)-\(nodeID)" }
 
     var body: some View {
         ScrollView {
@@ -56,10 +61,22 @@ struct NodeDetailView: View {
         .background(MonitorStyle.background)
         .navigationTitle(node?.name ?? "服务器详情")
         .navigationBarTitleDisplayMode(.inline)
-        .task(id: nodeID) { await loadHistory() }
-        .refreshable {
-            await store.refresh()
+        .task(id: "\(historyScope)-\(scenePhase == .active)-\(historyRetry)") {
+            guard !Task.isCancelled else { return }
+            guard scenePhase == .active else {
+                historyRequest = nil
+                return
+            }
+            if loadedHistoryScope != historyScope {
+                history = []
+                loadedHistoryScope = historyScope
+            }
             await loadHistory()
+        }
+        .refreshable {
+            async let metrics: Void = store.refresh()
+            await loadHistory()
+            _ = await metrics
         }
     }
 
@@ -73,7 +90,7 @@ struct NodeDetailView: View {
             }
             if let historyError {
                 Text(historyError).font(.footnote).foregroundColor(.secondary)
-                Button("重新读取历史") { Task { await loadHistory() } }.font(.footnote.weight(.semibold))
+                Button("重新读取历史") { historyRetry = UUID() }.font(.footnote.weight(.semibold))
             } else if history.isEmpty && !isLoadingHistory {
                 Text("暂无历史记录。探针运行一段时间后，后端会开始积累数据。")
                     .font(.footnote).foregroundColor(.secondary)
@@ -199,16 +216,17 @@ struct NodeDetailView: View {
     }
 
     private func loadHistory() async {
-        guard !isLoadingHistory else { return }
-        isLoadingHistory = true
+        guard !Task.isCancelled, scenePhase == .active else { return }
+        let requestID = UUID()
+        historyRequest = requestID
         historyError = nil
-        defer { isLoadingHistory = false }
+        defer { if historyRequest == requestID { historyRequest = nil } }
         do {
             let samples = try await store.fetchHistory(nodeID: nodeID)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, historyRequest == requestID else { return }
             history = samples.sorted { $0.time < $1.time }
         } catch {
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, historyRequest == requestID, !(error is CancellationError) else { return }
             historyError = "读取历史失败：\(error.localizedDescription)"
         }
     }

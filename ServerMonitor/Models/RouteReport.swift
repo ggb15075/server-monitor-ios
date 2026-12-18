@@ -54,19 +54,14 @@ struct RouteMeasurement: Equatable {
     }
 }
 
-/// TcpQuality measures IPv4 return paths only. Never use it as forward evidence.
+/// TcpQuality measures IPv4 return paths only. Forward blocks in public remarks
+/// are historical and no longer have an active collector.
 struct DashboardRouteSummary {
     let returnTitle: String?
-    let forwardTitle: String?
     let returnWarning: Bool
-    let forwardStale: Bool
 
     init(report: RouteReport?, tcp: TCPQualityReport?, refreshFailed: Bool, now: Date = Date()) {
         let legacy = report?.returnRoute
-        let forward = report?.forward
-        let staleForward = forward?.isStale(at: now) == true
-        forwardStale = staleForward
-        forwardTitle = forward.map { "去程 \($0.dashboardSummary)\(staleForward ? " · 过期" : "")" }
 
         var seen = Set<String>()
         let labels = (tcp?.rows ?? []).compactMap { point -> String? in

@@ -72,10 +72,10 @@ struct DashboardView: View {
             .refreshable { await refreshDashboard() }
             .task(id: "\(store.connectionID)-\(scenePhase == .active)") {
                 guard scenePhase == .active, !store.isDemo else { return }
+                // Let the active-scene transition and live readings go first.
+                do { try await Task.sleep(nanoseconds: 400_000_000) } catch { return }
                 while !Task.isCancelled {
-                    async let quality: Void = store.refreshTCPSummaries()
-                    async let cities: Void = store.refreshCities()
-                    _ = await (quality, cities)
+                    store.requestDashboardReports()
                     do { try await Task.sleep(nanoseconds: 60_000_000_000) } catch { return }
                 }
             }
@@ -84,10 +84,8 @@ struct DashboardView: View {
     }
 
     private func refreshDashboard() async {
-        async let metrics: Void = store.refresh()
-        async let quality: Void = store.refreshTCPSummaries()
-        async let cities: Void = store.refreshCities(force: true)
-        _ = await (metrics, quality, cities)
+        store.requestDashboardReports(forceCities: true)
+        await store.refresh()
     }
 
     private var header: some View {
@@ -212,21 +210,37 @@ struct CityDashboardGrid: View {
     @EnvironmentObject private var store: MonitorStore
     let groups: [DashboardCityGroup]
 
-    private let columns = [GridItem(.flexible(minimum: 0), spacing: 12, alignment: .top),
-                           GridItem(.flexible(minimum: 0), spacing: 12, alignment: .top)]
-
     var body: some View {
-        // Each section starts a fresh row, including after an odd number of servers.
-        LazyVGrid(columns: columns, alignment: .leading, spacing: 12) {
+        // Keep both columns in one stable row. A nested lazy grid can discard
+        // horizontal scroll views while iOS is capturing the app-switcher snapshot.
+        LazyVStack(alignment: .leading, spacing: 12) {
             ForEach(groups) { group in
-                Section {
-                    ForEach(group.nodes) { node in
-                        serverTile(node)
+                cityHeader(group)
+                ForEach(rows(in: group), id: \.id) { row in
+                    HStack(alignment: .top, spacing: 12) {
+                        serverTile(row.first).frame(minWidth: 0, maxWidth: .infinity)
+                        if let second = row.second {
+                            serverTile(second).frame(minWidth: 0, maxWidth: .infinity)
+                        } else {
+                            Color.clear.frame(minWidth: 0, maxWidth: .infinity, maxHeight: 1)
+                                .accessibilityHidden(true)
+                        }
                     }
-                } header: {
-                    cityHeader(group)
                 }
             }
+        }
+    }
+
+    private struct Row {
+        let first: ServerNode
+        let second: ServerNode?
+        var id: String { first.id }
+    }
+
+    private func rows(in group: DashboardCityGroup) -> [Row] {
+        stride(from: 0, to: group.nodes.count, by: 2).map { index in
+            Row(first: group.nodes[index],
+                second: index + 1 < group.nodes.count ? group.nodes[index + 1] : nil)
         }
     }
 
@@ -265,19 +279,11 @@ struct CityDashboardGrid: View {
             .accessibilityIdentifier("node-" + node.id)
             .buttonStyle(.plain)
 
-            if node.routeReport != nil || report != nil {
-                // Keep the horizontal scroll area separate from both navigation links.
-                ScrollView(.horizontal) {
-                    HStack(spacing: 5) {
-                        DashboardRouteBadges(report: node.routeReport, tcp: report,
-                                             refreshFailed: store.tcpSummaryStale, compact: true)
-                    }
-                    .fixedSize(horizontal: true, vertical: false)
-                    .padding(.horizontal, 10)
-                    .frame(minHeight: 32)
-                }
-                .accessibilityIdentifier("route-badges-" + node.id)
-                .background(MonitorStyle.muted.opacity(0.25))
+            if node.routeReport?.returnRoute != nil || report?.rows.isEmpty == false {
+                let badges = DashboardRouteSummary(report: node.routeReport, tcp: report,
+                                                    refreshFailed: store.tcpSummaryStale)
+                DashboardRouteStrip(nodeID: node.id, title: badges.returnTitle, warning: badges.returnWarning)
+                    .equatable()
             }
 
             if let report, !report.rows.isEmpty {
@@ -314,6 +320,25 @@ struct CityDashboardGrid: View {
         .buttonStyle(.plain)
         .background(MonitorStyle.card)
         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+}
+
+// Isolate the horizontal scroller from changes to CPU, counters and loading state.
+private struct DashboardRouteStrip: View, Equatable {
+    let nodeID: String
+    let title: String?
+    let warning: Bool
+
+    var body: some View {
+        ScrollView(.horizontal) {
+            Pill(title: title ?? "线路未检测", color: warning ? MonitorStyle.orange : MonitorStyle.mint, compact: true)
+                .accessibilityIdentifier("dashboard-return-route")
+                .fixedSize(horizontal: true, vertical: false)
+                .padding(.horizontal, 10)
+                .frame(minHeight: 32)
+        }
+        .accessibilityIdentifier("route-badges-" + nodeID)
+        .background(MonitorStyle.muted.opacity(0.25))
     }
 }
 

@@ -245,12 +245,7 @@ struct DashboardRouteBadges: View {
         if let inbound = badges.returnTitle {
             Pill(title: inbound, color: badges.returnWarning ? MonitorStyle.orange : MonitorStyle.mint, compact: compact)
                 .accessibilityIdentifier("dashboard-return-route")
-        }
-        if let outbound = badges.forwardTitle {
-            Pill(title: outbound, color: badges.forwardStale ? MonitorStyle.orange : MonitorStyle.blue, compact: compact)
-                .accessibilityIdentifier("dashboard-forward-route")
-        }
-        if badges.returnTitle == nil && badges.forwardTitle == nil {
+        } else {
             Pill(title: "线路未检测", compact: compact)
         }
     }

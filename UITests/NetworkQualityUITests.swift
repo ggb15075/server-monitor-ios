@@ -125,6 +125,55 @@ final class NetworkQualityUITests: XCTestCase {
         scrollToShanghai()
     }
 
+    func testLiveDashboardAndDetailResumeAfterReturningFromHome() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["--demo-live"]
+        app.launch()
+        let elements = app.descendants(matching: .any)
+        func element(_ id: String) -> XCUIElement { elements.matching(identifier: id).firstMatch }
+        func returnFromHome() {
+            XCUIDevice.shared.press(.home)
+            // A suspended process is fine. A terminated process that activate() would relaunch is not.
+            let backgrounded = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+                let state = app.state
+                return state == .runningBackground || state == .runningBackgroundSuspended
+            }, object: nil)
+            XCTAssertEqual(XCTWaiter.wait(for: [backgrounded], timeout: 8), .completed)
+            app.activate()
+            XCTAssertTrue(app.wait(for: .runningForeground, timeout: 10))
+        }
+        let first = element("node-demo-san-jose")
+        let refresh = app.buttons["刷新监控"]
+        func checkDashboard() {
+            XCTAssertTrue(app.navigationBars["云哨"].waitForExistence(timeout: 8))
+            for suffix in ["", "-2", "-3", "-4"] {
+                let card = element("node-demo-san-jose" + suffix)
+                XCTAssertTrue(card.isHittable, "Expected the same visible San Jose cards after resuming")
+            }
+            // Check automatic polling before manual refresh can change the demo values.
+            assertCardMetricsChange(first)
+            XCTAssertTrue(refresh.isEnabled && refresh.isHittable)
+            refresh.tap()
+            assertCardMetricsChange(first)
+        }
+
+        XCTAssertTrue(element("city-美国 · 洛杉矶").waitForExistence(timeout: 10))
+        scrollToHeader(element("city-美国 · 圣何塞"), in: app)
+        XCTAssertTrue(first.isHittable)
+        returnFromHome()
+        checkDashboard()
+        try capture("CityForeground.png")
+
+        first.tap()
+        let detail = app.navigationBars["SJC · Edge 01"]
+        XCTAssertTrue(detail.waitForExistence(timeout: 8))
+        returnFromHome()
+        XCTAssertTrue(detail.waitForExistence(timeout: 8))
+        XCTAssertTrue(detail.buttons.firstMatch.isHittable)
+        detail.buttons.firstMatch.tap()
+        checkDashboard()
+    }
+
     func testDashboardRouteBadgesScrollHorizontallyAndAllowVerticalScrolling() throws {
         let app = XCUIApplication()
         app.launchArguments = ["--demo"]
@@ -132,22 +181,20 @@ final class NetworkQualityUITests: XCTestCase {
         let strip = app.scrollViews["route-badges-demo-los-angeles"]
         XCTAssertTrue(strip.waitForExistence(timeout: 10))
         let inbound = strip.staticTexts["dashboard-return-route"]
-        let outbound = strip.staticTexts["dashboard-forward-route"]
+        // The demo node has a legacy forward block. Only its measured return route belongs here.
+        XCTAssertFalse(strip.staticTexts["dashboard-forward-route"].exists)
+        XCTAssertTrue(inbound.label.hasPrefix("回程 "))
         XCTAssertTrue(inbound.label.contains("163→4837"))
         XCTAssertTrue(inbound.label.contains("IPv4 三网"))
 
-        func forwardIsVisible() -> Bool {
-            guard outbound.exists, outbound.isHittable else { return false }
-            return strip.frame.contains(CGPoint(x: outbound.frame.midX, y: outbound.frame.midY))
-        }
-
-        XCTAssertFalse(forwardIsVisible(), "Fixture must extend beyond the narrow route strip")
+        let initialX = inbound.frame.minX
         let startX = strip.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5))
         let endX = strip.coordinate(withNormalizedOffset: CGVector(dx: 0.08, dy: 0.5))
-        for _ in 0..<4 where !forwardIsVisible() {
+        for _ in 0..<4 where inbound.frame.minX >= initialX - 10 {
             startX.press(forDuration: 0.1, thenDragTo: endX, withVelocity: .fast, thenHoldForDuration: 0.15)
         }
-        XCTAssertTrue(forwardIsVisible())
+        XCTAssertLessThan(inbound.frame.minX, initialX - 10, "The long return label must scroll horizontally")
+        XCTAssertFalse(strip.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "去程")).firstMatch.exists)
         XCTAssertTrue(app.navigationBars["云哨"].exists)
         try capture("CityRouteBadges.png")
 

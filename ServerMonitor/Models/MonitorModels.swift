@@ -143,10 +143,34 @@ enum MetricMath {
 }
 
 enum KomariDate {
+    // A single ping response can contain 6,000 timestamps. Keep Foundation's
+    // mutable parsers local to the calling thread so that rendering a card
+    // never waits on a lock held by the history decoder. Parsing is synchronous.
+    private final class Parsers {
+        let whole = ISO8601DateFormatter()
+        let fractional = ISO8601DateFormatter()
+
+        init() {
+            fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        }
+    }
+
+    private static let cacheKey = "com.ggb15075.servermonitor.KomariDate.parsers"
+
+    private static var threadParsers: Parsers {
+        let cache = Thread.current.threadDictionary
+        if let parsers = cache[cacheKey] as? Parsers { return parsers }
+        let parsers = Parsers()
+        cache[cacheKey] = parsers
+        return parsers
+    }
+
     static func parse(_ text: String?) -> Date? {
         guard let text = text, !text.isEmpty, !text.hasPrefix("0001-") else { return nil }
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return fractional.date(from: text) ?? ISO8601DateFormatter().date(from: text)
+        let parsers = threadParsers
+        if !text.contains("."), !text.contains(",") {
+            return parsers.whole.date(from: text) ?? parsers.fractional.date(from: text)
+        }
+        return parsers.fractional.date(from: text) ?? parsers.whole.date(from: text)
     }
 }

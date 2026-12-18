@@ -23,6 +23,11 @@ final class MonitorStore: ObservableObject {
     private var client: KomariClient?
     private var pollingTask: Task<Void, Never>?
     private var refreshTask: Task<MonitorSnapshot, Error>?
+    private var probeTask: Task<Void, Never>?
+    private var summariesTask: Task<Void, Never>?
+    private var citiesTask: Task<Void, Never>?
+    // Scrolling to the app switcher suspends requests, not the authenticated panel.
+    private var connection = UUID()
     private var generation = UUID()
     private var active = false
 #if DEBUG
@@ -46,9 +51,19 @@ final class MonitorStore: ObservableObject {
         }
     }
 
+#if DEBUG
+    init(testClient: KomariClient, defaults: UserDefaults) {
+        self.defaults = defaults
+        client = testClient
+    }
+#endif
+
     deinit {
         pollingTask?.cancel()
         refreshTask?.cancel()
+        probeTask?.cancel()
+        summariesTask?.cancel()
+        citiesTask?.cancel()
     }
 
     var storedToken: String {
@@ -57,7 +72,7 @@ final class MonitorStore: ObservableObject {
     }
 
     /// Changes when the panel/session changes so detail tasks discard previous credentials and data.
-    var connectionID: String { generation.uuidString }
+    var connectionID: String { connection.uuidString }
 
     func testConnection(_ config: PanelConfig, token: String) async throws -> Int {
         let candidate = try KomariClient(config: config, token: token)
@@ -108,6 +123,7 @@ final class MonitorStore: ObservableObject {
     }
 
     func refresh() async {
+        guard active, !Task.isCancelled else { return }
 #if DEBUG
         if isDemo && liveDemoEnabled {
             advanceLiveDemo()
@@ -116,7 +132,7 @@ final class MonitorStore: ObservableObject {
 #endif
         guard !isDemo, let client = client, refreshTask == nil else { return }
         let requestGeneration = generation
-        let task = Task { try await client.snapshot() }
+        let task = Task { try await client.snapshot(includeProbes: false) }
         refreshTask = task
         isLoading = true
         defer {
@@ -132,6 +148,7 @@ final class MonitorStore: ObservableObject {
             if warningMessage != result.pingWarning { warningMessage = result.pingWarning }
             if errorMessage != nil { errorMessage = nil }
             lastUpdated = Date()
+            startProbeRefresh(client)
         } catch {
             guard generation == requestGeneration, !Task.isCancelled else { return }
             if error is CancellationError || (error as? URLError)?.code == .cancelled { return }
@@ -140,6 +157,42 @@ final class MonitorStore: ObservableObject {
             // Retained data is explicitly stale: never continue showing an unverified online badge.
             if nodes.contains(where: \.isOnline) {
                 nodes = nodes.map { var node = $0; node.isOnline = false; return node }
+            }
+        }
+    }
+
+    private func startProbeRefresh(_ client: KomariClient) {
+        guard probeTask == nil else { return }
+        let ticket = generation
+        probeTask = Task { [weak self] in
+            let update = try? await client.refreshProbes()
+            guard let self, self.generation == ticket else { return }
+            self.probeTask = nil
+            guard let update, !Task.isCancelled else { return }
+            var current = self.nodes
+            for index in current.indices {
+                current[index].pings = update.series[current[index].id] ?? []
+            }
+            if current != self.nodes { self.nodes = current }
+            if self.warningMessage != update.warning { self.warningMessage = update.warning }
+        }
+    }
+
+    // Share report reads between the timer, pull to refresh and the toolbar.
+    // UIRefreshControl only waits for live metrics.
+    func requestDashboardReports(forceCities: Bool = false) {
+        guard active, !isDemo, client != nil, !Task.isCancelled else { return }
+        let ticket = generation
+        if summariesTask == nil {
+            summariesTask = Task { [weak self] in
+                await self?.refreshTCPSummaries()
+                if self?.generation == ticket { self?.summariesTask = nil }
+            }
+        }
+        if citiesTask == nil {
+            citiesTask = Task { [weak self] in
+                await self?.refreshCities(force: forceCities)
+                if self?.generation == ticket { self?.citiesTask = nil }
             }
         }
     }
@@ -156,7 +209,10 @@ final class MonitorStore: ObservableObject {
     func fetchHistory(nodeID: String) async throws -> [MetricSample] {
         if isDemo { return DemoData.history(nodeID: nodeID) }
         guard let client = client else { return [] }
-        return try await client.history(nodeID: nodeID)
+        let ticket = generation
+        let samples = try await client.history(nodeID: nodeID)
+        guard ticket == generation, !Task.isCancelled else { throw CancellationError() }
+        return samples
     }
 
     // One read of the panel's existing IP reports, never a new geolocation request per card.
@@ -315,7 +371,7 @@ final class MonitorStore: ObservableObject {
         guard active != value else { return }
         active = value
         if value { startPolling() }
-        else { stopCurrentRequests() }
+        else { stopCurrentRequests(changingPanel: false) }
     }
 
     func useDemo() {
@@ -414,13 +470,20 @@ final class MonitorStore: ObservableObject {
     }
 #endif
 
-    private func stopCurrentRequests() {
+    private func stopCurrentRequests(changingPanel: Bool = true) {
+        if changingPanel { connection = UUID() }
         generation = UUID()
+        probeTask?.cancel()
+        probeTask = nil
+        summariesTask?.cancel()
+        summariesTask = nil
+        citiesTask?.cancel()
+        citiesTask = nil
         pollingTask?.cancel()
         pollingTask = nil
         refreshTask?.cancel()
         refreshTask = nil
-        isLoading = false
+        if isLoading { isLoading = false }
     }
 
     private static func friendlyError(_ error: Error) -> String {

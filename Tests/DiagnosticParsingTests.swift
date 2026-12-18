@@ -53,7 +53,7 @@ final class DiagnosticParsingTests: XCTestCase {
         XCTAssertNil(demoJob.officialReportURL)
         XCTAssertFalse(demoJob.hasFullReport)
         store.setActive(false)
-        XCTAssertNotEqual(store.connectionID, connection)
+        XCTAssertEqual(store.connectionID, connection)
         let inactiveConnection = store.connectionID
         store.setActive(false)
         XCTAssertEqual(store.connectionID, inactiveConnection)

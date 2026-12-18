@@ -22,12 +22,15 @@ actor KomariClient {
     private let url: URL
     private let token: String
     private let session: URLSession
+    private let liveSession: URLSession
+    private var latestStatuses: [String: KomariStatusDTO] = [:]
+    private var pingWarning: String?
     private var pingCache = PingOverview()
     private var pingUpdatedAt: Date?
     private var pingGeneration = UUID()
     private var configuringFujian = false
 
-    init(config: PanelConfig, token: String) throws {
+    init(config: PanelConfig, token: String, protocolClass: URLProtocol.Type? = nil) throws {
         let panelURL = try config.validatedURL()
         self.panelURL = panelURL
         self.url = panelURL.appendingPathComponent("api/rpc2")
@@ -38,12 +41,23 @@ actor KomariClient {
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.httpCookieStorage = nil
         configuration.urlCache = nil
+        if let protocolClass { configuration.protocolClasses = [protocolClass] }
         self.session = URLSession(configuration: configuration, delegate: NoRedirectDelegate(), delegateQueue: nil)
+        // A stalled history or report request must not occupy a live connection.
+        configuration.timeoutIntervalForRequest = 7
+        configuration.timeoutIntervalForResource = 10
+        self.liveSession = URLSession(configuration: configuration, delegate: NoRedirectDelegate(), delegateQueue: nil)
     }
 
-    deinit { session.invalidateAndCancel() }
+    deinit {
+        session.invalidateAndCancel()
+        liveSession.invalidateAndCancel()
+    }
 
-    func cancel() { session.invalidateAndCancel() }
+    func cancel() {
+        session.invalidateAndCancel()
+        liveSession.invalidateAndCancel()
+    }
 
     /// Called only after an administrator opts in. Never update or delete old task IDs.
     func enableFujianProbes(nodeIDs: [String]) async throws -> Int {
@@ -85,12 +99,20 @@ actor KomariClient {
         return created
     }
 
-    func snapshot() async throws -> MonitorSnapshot {
+    func snapshot(includeProbes: Bool = true) async throws -> MonitorSnapshot {
         async let metadata: [String: KomariNodeDTO] = call("common:getNodes")
         async let statuses: [String: KomariStatusDTO] = call("common:getNodesLatestStatus")
         let (meta, live) = try await (metadata, statuses)
         try Task.checkCancellation()
-        var warning: String?
+        latestStatuses = live
+        if includeProbes { _ = try await refreshProbes() }
+        try Task.checkCancellation()
+        return MonitorSnapshot(nodes: KomariMapper.nodes(meta, statuses: live, pings: pingCache), pingWarning: pingWarning)
+    }
+
+    /// Runs independently of the live snapshot. Never replay an earlier CPU or traffic reading.
+    func refreshProbes() async throws -> (series: [String: [PingSeries]], warning: String?)? {
+        try Task.checkCancellation()
         if pingUpdatedAt.map({ Date().timeIntervalSince($0) >= 60 }) ?? true {
             let generation = pingGeneration
             do {
@@ -104,19 +126,28 @@ actor KomariClient {
                 for task in tasks {
                     if let id = task.id { nextCache.tasks[String(id)] = task }
                 }
+                try Task.checkCancellation()
+                pingWarning = nil
                 pingCache = nextCache
                 pingUpdatedAt = Date()
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
                 if Task.isCancelled || generation != pingGeneration { throw CancellationError() }
-                warning = "实时指标已更新；网络探测历史暂时无法读取，稍后自动重试。"
+                pingWarning = "实时指标已更新；网络探测历史暂时无法读取，稍后自动重试。"
                 // Failed history refresh must not display an earlier window as current.
                 pingCache = PingOverview()
                 pingUpdatedAt = nil
             }
+            let ids = Set(latestStatuses.keys).union(pingCache.records.keys)
+                .union(pingCache.tasks.values.flatMap { $0.clients ?? [] })
+            var series: [String: [PingSeries]] = [:]
+            for id in ids {
+                series[id] = KomariMapper.pingSeries(for: id, status: latestStatuses[id], pings: pingCache)
+            }
+            return (series, pingWarning)
         }
-        return MonitorSnapshot(nodes: KomariMapper.nodes(meta, statuses: live, pings: pingCache), pingWarning: warning)
+        return nil
     }
 
     func history(nodeID: String) async throws -> [MetricSample] {
@@ -191,7 +222,9 @@ actor KomariClient {
         request.httpBody = try JSONSerialization.data(withJSONObject: [
             "jsonrpc": "2.0", "id": UUID().uuidString, "method": method, "params": params
         ])
-        let (data, response) = try await session.data(for: request)
+        try Task.checkCancellation()
+        let transport = (method == "common:getNodes" || method == "common:getNodesLatestStatus") ? liveSession : session
+        let (data, response) = try await transport.data(for: request)
         try Task.checkCancellation()
         guard let response = response as? HTTPURLResponse else { throw MonitorError.invalidResponse }
         if [401, 403].contains(response.statusCode) { throw MonitorError.unauthorized }
