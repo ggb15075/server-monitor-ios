@@ -210,13 +210,14 @@ final class NetworkQualityUITests: XCTestCase {
         let elements = app.descendants(matching: .any)
         func element(_ id: String) -> XCUIElement { elements.matching(identifier: id).firstMatch }
         func returnFromHome() {
+            let home = XCUIApplication(bundleIdentifier: "com.apple.springboard")
             XCUIDevice.shared.press(.home)
+            // Synchronize with the system's Home transition before inspecting the app.
+            XCTAssertTrue(home.wait(for: .runningForeground, timeout: 15), "Home screen never became active")
+            let state = app.state
             // A suspended process is fine. A terminated process that activate() would relaunch is not.
-            let backgrounded = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-                let state = app.state
-                return state == .runningBackground || state == .runningBackgroundSuspended
-            }, object: nil)
-            XCTAssertEqual(XCTWaiter.wait(for: [backgrounded], timeout: 8), .completed)
+            XCTAssertTrue(state == .runningBackground || state == .runningBackgroundSuspended,
+                          "Expected the same running app in the background; observed \(state.rawValue)")
             app.activate()
             XCTAssertTrue(app.wait(for: .runningForeground, timeout: 10))
         }
