@@ -98,7 +98,29 @@ struct TrafficSummary {
     var note: String?
     var agentCounters: String?
 
-    init?(node: ServerNode, report: TrafficReport?, now: Date = Date()) {
+    init?(node: ServerNode, report: TrafficReport?, readState: DashboardReportState = .ready,
+          now: Date = Date()) {
+        // Panel quota fields can be placeholders. Only use them as a fallback
+        // after the hub has confirmed this connection uses the legacy format.
+        if readState != .ready {
+            if readState == .failed, let report, report.source == .manual,
+               report.displayState(at: Int(now.timeIntervalSince1970)) == .unlimited {
+                title = "累计流量 · 报告同步失败"
+                value = Self.counters(node)
+                note = "上次报告为不限额，当前显示探针累计计数。"
+                warning = true
+                return
+            }
+            title = "流量报告"
+            switch readState {
+            case .loading: value = "同步中"
+            case .failed:
+                value = "同步失败"
+                warning = true
+            case .empty, .ready: value = "暂无数据"
+            }
+            return
+        }
         guard let report else {
             guard let quota = TrafficQuota(node: node) else {
                 guard MetricMath.nonnegative(node.totalUploadBytes) != nil ||
@@ -165,7 +187,7 @@ struct TrafficSummary {
             note = "vnStat 累计上传 \(Self.amount(tx))，下载 \(Self.amount(rx))。"
         }
         // Keep the panel's existing counters separate from a missing or outdated billing snapshot.
-        if warning, let quota = TrafficQuota(node: node) {
+        if warning, report.source != .unknown, let quota = TrafficQuota(node: node) {
             agentCounters = Self.legacyValue(quota)
         }
     }

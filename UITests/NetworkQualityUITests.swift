@@ -8,6 +8,60 @@ final class NetworkQualityUITests: XCTestCase {
         XCUIDevice.shared.orientation = .portrait
     }
 
+    func testColdDashboardHidesPanelPlaceholdersAndRefreshesAfterHome() {
+        let app = XCUIApplication()
+        app.launchArguments = ["--test-dashboard-cold"]
+        app.launch()
+        let card = app.descendants(matching: .any).matching(identifier: "node-fixture").firstMatch
+        let route = app.scrollViews["route-badges-fixture"].staticTexts["dashboard-return-route"]
+        let refresh = app.buttons["刷新监控"]
+        func checkNoPlaceholders(_ label: String) {
+            for text in ["探针累计", "100 TiB", "含旧值", "待确认", "过期"] {
+                XCTAssertFalse(label.contains(text), label)
+            }
+        }
+        func expectNewReport(after previous: String) {
+            let predicate = NSPredicate(format: "label BEGINSWITH %@ AND label ENDSWITH %@ AND label != %@",
+                                        "回程 163-", "IPv4 三网", previous)
+            let updated = XCTNSPredicateExpectation(predicate: predicate, object: route)
+            XCTAssertEqual(XCTWaiter.wait(for: [updated], timeout: 10), .completed)
+            checkNoPlaceholders(route.label)
+        }
+
+        // Metrics must render while both history and official reports are held back.
+        XCTAssertTrue(card.waitForExistence(timeout: 10))
+        let pending = card.label
+        XCTAssertTrue(pending.contains("阿里云") && pending.contains("CPU"), pending)
+        XCTAssertTrue(pending.contains("流量报告") && pending.contains("缓存 · 同步中"), pending)
+        checkNoPlaceholders(pending)
+        XCTAssertEqual(route.label, "回程同步中")
+        app.buttons["fixture-release"].tap()
+
+        expectNewReport(after: "")
+        let history = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label CONTAINS %@", "最近记录"),
+                                                object: card)
+        XCTAssertEqual(XCTWaiter.wait(for: [history], timeout: 10), .completed)
+        let ready = card.label
+        XCTAssertTrue(ready.contains("累计流量") && ready.contains("6 MiB") && ready.contains("12 MiB"), ready)
+        checkNoPlaceholders(ready)
+
+        let initial = route.label
+        XCUIDevice.shared.press(.home)
+        let background = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            let state = app.state
+            return state == .runningBackground || state == .runningBackgroundSuspended
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [background], timeout: 8), .completed)
+        app.activate()
+        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 10))
+        expectNewReport(after: initial)
+        let resumed = route.label
+        XCTAssertTrue(refresh.isHittable && refresh.isEnabled)
+        refresh.tap()
+        expectNewReport(after: resumed)
+        checkNoPlaceholders(card.label)
+    }
+
     func testManualSpeedTabPreservesOtherTabsAndNeverSubmitsInDemo() throws {
         let app = XCUIApplication()
         app.launchArguments = ["--demo-node-detail"]

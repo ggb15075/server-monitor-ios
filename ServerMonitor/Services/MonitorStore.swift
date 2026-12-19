@@ -17,6 +17,47 @@ final class MonitorStore: ObservableObject {
     @Published private(set) var canCalibrate = false
     @Published private(set) var cityQuality: [String: IPQualityNode] = [:]
     private var citiesUpdatedAt: Date?
+    // A missing row is meaningful only after the corresponding read finished.
+    // Older panels can omit an entire extension and retain their legacy summary.
+    @Published private(set) var dashboardReportState: DashboardReportState = .loading
+    private struct Coverage: Equatable {
+        var traffic: DashboardReportState
+        var route: DashboardReportState
+
+        init(_ state: DashboardReportState) {
+            traffic = state
+            route = state
+        }
+
+        init(_ response: RouteStatusResponse) {
+            if response.canRun, let reports = response.trafficReports {
+                traffic = reports.values == nil ? .failed : .empty
+            } else {
+                traffic = .ready
+            }
+            route = response.tcpqualityReports == nil ? .ready : .empty
+        }
+    }
+    @Published private var coverage = Coverage(.loading)
+    @Published private var detailCoverage: [String: Coverage] = [:]
+    private var retryReportsAfter: Date?
+
+    func trafficReportState(for id: String) -> DashboardReportState {
+        let state = (detailCoverage[id] ?? coverage).traffic
+        return state == .empty && trafficReports[id] != nil ? .ready : state
+    }
+
+    func routeReportState(for id: String) -> DashboardReportState {
+        let state = (detailCoverage[id] ?? coverage).route
+        return state == .empty && tcpReports[id] != nil ? .ready : state
+    }
+
+    private func resetReportReads(_ state: DashboardReportState) {
+        dashboardReportState = state
+        coverage = Coverage(state)
+        if !detailCoverage.isEmpty { detailCoverage = [:] }
+        retryReportsAfter = nil
+    }
 
     private let defaults: UserDefaults
     private let configKey = "monitor.panel.v1"
@@ -57,9 +98,13 @@ final class MonitorStore: ObservableObject {
     }
 
 #if DEBUG
-    init(testClient: KomariClient, defaults: UserDefaults) {
+    init(testClient: KomariClient, defaults: UserDefaults, panel: String? = nil, token: String = "") {
         self.defaults = defaults
         client = testClient
+        if let panel {
+            config.baseURL = panel
+            setProbeCacheScope(panel: panel, token: token)
+        }
     }
 #endif
 
@@ -128,7 +173,7 @@ final class MonitorStore: ObservableObject {
         }
     }
 
-    func refresh() async {
+    func refresh(forceProbes: Bool = false) async {
         guard active, !Task.isCancelled else { return }
 #if DEBUG
         if isDemo && liveDemoEnabled {
@@ -138,7 +183,12 @@ final class MonitorStore: ObservableObject {
 #endif
         guard !isDemo, let client = client, refreshTask == nil else { return }
         let requestGeneration = generation
-        let task = Task { try await client.snapshot(includeProbes: false) }
+        if let due = retryReportsAfter, Date() >= due { requestDashboardReports() }
+        let prefetch = probeTask == nil
+        let task = Task {
+            try await client.snapshot(includeProbes: false, prefetchProbes: prefetch,
+                                      forceProbes: prefetch && forceProbes, probeSessionID: requestGeneration)
+        }
         refreshTask = task
         isLoading = true
         defer {
@@ -163,13 +213,20 @@ final class MonitorStore: ObservableObject {
             if errorMessage != message { errorMessage = message }
             // Retained data is explicitly stale: never continue showing an unverified online badge.
             if case MonitorError.unauthorized = error {
+                probeTask?.cancel()
+                summariesTask?.cancel()
+                citiesTask?.cancel()
                 savedProbes = [:]
                 defaults.removeObject(forKey: probeCacheKey)
-                nodes = nodes.map { var node = $0; node.isOnline = false; node.pings = []
-                    node.probeReadState = .unavailable; return node }
+                clearCities()
+                tcpReports = [:]
+                invalidateTraffic(error)
+                resetReportReads(.failed)
+                retryReportsAfter = Date().addingTimeInterval(15)
+                nodes = []
             } else if nodes.contains(where: \.isOnline) {
                 nodes = nodes.map { var node = $0; node.isOnline = false
-                    if node.pings.contains(where: { !$0.samples.isEmpty }) { node.probeReadState = .stale }
+                    if node.pings.contains(where: { !$0.samples.isEmpty }) { node.probeReadState = .failed }
                     return node }
             }
         }
@@ -198,6 +255,7 @@ final class MonitorStore: ObservableObject {
             guard let series = update.series[id] else { continue }
             current[index].pings = series
             current[index].probeReadState = update.state[id] ?? .unavailable
+            if current[index].probeReadState == .empty { savedProbes[id] = nil }
             if !update.accessDenied && current[index].probeReadState == .ready && probeCacheOwner != nil {
                 let genuine = FujianProbeArchive.cacheable(series, at: Date())
                 savedProbes[id] = genuine.isEmpty ? nil : genuine
@@ -226,14 +284,14 @@ final class MonitorStore: ObservableObject {
         guard probeCacheOwner != nil, !savedProbes.isEmpty else { return readings }
         return readings.map { reading in
             var node = reading
-            guard node.probeReadState != .ready,
+            guard node.probeReadState == .loading || node.probeReadState == .failed,
                   let current = savedProbes[node.id],
                   !node.pings.contains(where: { !$0.samples.isEmpty }) else { return node }
             let valid = FujianProbeArchive.cacheable(current, at: now)
             guard !valid.isEmpty else { return node }
-            // An observed historical chart is not proof the last probe succeeded.
+            // Cache provenance and sample age are independent. Keep .loading
+            // or .failed here. The chart derives actual expiry from timestamps.
             node.pings = valid
-            node.probeReadState = .stale
             return node
         }
     }
@@ -327,11 +385,18 @@ final class MonitorStore: ObservableObject {
             let truncated = status.canRun && status.trafficReportsTruncated == true
             if trafficReportsTruncated != truncated { trafficReportsTruncated = truncated }
             updateTraffic(status.trafficReports, admin: status.canRun)
+            let next = Coverage(status)
+            if coverage != next { coverage = next }
+            if !detailCoverage.isEmpty { detailCoverage = [:] }
+            if dashboardReportState != .ready { dashboardReportState = .ready }
+            retryReportsAfter = next.traffic == .failed ? Date().addingTimeInterval(15) : nil
             if tcpSummaryStale { tcpSummaryStale = false }
         } catch {
             guard generation == requestGeneration, !Task.isCancelled else { return }
             if case MonitorError.unauthorized = error, !tcpReports.isEmpty { tcpReports = [:] }
             invalidateTraffic(error)
+            resetReportReads(.failed)
+            retryReportsAfter = Date().addingTimeInterval(15)
             if !tcpSummaryStale { tcpSummaryStale = true }
         }
     }
@@ -363,6 +428,13 @@ final class MonitorStore: ObservableObject {
             guard requestGeneration == generation, !Task.isCancelled else { throw CancellationError() }
             if case MonitorError.unauthorized = error { tcpReports[nodeID] = nil }
             invalidateTraffic(error, nodeID: nodeID)
+            if case MonitorError.unauthorized = error {
+                tcpReports = [:]
+                resetReportReads(.failed)
+            } else {
+                detailCoverage[nodeID] = Coverage(.failed)
+            }
+            retryReportsAfter = Date().addingTimeInterval(15)
             throw error
         }
         guard requestGeneration == generation, !Task.isCancelled else { throw CancellationError() }
@@ -370,6 +442,8 @@ final class MonitorStore: ObservableObject {
             tcpReports[nodeID] = result.tcpqualityReports?[nodeID]
         }
         updateTraffic(result.trafficReports, admin: result.canRun, nodeID: nodeID)
+        let next = Coverage(result)
+        if detailCoverage[nodeID] != next { detailCoverage[nodeID] = next }
         return result
     }
 
@@ -464,6 +538,7 @@ final class MonitorStore: ObservableObject {
     func useDemo() {
         stopCurrentRequests()
         isDemo = true
+        resetReportReads(.ready)
         clearCities()
         nodes = DemoData.nodes
         tcpSummaryStale = false
@@ -521,9 +596,14 @@ final class MonitorStore: ObservableObject {
         }
 #endif
         guard !isDemo, client != nil else { return }
+        // Launch report reads before the first metrics suspension. All three
+        // streams are independent, so slow history cannot block live cards.
+        requestDashboardReports()
         pollingTask = Task { [weak self] in
+            var firstRead = true
             while !Task.isCancelled {
-                await self?.refresh()
+                await self?.refresh(forceProbes: firstRead)
+                firstRead = false
                 guard let interval = self?.config.refreshInterval else { return }
                 do { try await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000)) }
                 catch { return }
@@ -561,7 +641,10 @@ final class MonitorStore: ObservableObject {
 #endif
 
     private func stopCurrentRequests(changingPanel: Bool = true) {
-        if changingPanel { connection = UUID() }
+        if changingPanel {
+            connection = UUID()
+            resetReportReads(.loading)
+        }
         generation = UUID()
         probeTask?.cancel()
         probeTask = nil

@@ -237,13 +237,16 @@ struct MessageBanner: View {
 struct DashboardRouteBadges: View {
     let report: RouteReport?
     let tcp: TCPQualityReport?
-    let refreshFailed: Bool
+    let readState: DashboardReportState
     var compact = false
 
     var body: some View {
-        let badges = DashboardRouteSummary(report: report, tcp: tcp, refreshFailed: refreshFailed)
+        let badges = DashboardRouteSummary(report: report, tcp: tcp,
+                                           refreshFailed: readState == .failed, readState: readState)
+        let neutral = readState == .loading || readState == .empty
         if let inbound = badges.returnTitle {
-            Pill(title: inbound, color: badges.returnWarning ? MonitorStyle.orange : MonitorStyle.mint, compact: compact)
+            Pill(title: inbound, color: neutral ? .secondary : badges.returnWarning ? MonitorStyle.orange : MonitorStyle.mint,
+                 compact: compact)
                 .accessibilityIdentifier("dashboard-return-route")
         } else {
             Pill(title: "线路未检测", compact: compact)
@@ -292,8 +295,9 @@ struct TrafficSummaryView: View {
 struct ServerCard: View {
     let node: ServerNode
     let tcpReport: TCPQualityReport?
-    let tcpSummaryStale: Bool
+    let routeState: DashboardReportState
     let trafficReport: TrafficReport?
+    let trafficState: DashboardReportState
 
     var body: some View {
         VStack(alignment: .leading, spacing: 13) {
@@ -309,7 +313,7 @@ struct ServerCard: View {
                     if !node.os.isEmpty { Pill(title: node.os, color: .secondary) }
                     if node.ipv4 != nil { Pill(title: "IPv4", color: MonitorStyle.mint) }
                     if node.ipv6 != nil { Pill(title: "IPv6", color: MonitorStyle.mint) }
-                    DashboardRouteBadges(report: node.routeReport, tcp: tcpReport, refreshFailed: tcpSummaryStale)
+                    DashboardRouteBadges(report: node.routeReport, tcp: tcpReport, readState: routeState)
                     ForEach(Array(node.tags.enumerated()), id: \.offset) { _, tag in
                         Pill(title: tag, color: MonitorStyle.violet)
                     }
@@ -346,11 +350,11 @@ struct ServerCard: View {
                     .foregroundColor(node.isOnline ? MonitorStyle.mint : .secondary)
             }
             .font(.system(size: 10)).foregroundColor(.secondary)
-            if let traffic = TrafficSummary(node: node, report: trafficReport) {
+            if let traffic = TrafficSummary(node: node, report: trafficReport, readState: trafficState) {
                 TrafficSummaryView(traffic: traffic, compact: false)
             }
             Divider()
-            FujianProbePanel(node: node, report: tcpReport, stale: tcpSummaryStale, compact: false)
+            FujianProbePanel(node: node, report: tcpReport, stale: routeState == .failed, compact: false)
         }
         .padding(15)
         .background(MonitorStyle.card, in: RoundedRectangle(cornerRadius: 17))
@@ -374,16 +378,8 @@ struct FujianProbePanel: View, Equatable {
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.compact == rhs.compact && lhs.reportIsStale == rhs.reportIsStale &&
             lhs.probes.tasks == rhs.probes.tasks && lhs.probes.report == rhs.probes.report &&
-            lhs.probes.readState == rhs.probes.readState && lhs.probes.hasOldSamples == rhs.probes.hasOldSamples
-    }
-
-    private var label: String {
-        if probes.report != nil { return "大包报告" }
-        if probes.readState == .loading { return "读取中" }
-        if probes.readState == .unavailable { return "暂不可读" }
-        if probes.hasOldSamples { return "含旧值" }
-        if probes.hasSamples { return "最近记录" }
-        return probes.tasks.isEmpty ? "暂无数据" : "等待上报"
+            lhs.probes.readState == rhs.probes.readState &&
+            lhs.probes.tasks.map(lhs.probes.isStale) == rhs.probes.tasks.map(rhs.probes.isStale)
     }
 
     var body: some View {
@@ -392,8 +388,9 @@ struct FujianProbePanel: View, Equatable {
                 Image(systemName: "waveform.path.ecg").foregroundColor(MonitorStyle.mint)
                 Text("福建探测").fontWeight(.semibold)
                 Spacer(minLength: 1)
-                Text(label)
-                    .foregroundColor(probes.hasOldSamples ? MonitorStyle.orange : .secondary)
+                Text(probes.report == nil ? probes.statusLabel : "大包报告")
+                    .foregroundColor(probes.hasOldSamples || probes.readState == .failed ||
+                                     probes.readState == .unavailable ? MonitorStyle.orange : .secondary)
             }
             .font(.system(size: compact ? 11 : 13))
             .lineLimit(1).minimumScaleFactor(0.85)
@@ -409,14 +406,10 @@ struct FujianProbePanel: View, Equatable {
                 }
                 Text((reportIsStale ? "旧值 · " : "") + TCPQualityReport.dateLabel(snapshot.checkedAt) + " 北京")
                     .foregroundColor(reportIsStale ? MonitorStyle.orange : .secondary)
-                Text(probes.readState == .loading ? "正在读取实时探测记录"
-                    : probes.readState == .unavailable ? "实时记录暂不可读"
-                    : probes.tasks.isEmpty ? "实时探测可在连接设置中启用" : "等待实时探测上报")
+                Text(probes.emptyMessage)
                     .foregroundColor(.secondary)
-            } else if probes.tasks.isEmpty {
-                Text(probes.readState == .loading ? "正在读取福建三网已有记录。"
-                    : probes.readState == .unavailable ? "探测记录暂不可读，稍后自动重试。"
-                    : "请在连接设置中启用福建三网探测。")
+            } else if probes.tasks.isEmpty && (!compact || probes.readState != .loading) {
+                Text(probes.emptyMessage)
                     .foregroundColor(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             } else {
@@ -433,7 +426,10 @@ struct FujianProbePanel: View, Equatable {
                             }
                         }
                     } else {
-                        Text(target.carrier + " · 未配置或任务重名").foregroundColor(.secondary)
+                        // Reserve the height of the incoming latency strip on cold launch.
+                        Text(target.carrier + " · " + probes.missingCarrierLabel)
+                            .foregroundColor(.secondary)
+                            .frame(minHeight: compact ? 21 : nil)
                     }
                 }
             }

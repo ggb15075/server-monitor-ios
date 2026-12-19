@@ -26,6 +26,16 @@ private enum ProbeRead<T> {
     }
 }
 
+/// Start the two panel-wide reads before node IDs are available. Only the
+/// matching consumer may publish them, after filtering by visible node IDs.
+private struct ProbeFlight {
+    typealias Result = (ProbeRead<KomariPingRecordsDTO>, ProbeRead<[KomariPingTaskDTO]>)
+    let id = UUID()
+    let reads: Task<Result, Never>
+    var claimed = false
+    var covered: Set<String> = []
+}
+
 private struct DiagnosticEnvelopeStatus: Decodable { var status: String }
 
 /// Do not forward a panel key to another origin, including HTTP redirects.
@@ -52,7 +62,8 @@ actor KomariClient {
     private var pingUpdatedAt: Date?
     private var probeStates: [String: ProbeReadState] = [:]
     private var pingRetryCursor = 0
-    private var pingGeneration = UUID()
+    private var probeFlight: ProbeFlight?
+    private var probeOwner: UUID?
     private var configuringFujian = false
 
     init(config: PanelConfig, token: String, protocolClass: URLProtocol.Type? = nil) throws {
@@ -85,9 +96,20 @@ actor KomariClient {
     }
 
     func cancel() {
+        invalidateProbes()
         session.invalidateAndCancel()
         liveSession.invalidateAndCancel()
         probeSession.invalidateAndCancel()
+    }
+
+    private func invalidateProbes() {
+        probeFlight?.reads.cancel()
+        probeFlight = nil
+        pingCache = PingOverview()
+        pingUpdatedAt = nil
+        pingWarning = nil
+        probeStates = [:]
+        pingRetryCursor = 0
     }
 
     /// Called only after an administrator opts in. Never update or delete old task IDs.
@@ -100,10 +122,7 @@ actor KomariClient {
             configuringFujian = false
             // A timed-out add may already have succeeded. Also invalidate any
             // concurrent snapshot started before the new tasks were visible.
-            pingGeneration = UUID()
-            pingCache = PingOverview()
-            pingUpdatedAt = nil
-            probeStates = [:]
+            invalidateProbes()
         }
         try Task.checkCancellation()
         let tasks: [AdminPingTask]
@@ -131,21 +150,71 @@ actor KomariClient {
         return created
     }
 
-    func snapshot(includeProbes: Bool = true) async throws -> MonitorSnapshot {
-        async let metadata: [String: KomariNodeDTO] = call("common:getNodes")
-        async let statuses: [String: KomariStatusDTO] = call("common:getNodesLatestStatus")
-        let (meta, live) = try await (metadata, statuses)
+    func snapshot(includeProbes: Bool = true, prefetchProbes: Bool = false,
+                  forceProbes: Bool = false, probeSessionID: UUID? = nil) async throws -> MonitorSnapshot {
         try Task.checkCancellation()
-        latestStatuses = live
-        latestNodeIDs = Set(meta.keys)
-        if includeProbes { _ = try await refreshProbes() }
-        try Task.checkCancellation()
-        let nodes = KomariMapper.nodes(meta, statuses: live, pings: pingCache).map { item in
-            var node = item
-            node.probeReadState = probeStates[node.id] ?? .loading
-            return node
+        if let probeSessionID, probeOwner != probeSessionID {
+            // A scene may have stopped in between returning the live snapshot
+            // and starting the consumer. Do not reuse an orphaned prefetch.
+            probeFlight?.reads.cancel()
+            probeFlight = nil
+            probeOwner = probeSessionID
         }
-        return MonitorSnapshot(nodes: nodes, pingWarning: pingWarning)
+        let started = includeProbes || prefetchProbes ? startProbeFlight(force: forceProbes) : nil
+        do {
+            async let metadata: [String: KomariNodeDTO] = call("common:getNodes")
+            async let statuses: [String: KomariStatusDTO] = call("common:getNodesLatestStatus")
+            let (meta, live) = try await (metadata, statuses)
+            try Task.checkCancellation()
+            if let probeSessionID, probeOwner != probeSessionID { throw CancellationError() }
+            latestStatuses = live
+            latestNodeIDs = Set(meta.keys)
+            if includeProbes { _ = try await refreshProbes() }
+            try Task.checkCancellation()
+            let nodes = KomariMapper.nodes(meta, statuses: live, pings: pingCache).map { item in
+                var node = item
+                if let flight = probeFlight, !flight.covered.contains(node.id) {
+                    node.probeReadState = .loading
+                } else {
+                    node.probeReadState = probeStates[node.id] ?? .loading
+                }
+                return node
+            }
+            return MonitorSnapshot(nodes: nodes, pingWarning: pingWarning)
+        } catch {
+            if let started, probeFlight?.id == started {
+                probeFlight?.reads.cancel()
+                probeFlight = nil
+            }
+            if !Task.isCancelled, probeSessionID == nil || probeOwner == probeSessionID,
+               case MonitorError.unauthorized = error {
+                latestNodeIDs = []
+                latestStatuses = [:]
+                invalidateProbes()
+            }
+            throw error
+        }
+    }
+
+    @discardableResult
+    private func startProbeFlight(force: Bool) -> UUID? {
+        if let pending = probeFlight {
+            guard pending.reads.isCancelled else { return nil }
+            probeFlight = nil
+        }
+        let retryInterval: TimeInterval = pingWarning == nil ? 60 : 15
+        let hasNewNodes = latestNodeIDs.contains(where: { probeStates[$0] == nil })
+        guard force || hasNewNodes || (pingUpdatedAt.map({ Date().timeIntervalSince($0) >= retryInterval }) ?? true) else {
+            return nil
+        }
+        let flight = ProbeFlight(reads: Task {
+            async let broad = readProbes(KomariPingRecordsDTO.self, method: "common:getRecords",
+                parameters: ["type": "ping", "hours": 1, "maxCount": 6000])
+            async let configured = readProbes([KomariPingTaskDTO].self, method: "public:getPublicPingTasks")
+            return await (broad, configured)
+        })
+        probeFlight = flight
+        return flight.id
     }
 
     /// The live status endpoint only returns the last *successful* latency.
@@ -153,22 +222,28 @@ actor KomariClient {
     /// success-only value for a missing/failed measurement.
     func refreshProbes(onPartial: (@Sendable (ProbeRefresh) async -> Void)? = nil) async throws -> ProbeRefresh? {
         try Task.checkCancellation()
-        let retryInterval: TimeInterval = pingWarning == nil ? 60 : 15
-        let hasNewNodes = latestNodeIDs.contains(where: { probeStates[$0] == nil })
-        guard hasNewNodes || (pingUpdatedAt.map({ Date().timeIntervalSince($0) >= retryInterval }) ?? true) else {
-            return nil
-        }
-        let generation = pingGeneration
-        let nodeIDs = latestNodeIDs
-        async let broad = readProbes(KomariPingRecordsDTO.self, method: "common:getRecords",
-            parameters: ["type": "ping", "hours": 1, "maxCount": 6000])
-        async let configured = readProbes([KomariPingTaskDTO].self, method: "public:getPublicPingTasks")
-        let (history, taskList) = await (broad, configured)
-        try Task.checkCancellation()
-        guard generation == pingGeneration else { throw CancellationError() }
+        startProbeFlight(force: false)
+        guard let flight = probeFlight, !flight.claimed else { return nil }
+        probeFlight?.claimed = true
+        defer { if probeFlight?.id == flight.id { probeFlight = nil } }
+        return try await withTaskCancellationHandler(operation: {
+            try await consumeProbes(flight, onPartial: onPartial)
+        }, onCancel: { flight.reads.cancel() })
+    }
 
-        var next = history.value.map(PingOverview.init) ?? PingOverview()
-        if next.tasks.isEmpty && taskList.value == nil && !history.denied {
+    private func consumeProbes(_ flight: ProbeFlight,
+                               onPartial: (@Sendable (ProbeRefresh) async -> Void)?) async throws -> ProbeRefresh {
+        let nodeIDs = latestNodeIDs
+        let (history, taskList) = await flight.reads.value
+        try Task.checkCancellation()
+        guard probeFlight?.id == flight.id else { throw CancellationError() }
+        if history.denied || taskList.denied { return denyProbeAccess() }
+
+        var next = await Self.makeOverview(history.value)
+        try Task.checkCancellation()
+        guard probeFlight?.id == flight.id else { throw CancellationError() }
+        let missingTasks = next.tasks.isEmpty && taskList.value == nil
+        if missingTasks {
             next.tasks = pingCache.tasks
         }
         for task in taskList.value ?? [] {
@@ -189,20 +264,21 @@ actor KomariClient {
                 next.records[id]?[task]?.last.map { now.timeIntervalSince($0.time) > 300 } ?? true
             }
         }
-        let scoped = history.denied ? [] : probeBatch(missing)
+        let scoped = probeBatch(missing)
         if let onPartial, history.value != nil, !scoped.isEmpty {
             let covered = nodeIDs.subtracting(missing)
             if !covered.isEmpty {
                 pingCache.tasks = next.tasks
+                probeFlight?.covered = covered
                 for id in covered {
                     pingCache.records[id] = next.records[id]
-                    probeStates[id] = .ready
+                    probeStates[id] = missingTasks ? .failed : sampleState(id, cache: next)
                 }
                 let published = Self.makeProbeRefresh(nodeIDs: covered, cache: pingCache, statuses: latestStatuses,
                                                       states: probeStates, warning: pingWarning)
                 await onPartial(published)
                 try Task.checkCancellation()
-                guard generation == pingGeneration else { throw CancellationError() }
+                guard probeFlight?.id == flight.id else { throw CancellationError() }
             }
         }
         // Strictly bound parallelism and total requests per refresh; rotate
@@ -212,16 +288,17 @@ actor KomariClient {
         for offset in stride(from: 0, to: scoped.count, by: 3) {
             try Task.checkCancellation()
             let page = Array(scoped[offset..<min(offset + 3, scoped.count)])
-            await withTaskGroup(of: (String, KomariPingRecordsDTO?).self) { group in
+            let denied = await withTaskGroup(of: (String, ProbeRead<KomariPingRecordsDTO>).self) { group in
                 for id in page {
                     group.addTask { [self] in
                         let result = await readProbes(KomariPingRecordsDTO.self, method: "common:getRecords",
                             parameters: ["type": "ping", "uuid": id, "hours": 1, "maxCount": 480])
-                        return (id, result.value)
+                        return (id, result)
                     }
                 }
-                for await (id, result) in group {
-                    guard let result else { failedNodes.insert(id); continue }
+                for await (id, read) in group {
+                    if read.denied { group.cancelAll(); return true }
+                    guard let result = read.value else { failedNodes.insert(id); continue }
                     recoveredNodes.insert(id)
                     let scopedRecords = PingOverview(result).records[id, default: [:]]
                     let targets = Self.fujianTaskIDs(nodeID: id, tasks: next.tasks, status: latestStatuses[id])
@@ -235,19 +312,18 @@ actor KomariClient {
                         next.records[id, default: [:]][task] = byID.values.sorted { $0.time < $1.time }
                     }
                 }
+                return false
             }
+            try Task.checkCancellation()
+            guard probeFlight?.id == flight.id else { throw CancellationError() }
+            if denied { return denyProbeAccess() }
         }
         try Task.checkCancellation()
-        guard generation == pingGeneration else { throw CancellationError() }
+        guard probeFlight?.id == flight.id else { throw CancellationError() }
         let postponedNodes = Set(missing).subtracting(scoped)
         var states: [String: ProbeReadState] = [:]
         for id in nodeIDs {
-            if history.denied {
-                next.records[id] = nil
-                states[id] = .unavailable
-                continue
-            }
-            let failed = failedNodes.contains(id) || postponedNodes.contains(id)
+            let failed = missingTasks || failedNodes.contains(id) || postponedNodes.contains(id)
                 || history.value == nil && !recoveredNodes.contains(id)
             if failed {
                 // Only retain recent verified samples for valid, still
@@ -262,23 +338,37 @@ actor KomariClient {
                         next.records[id, default: [:]][task] = saved.filter { now.timeIntervalSince($0.time) <= 3600 }
                     }
                 }
-                let hasData = tasks.contains { !(next.records[id]?[$0]?.isEmpty ?? true) }
-                states[id] = hasData ? .stale : .unavailable
-            } else if taskList.value == nil && next.tasks.isEmpty {
-                states[id] = .unavailable
+                states[id] = .failed
             } else {
-                states[id] = .ready
+                states[id] = sampleState(id, cache: next)
             }
         }
-        pingWarning = history.value == nil || !failedNodes.isEmpty || !postponedNodes.isEmpty || taskList.value == nil && next.tasks.isEmpty
+        pingWarning = history.value == nil || !failedNodes.isEmpty || !postponedNodes.isEmpty || missingTasks
             ? "部分福建探测历史暂未读取，保留可用记录，稍后自动重试。" : nil
         probeStates = states
         pingCache = next
         pingUpdatedAt = Date()
-        var update = Self.makeProbeRefresh(nodeIDs: nodeIDs, cache: next, statuses: latestStatuses,
-                                          states: states, warning: pingWarning)
-        update.accessDenied = history.denied
-        return update
+        return Self.makeProbeRefresh(nodeIDs: nodeIDs, cache: next, statuses: latestStatuses,
+                                     states: states, warning: pingWarning)
+    }
+
+    // Mapping thousands of dates must not block the client's live-metrics actor.
+    private nonisolated static func makeOverview(_ dto: KomariPingRecordsDTO?) async -> PingOverview {
+        dto.map(PingOverview.init) ?? PingOverview()
+    }
+
+    private func sampleState(_ id: String, cache: PingOverview) -> ProbeReadState {
+        let tasks = Self.fujianTaskIDs(nodeID: id, tasks: cache.tasks, status: latestStatuses[id])
+        return tasks.contains { !(cache.records[id]?[$0]?.isEmpty ?? true) } ? .ready : .empty
+    }
+
+    private func denyProbeAccess() -> ProbeRefresh {
+        invalidateProbes()
+        pingUpdatedAt = Date()
+        pingWarning = "无权读取福建探测历史，请检查连接权限。"
+        probeStates = Dictionary(uniqueKeysWithValues: latestNodeIDs.map { ($0, .unavailable) })
+        return ProbeRefresh(series: Dictionary(uniqueKeysWithValues: latestNodeIDs.map { ($0, []) }),
+                            state: probeStates, warning: pingWarning, accessDenied: true)
     }
 
     private static func makeProbeRefresh(nodeIDs: Set<String>, cache: PingOverview, statuses: [String: KomariStatusDTO],

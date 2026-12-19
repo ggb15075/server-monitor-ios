@@ -23,7 +23,13 @@ struct PanelConfig: Codable, Equatable {
 }
 
 enum ProbeReadState: Equatable, Sendable {
-    case loading, ready, unavailable, stale
+    case loading, ready, unavailable, stale, failed, empty
+}
+
+/// A successful response from an older hub may lack the extension entirely
+/// (.ready with no report). An empty node in a supported extension is distinct.
+enum DashboardReportState: Equatable, Sendable {
+    case loading, ready, failed, empty
 }
 
 struct ServerNode: Identifiable, Equatable {

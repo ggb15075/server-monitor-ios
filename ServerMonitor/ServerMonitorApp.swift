@@ -9,6 +9,10 @@ struct ServerMonitorApp: App {
     init() {
         let arguments = ProcessInfo.processInfo.arguments
 #if DEBUG
+        if arguments.contains(DashboardColdStartFixture.argument) {
+            _store = StateObject(wrappedValue: DashboardColdStartFixture.makeStore())
+            return
+        }
         if OfficialReportPreview.isRequested(arguments) {
             // A fresh, non-demo connection keeps this read-only preview away from saved panels.
             let defaults = UserDefaults(suiteName: "OfficialReportPreview-" + UUID().uuidString)!
@@ -32,7 +36,14 @@ struct ServerMonitorApp: App {
         WindowGroup {
             Group {
 #if DEBUG
-                if OfficialReportPreview.isRequested(ProcessInfo.processInfo.arguments) {
+                if ProcessInfo.processInfo.arguments.contains(DashboardColdStartFixture.argument) {
+                    normalContent.overlay(alignment: .bottomTrailing) {
+                        Button("返回测试数据") { DashboardColdStartFixture.releaseResponses() }
+                            .accessibilityIdentifier("fixture-release")
+                            .buttonStyle(.borderedProminent)
+                            .padding()
+                    }
+                } else if OfficialReportPreview.isRequested(ProcessInfo.processInfo.arguments) {
                     NavigationStack {
                         if let job = OfficialReportPreview.job(environment: ProcessInfo.processInfo.environment) {
                             RouteReportView(job: job, nodeName: ProcessInfo.processInfo.environment["NODEQUALITY_REPORT_NODE_NAME"] ?? "已保存的官方报告")

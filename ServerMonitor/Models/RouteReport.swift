@@ -60,8 +60,16 @@ struct DashboardRouteSummary {
     let returnTitle: String?
     let returnWarning: Bool
 
-    init(report: RouteReport?, tcp: TCPQualityReport?, refreshFailed: Bool, now: Date = Date()) {
-        let legacy = report?.returnRoute
+    init(report: RouteReport?, tcp: TCPQualityReport?, refreshFailed: Bool,
+         readState: DashboardReportState = .ready, now: Date = Date()) {
+        // Public remarks can be many days older than the private report. A
+        // pending/failed request is not evidence that a node uses a legacy hub.
+        let legacy = readState == .ready ? report?.returnRoute : nil
+        if readState == .empty {
+            returnTitle = "回程暂无数据"
+            returnWarning = false
+            return
+        }
 
         var seen = Set<String>()
         let labels = (tcp?.rows ?? []).compactMap { point -> String? in
@@ -76,9 +84,18 @@ struct DashboardRouteSummary {
             (tcpDate ?? .distantPast) >= (legacy?.checkedAt ?? .distantPast)
         if let tcp, !labels.isEmpty, preferTCP {
             let stale = tcp.isStale(at: now)
-            let suffix = stale ? " · 过期" : (refreshFailed ? " · 旧值" : "")
-            returnTitle = "回程 " + labels.joined(separator: " / ") + " · IPv4 三网" + suffix
-            returnWarning = true
+            let prefix: String
+            switch readState {
+            case .failed: prefix = "回程同步失败 · 缓存 "
+            case .loading: prefix = "回程同步中 · 缓存 "
+            case .ready, .empty: prefix = "回程 "
+            }
+            let suffix = stale ? " · 过期" : refreshFailed && readState == .ready ? " · 旧值" : ""
+            returnTitle = prefix + labels.joined(separator: " / ") + " · IPv4 三网" + suffix
+            returnWarning = stale || refreshFailed || readState == .failed
+        } else if readState == .loading || readState == .failed {
+            returnTitle = readState == .loading ? "回程同步中" : "回程同步失败"
+            returnWarning = readState == .failed
         } else if let legacy {
             let stale = legacy.isStale(at: now)
             returnTitle = "回程 \(legacy.dashboardSummary)\(stale ? " · 过期" : "")"

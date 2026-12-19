@@ -72,11 +72,11 @@ struct DashboardView: View {
             .refreshable { await refreshDashboard() }
             .task(id: "\(store.connectionID)-\(scenePhase == .active)") {
                 guard scenePhase == .active, !store.isDemo else { return }
-                // Let the active-scene transition and live readings go first.
-                do { try await Task.sleep(nanoseconds: 400_000_000) } catch { return }
+                // startPolling starts the first read alongside the live metrics.
                 while !Task.isCancelled {
-                    store.requestDashboardReports()
                     do { try await Task.sleep(nanoseconds: 60_000_000_000) } catch { return }
+                    guard !Task.isCancelled, scenePhase == .active else { return }
+                    store.requestDashboardReports()
                 }
             }
             .sheet(isPresented: $showSettings) { ConnectionSettingsView() }
@@ -85,7 +85,7 @@ struct DashboardView: View {
 
     private func refreshDashboard() async {
         store.requestDashboardReports(forceCities: true)
-        await store.refresh()
+        await store.refresh(forceProbes: true)
     }
 
     private var header: some View {
@@ -269,20 +269,23 @@ struct CityDashboardGrid: View {
 
     private func serverTile(_ node: ServerNode) -> some View {
         let report = store.tcpReports[node.id]
+        let routeState = store.routeReportState(for: node.id)
+        let badges = DashboardRouteSummary(report: node.routeReport, tcp: report,
+                                            refreshFailed: routeState == .failed, readState: routeState)
         return VStack(spacing: 0) {
             NavigationLink {
                 NodeDetailView(nodeID: node.id)
             } label: {
-                CityNodeCard(node: node, tcpReport: report, tcpSummaryStale: store.tcpSummaryStale,
-                             trafficReport: store.trafficReports[node.id])
+                CityNodeCard(node: node, tcpReport: report, tcpSummaryStale: routeState == .failed,
+                             trafficReport: store.trafficReports[node.id],
+                             trafficState: store.trafficReportState(for: node.id))
             }
             .accessibilityIdentifier("node-" + node.id)
             .buttonStyle(.plain)
 
-            if node.routeReport?.returnRoute != nil || report?.rows.isEmpty == false {
-                let badges = DashboardRouteSummary(report: node.routeReport, tcp: report,
-                                                    refreshFailed: store.tcpSummaryStale)
-                DashboardRouteStrip(nodeID: node.id, title: badges.returnTitle, warning: badges.returnWarning)
+            if let title = badges.returnTitle {
+                DashboardRouteStrip(nodeID: node.id, title: title, warning: badges.returnWarning,
+                                    neutral: routeState == .loading || routeState == .empty)
                     .equatable()
             }
 
@@ -304,17 +307,26 @@ struct CityDashboardGrid: View {
                         Text("全国三网").fontWeight(.medium)
                         Spacer(minLength: 1)
                         let clear = report.rows.filter { $0.band == .clear }.count
-                        Text("\(clear)/\(report.rows.count) 零丢包")
+                        Text((routeState == .failed ? "缓存 " : "") + "\(clear)/\(report.rows.count) 零丢包")
                         Image(systemName: "chevron.right").font(.system(size: 9))
                     }
                     .font(.system(size: 10)).lineLimit(1).minimumScaleFactor(0.8)
-                    .foregroundColor(store.tcpSummaryStale || (!store.isDemo && report.isStale())
+                    .foregroundColor(routeState == .failed || (!store.isDemo && report.isStale())
                                      ? MonitorStyle.orange : MonitorStyle.mint)
                     .frame(minHeight: 38).padding(.horizontal, 10)
                     .background(MonitorStyle.mint.opacity(0.07))
                     .contentShape(Rectangle())
                 }
                 .accessibilityIdentifier("tcp-summary-" + node.id)
+            } else if routeState == .loading {
+                HStack {
+                    Text("全国三网")
+                    Spacer()
+                    Text("同步中")
+                }
+                .font(.system(size: 10)).foregroundColor(.secondary)
+                .frame(minHeight: 38).padding(.horizontal, 10)
+                .background(MonitorStyle.muted.opacity(0.12))
             }
         }
         .buttonStyle(.plain)
@@ -326,12 +338,13 @@ struct CityDashboardGrid: View {
 // Isolate the horizontal scroller from changes to CPU, counters and loading state.
 private struct DashboardRouteStrip: View, Equatable {
     let nodeID: String
-    let title: String?
+    let title: String
     let warning: Bool
+    let neutral: Bool
 
     var body: some View {
         ScrollView(.horizontal) {
-            Pill(title: title ?? "线路未检测", color: warning ? MonitorStyle.orange : MonitorStyle.mint, compact: true)
+            Pill(title: title, color: neutral ? .secondary : warning ? MonitorStyle.orange : MonitorStyle.mint, compact: true)
                 .accessibilityIdentifier("dashboard-return-route")
                 .fixedSize(horizontal: true, vertical: false)
                 .padding(.horizontal, 10)
@@ -347,6 +360,7 @@ private struct CityNodeCard: View {
     let tcpReport: TCPQualityReport?
     let tcpSummaryStale: Bool
     let trafficReport: TrafficReport?
+    let trafficState: DashboardReportState
 
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
@@ -374,7 +388,7 @@ private struct CityNodeCard: View {
                 rate("arrow.up", node.uploadBytesPerSecond, MonitorStyle.mint)
                 rate("arrow.down", node.downloadBytesPerSecond, MonitorStyle.blue)
             }
-            if let traffic = TrafficSummary(node: node, report: trafficReport) {
+            if let traffic = TrafficSummary(node: node, report: trafficReport, readState: trafficState) {
                 TrafficSummaryView(traffic: traffic, compact: true)
             }
             Divider()

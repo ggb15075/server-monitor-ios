@@ -26,9 +26,28 @@ private final class DelayedPanel: URLProtocol {
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
+    private var isLiveRequest: Bool {
+        guard request.url?.path.hasSuffix("/api/rpc2") == true else { return false }
+        var body = request.httpBody ?? Data()
+        if body.isEmpty, let stream = request.httpBodyStream {
+            stream.open()
+            defer { stream.close() }
+            var buffer = [UInt8](repeating: 0, count: 1024)
+            while true {
+                let count = stream.read(&buffer, maxLength: buffer.count)
+                if count <= 0 { break }
+                body.append(contentsOf: buffer.prefix(count))
+            }
+        }
+        guard let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+              let method = json["method"] as? String else { return false }
+        return method == "common:getNodes" || method == "common:getNodesLatestStatus"
+    }
+
     override func startLoading() {
+        let live = isLiveRequest
         Self.lock.lock()
-        guard Self.remaining > 0 else {
+        guard live, Self.remaining > 0 else {
             waiting = true
             Self.pending += 1
             Self.lock.unlock()
@@ -66,16 +85,18 @@ final class DashboardLifecycleTests: XCTestCase {
         defer { store.setActive(false) }
         let connection = store.connectionID
         store.setActive(true)
-        for _ in 0..<150 where DelayedPanel.counts.pending < 2 {
+        for _ in 0..<150 where DelayedPanel.counts.pending < 6 {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
         XCTAssertTrue(store.isLoading)
+        XCTAssertEqual(DelayedPanel.counts.pending, 6)
         store.setActive(false)
         XCTAssertFalse(store.isLoading)
-        for _ in 0..<150 where DelayedPanel.counts.stopped < 2 {
+        for _ in 0..<150 where DelayedPanel.counts.pending != 0 {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
-        XCTAssertGreaterThanOrEqual(DelayedPanel.counts.stopped, 2)
+        XCTAssertEqual(DelayedPanel.counts.pending, 0)
+        XCTAssertGreaterThanOrEqual(DelayedPanel.counts.stopped, 6)
         for _ in 0..<2 {
             let previous = store.lastUpdated
             DelayedPanel.allowPair()

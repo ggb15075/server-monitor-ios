@@ -28,8 +28,9 @@ struct NodeDetailView: View {
                         MessageBanner(text: "\(error) 当前显示上次成功获取的数据。", color: .red)
                     }
                     ServerCard(node: node, tcpReport: store.tcpReports[node.id],
-                               tcpSummaryStale: store.tcpSummaryStale,
-                               trafficReport: store.trafficReports[node.id])
+                               routeState: store.routeReportState(for: node.id),
+                               trafficReport: store.trafficReports[node.id],
+                               trafficState: store.trafficReportState(for: node.id))
                     if store.canCalibrate, let report = store.trafficReports[node.id], report.allowsCalibration {
                         Button {
                             calibrating = true
@@ -44,8 +45,8 @@ struct NodeDetailView: View {
                     }
                     NodeNetworkView(node: node)
                     historySection
-                    let tasks = FujianProbes(node: node, report: store.tcpReports[node.id]).tasks
-                    if !tasks.isEmpty { networkSection(tasks) }
+                    let probes = FujianProbes(node: node, report: store.tcpReports[node.id])
+                    if !probes.tasks.isEmpty { networkSection(probes) }
                     informationSection(node)
                 } else {
                     VStack(spacing: 12) {
@@ -74,7 +75,8 @@ struct NodeDetailView: View {
             await loadHistory()
         }
         .refreshable {
-            async let metrics: Void = store.refresh()
+            store.requestDashboardReports(forceCities: true)
+            async let metrics: Void = store.refresh(forceProbes: true)
             await loadHistory()
             _ = await metrics
         }
@@ -159,15 +161,20 @@ struct NodeDetailView: View {
         .background(MonitorStyle.card, in: RoundedRectangle(cornerRadius: 17))
     }
 
-    private func networkSection(_ tasks: [PingSeries]) -> some View {
+    private func networkSection(_ probes: FujianProbes) -> some View {
         VStack(alignment: .leading, spacing: 15) {
-            Label("福建探测历史", systemImage: "waveform.path")
-                .font(.system(size: 14, weight: .semibold))
-            ForEach(tasks) { ping in
+            HStack {
+                Label("福建探测历史", systemImage: "waveform.path")
+                    .font(.system(size: 14, weight: .semibold))
+                Spacer()
+                Text(probes.statusLabel).font(.system(size: 11)).foregroundColor(.secondary)
+            }
+            ForEach(probes.tasks) { ping in
                 VStack(alignment: .leading, spacing: 8) {
                     PingStrip(ping: ping)
                     HStack {
                         Text(ping.kind.isEmpty ? "探测类型未提供" : ping.kind.uppercased())
+                        if probes.isStale(ping) { Text("旧值").foregroundColor(MonitorStyle.orange) }
                         Spacer()
                         Text("\(ping.samples.count) 次记录")
                     }.font(.system(size: 9)).foregroundColor(.secondary)

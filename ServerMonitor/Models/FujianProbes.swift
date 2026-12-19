@@ -33,6 +33,41 @@ struct FujianProbes {
     var hasSamples: Bool { tasks.contains { !$0.samples.isEmpty } }
     var hasOldSamples: Bool { tasks.contains(where: isStale) }
 
+    /// The age of a measurement and the outcome of a read are independent.
+    /// A saved timeline can still be recent while its replacement is loading.
+    var statusLabel: String {
+        switch readState {
+        case .loading: return hasSamples ? "缓存 · 同步中" : "同步中"
+        case .failed: return hasSamples ? "缓存 · 同步失败" : "同步失败"
+        case .unavailable: return "暂不可读"
+        case .empty: return "暂无数据"
+        case .ready, .stale:
+            if hasOldSamples { return "含旧值" }
+            if hasSamples { return "最近记录" }
+            return tasks.isEmpty ? "暂无数据" : "等待上报"
+        }
+    }
+
+    var missingCarrierLabel: String {
+        switch readState {
+        case .loading: return "同步中"
+        case .failed: return "同步失败"
+        case .unavailable: return "暂不可读"
+        case .empty: return "暂无数据"
+        case .ready, .stale: return "未配置或任务重名"
+        }
+    }
+
+    var emptyMessage: String {
+        switch readState {
+        case .loading: return "正在同步福建三网探测记录。"
+        case .failed: return "同步失败，稍后自动重试。"
+        case .unavailable: return "探测记录暂不可读，请检查面板权限。"
+        case .empty, .ready, .stale:
+            return tasks.isEmpty ? "可在连接设置中启用福建三网探测。" : "等待福建三网探测上报。"
+        }
+    }
+
     func isStale(_ series: PingSeries) -> Bool {
         guard let latest = series.samples.last else { return false }
         return readState == .stale || latest.time < freshnessCutoff
