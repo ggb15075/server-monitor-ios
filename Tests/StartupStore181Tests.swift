@@ -6,6 +6,7 @@ import XCTest
 /// controls completion order without relying on simulator speed or network access.
 private final class StartupPanel: URLProtocol {
     enum Read: Hashable { case metadata, metrics, tasks, history, reports, cities }
+    enum TrafficReply { case unlimited, unavailable, legacy }
     static let ids = ["hub", "400g", "cn2", "four", "five", "six", "seven", "eight"]
     private static let lock = NSLock()
     private static var panels: [String: Scenario] = [:]
@@ -14,15 +15,17 @@ private final class StartupPanel: URLProtocol {
         let host = UUID().uuidString.lowercased() + ".invalid"
         var url: String { "https://" + host }
         let age: TimeInterval?
+        let traffic: TrafficReply
         fileprivate var held: Set<Read>
         fileprivate var errors: Set<Read>
         fileprivate var calls: [Read] = []
         fileprivate var pending: [(Read, StartupPanel)] = []
 
-        init(held: Set<Read>, errors: Set<Read>, age: TimeInterval?) {
+        init(held: Set<Read>, errors: Set<Read>, age: TimeInterval?, traffic: TrafficReply) {
             self.held = held
             self.errors = errors
             self.age = age
+            self.traffic = traffic
             StartupPanel.lock.lock()
             StartupPanel.panels[host] = self
             StartupPanel.lock.unlock()
@@ -46,7 +49,7 @@ private final class StartupPanel: URLProtocol {
             let queued = pending.filter { reads.contains($0.0) }
             pending.removeAll { reads.contains($0.0) }
             StartupPanel.lock.unlock()
-            for (read, request) in queued { request.finish(read, age: age, failed: false) }
+            for (read, request) in queued { request.finish(read, age: age, traffic: traffic, failed: false) }
         }
     }
 
@@ -102,7 +105,7 @@ private final class StartupPanel: URLProtocol {
         let failed = panel.errors.contains(read)
         if held { panel.pending.append((read, self)) }
         Self.lock.unlock()
-        if !held { finish(read, age: panel.age, failed: failed) }
+        if !held { finish(read, age: panel.age, traffic: panel.traffic, failed: failed) }
     }
 
     override func stopLoading() {
@@ -110,18 +113,18 @@ private final class StartupPanel: URLProtocol {
         Self.panels[request.url?.host ?? ""]?.pending.removeAll { $0.1 === self }
     }
 
-    private func finish(_ read: Read, age: TimeInterval?, failed: Bool) {
+    private func finish(_ read: Read, age: TimeInterval?, traffic: TrafficReply, failed: Bool) {
         let response = HTTPURLResponse(url: request.url!, statusCode: failed ? 503 : 200,
                                        httpVersion: nil, headerFields: nil)!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         do {
-            let data = try JSONSerialization.data(withJSONObject: Self.reply(read, age: age))
+            let data = try JSONSerialization.data(withJSONObject: Self.reply(read, age: age, traffic: traffic))
             client?.urlProtocol(self, didLoad: data)
             client?.urlProtocolDidFinishLoading(self)
         } catch { client?.urlProtocol(self, didFailWithError: error) }
     }
 
-    private static func reply(_ read: Read, age: TimeInterval?) -> [String: Any] {
+    private static func reply(_ read: Read, age: TimeInterval?, traffic: TrafficReply) -> [String: Any] {
         let tasks: [[String: Any]] = FujianTarget.all.enumerated().map {
             ["id": $0.offset + 1, "type": "icmp", "name": $0.element.name, "clients": ids]
         }
@@ -156,10 +159,19 @@ private final class StartupPanel: URLProtocol {
                  "route": i < 58 ? "CMI" : "hidden", "loss_pct": 0, "rtt_ms": 33]
             }
             let tcp: [String: Any] = ["checked_at": ISO8601DateFormatter().string(from: now), "rows": rows]
-            let traffic: [String: Any] = ["state": "unlimited", "source": "manual",
-                                           "measured_at": Int(now.timeIntervalSince1970)]
-            return ["status": "success", "can_run": true, "jobs": [String](),
-                    "traffic_reports": ["hub": traffic], "tcpquality_reports": ["hub": tcp]]
+            var envelope: [String: Any] = ["status": "success", "can_run": true, "jobs": [String](),
+                                            "tcpquality_reports": ["hub": tcp]]
+            switch traffic {
+            case .unlimited:
+                let report: [String: Any] = ["state": "unlimited", "source": "manual",
+                                             "measured_at": Int(now.timeIntervalSince1970)]
+                envelope["traffic_reports"] = ["hub": report]
+            case .unavailable:
+                envelope["traffic_reports"] = NSNull()
+            case .legacy:
+                break
+            }
+            return envelope
         }
     }
 }
@@ -189,8 +201,9 @@ final class StartupStore181Tests: XCTestCase {
     @MainActor
     private func makeStore(held: Set<StartupPanel.Read> = [], errors: Set<StartupPanel.Read> = [],
                            age: TimeInterval? = 15, cacheToken: String? = nil,
-                           otherPanel: Bool = false) throws -> (MonitorStore, StartupPanel.Scenario) {
-        let panel = StartupPanel.Scenario(held: held, errors: errors, age: age)
+                           otherPanel: Bool = false,
+                           traffic: StartupPanel.TrafficReply = .unlimited) throws -> (MonitorStore, StartupPanel.Scenario) {
+        let panel = StartupPanel.Scenario(held: held, errors: errors, age: age, traffic: traffic)
         addTeardownBlock { panel.remove() }
         let defaults = try isolatedDefaults()
         if let cacheToken {
@@ -296,6 +309,41 @@ final class StartupStore181Tests: XCTestCase {
         XCTAssertGreaterThan(panel.count(.history), attempts)
         XCTAssertEqual(store.trafficReports["hub"]?.state, .unlimited)
         XCTAssertNil(store.warningMessage)
+    }
+
+    @MainActor
+    func testExplicitlyUnavailableTrafficNeverShowsLegacyQuotaOrDiscardsTCPReport() async throws {
+        let cases: [(StartupPanel.TrafficReply, DashboardReportState)] = [
+            (.unavailable, .failed), (.legacy, .ready)
+        ]
+        for (traffic, expectedState) in cases {
+            let (store, _) = try makeStore(traffic: traffic)
+            defer { store.setActive(false) }
+            try await until { store.dashboardReportState == .ready && store.nodes.count == 8 }
+            let hub = try XCTUnwrap(store.nodes.first { $0.id == "hub" })
+            XCTAssertEqual(hub.trafficLimitBytes, 109_951_162_777_600)
+            XCTAssertNil(store.trafficReports[hub.id])
+            let state = store.trafficReportState(for: hub.id)
+            XCTAssertEqual(state, expectedState)
+            let summary = try XCTUnwrap(TrafficSummary(node: hub, report: store.trafficReports[hub.id],
+                                                       readState: state))
+            if expectedState == .failed {
+                XCTAssertEqual(summary.value, "同步失败")
+                XCTAssertNil(summary.fraction)
+            } else {
+                XCTAssertEqual(summary.title, "流量配额 · 探针累计")
+                XCTAssertTrue(summary.value.hasSuffix(" / 100 TiB"))
+            }
+
+            let tcp = try XCTUnwrap(store.tcpReports[hub.id])
+            XCTAssertEqual(tcp.rows.count, 93)
+            let routeState = store.routeReportState(for: hub.id)
+            XCTAssertEqual(routeState, .ready)
+            let route = DashboardRouteSummary(report: hub.routeReport, tcp: tcp,
+                                              refreshFailed: routeState == .failed, readState: routeState)
+            XCTAssertTrue(route.returnTitle?.contains("CMI") == true)
+            XCTAssertFalse(route.returnWarning)
+        }
     }
 
     @MainActor

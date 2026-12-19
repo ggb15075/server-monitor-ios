@@ -1,5 +1,15 @@
 import Foundation
 
+extension KeyedDecodingContainer {
+    // An older hub omits this key. A current hub sends an explicit null
+    // when billing is unavailable while still serving valid route reports.
+    func decodeIfPresent(_ type: TrafficReports.Type, forKey key: Key) throws -> TrafficReports? {
+        guard contains(key) else { return nil }
+        if try decodeNil(forKey: key) { return .unavailable }
+        return try decode(type, forKey: key)
+    }
+}
+
 /// An optional status extension. A malformed row must not disable route or IP diagnostics.
 struct TrafficReports: Decodable, Equatable {
     private struct Row: Decodable {
@@ -10,6 +20,9 @@ struct TrafficReports: Decodable, Equatable {
     }
 
     let values: [String: TrafficReport]?
+
+    static let unavailable = TrafficReports()
+    private init() { values = nil }
 
     init(from decoder: Decoder) {
         // JSONDecoder preserves dictionary keys (including node IDs with underscores)
