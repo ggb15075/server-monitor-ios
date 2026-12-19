@@ -1,4 +1,8 @@
 import SwiftUI
+#if DEBUG
+import Combine
+import UIKit
+#endif
 
 @main
 @MainActor
@@ -52,6 +56,11 @@ struct ServerMonitorApp: App {
                                 .padding().navigationTitle("完整检测报告")
                         }
                     }
+                } else if DemoLifecycleTest.enabled {
+                    normalContent.overlay(alignment: .bottomTrailing) {
+                        DemoLifecycleBadge(active: scenePhase == .active, tick: store.demoTick)
+                            .padding(6)
+                    }
                 } else {
                     normalContent
                 }
@@ -98,6 +107,52 @@ struct ServerMonitorApp: App {
 }
 
 #if DEBUG
+enum DemoLifecycleTest {
+    static let enabled: Bool = {
+        let arguments = ProcessInfo.processInfo.arguments
+        return arguments.contains("--demo-live") && arguments.contains("--demo-lifecycle")
+    }()
+}
+
+/// Distinguishes a real return from Home from a relaunch without relying on XCTest's cached app state.
+@MainActor
+private final class DemoLifecycleObserver: ObservableObject {
+    static let processNonce = UUID().uuidString
+    @Published private(set) var foregroundCount = 0
+    @Published private(set) var backgroundCount = 0
+    private var subscriptions = Set<AnyCancellable>()
+
+    init() {
+        let center = NotificationCenter.default
+        center.publisher(for: UIApplication.willEnterForegroundNotification)
+            .sink { [weak self] _ in self?.foregroundCount += 1 }
+            .store(in: &subscriptions)
+        center.publisher(for: UIApplication.didEnterBackgroundNotification)
+            .sink { [weak self] _ in self?.backgroundCount += 1 }
+            .store(in: &subscriptions)
+    }
+}
+
+@MainActor
+private struct DemoLifecycleBadge: View {
+    @StateObject private var lifecycle = DemoLifecycleObserver()
+    let active: Bool
+    let tick: Int
+
+    var body: some View {
+        let state = "\(DemoLifecycleObserver.processNonce)|\(lifecycle.foregroundCount)|\(lifecycle.backgroundCount)|\(active ? 1 : 0)|\(tick)"
+        Text("Lifecycle")
+            .font(.caption2)
+            .padding(3)
+            .foregroundStyle(.clear)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Lifecycle")
+            .accessibilityIdentifier("demo-lifecycle")
+            .accessibilityValue(Text(verbatim: state))
+            .allowsHitTesting(false)
+    }
+}
+
 /// CI opens an existing public report. It never enqueues a measurement or uploads results.
 enum OfficialReportPreview {
     static func isRequested(_ arguments: [String]) -> Bool {
