@@ -76,7 +76,7 @@ final class MonitorStore: ObservableObject {
     private var active = false
 #if DEBUG
     var liveDemoEnabled = false
-    private var demoTick = 0
+    private(set) var demoTick = 0
 #endif
 
     init(defaults: UserDefaults = .standard, demo: Bool = false) {

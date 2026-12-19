@@ -299,6 +299,21 @@ struct ServerCard: View {
     let trafficReport: TrafficReport?
     let trafficState: DashboardReportState
 
+    @ViewBuilder
+    private var cpuMetric: some View {
+        let metric = MetricTile(title: "CPU", symbol: "cpu", value: MonitorFormat.percent(node.cpuPercent),
+                                percent: node.cpuPercent, color: MonitorStyle.blue)
+#if DEBUG
+        if DemoLifecycleTest.enabled {
+            metric.accessibilityIdentifier("detail-live-cpu")
+        } else {
+            metric
+        }
+#else
+        metric
+#endif
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 13) {
             HStack(spacing: 8) {
@@ -322,7 +337,7 @@ struct ServerCard: View {
             Divider()
             VStack(spacing: 11) {
                 HStack(spacing: 15) {
-                    MetricTile(title: "CPU", symbol: "cpu", value: MonitorFormat.percent(node.cpuPercent), percent: node.cpuPercent, color: MonitorStyle.blue)
+                    cpuMetric
                     MetricTile(title: "内存", symbol: "memorychip", value: MonitorFormat.percent(node.memoryPercent), percent: node.memoryPercent, color: MonitorStyle.violet)
                 }
                 HStack(spacing: 15) {

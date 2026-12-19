@@ -205,21 +205,35 @@ final class NetworkQualityUITests: XCTestCase {
 
     func testLiveDashboardAndDetailResumeAfterReturningFromHome() throws {
         let app = XCUIApplication()
-        app.launchArguments = ["--demo-live"]
+        app.launchArguments = ["--demo-live", "--demo-lifecycle"]
         app.launch()
         let elements = app.descendants(matching: .any)
         func element(_ id: String) -> XCUIElement { elements.matching(identifier: id).firstMatch }
-        func returnFromHome() {
-            let home = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        let lifecycle = element("demo-lifecycle")
+        let home = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        func readLifecycle() throws -> DemoLifecycleSample {
+            let value = lifecycle.value
+            return try XCTUnwrap(DemoLifecycleSample(value), "Invalid demo lifecycle observation: \(String(describing: value))")
+        }
+        func returnFromHome() throws -> DemoLifecycleSample {
+            let before = try readLifecycle()
+            XCTAssertTrue(before.active, "Expected an active in-app scene before pressing Home")
             XCUIDevice.shared.press(.home)
-            // Synchronize with the system's Home transition before inspecting the app.
             XCTAssertTrue(home.wait(for: .runningForeground, timeout: 15), "Home screen never became active")
-            let state = app.state
-            // A suspended process is fine. A terminated process that activate() would relaunch is not.
-            XCTAssertTrue(state == .runningBackground || state == .runningBackgroundSuspended,
-                          "Expected the same running app in the background; observed \(state.rawValue)")
             app.activate()
             XCTAssertTrue(app.wait(for: .runningForeground, timeout: 10))
+            // The simulated process state can lag SpringBoard. Observe real UIKit callbacks
+            // in the same app process; activating a relaunched process must not pass.
+            let returned = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+                guard let after = DemoLifecycleSample(lifecycle.value) else { return false }
+                return after.active && after.background > before.background && after.foreground > before.foreground
+            }, object: nil)
+            let result = XCTWaiter.wait(for: [returned], timeout: 12)
+            let after = try readLifecycle()
+            XCTAssertEqual(after.nonce, before.nonce, "activate() relaunched the app instead of resuming it")
+            XCTAssertEqual(result, .completed,
+                           "Missing UIKit lifecycle callbacks (background \(before.background) → \(after.background), foreground \(before.foreground) → \(after.foreground), active \(after.active))")
+            return after
         }
         let first = element("node-demo-san-jose")
         let refresh = app.buttons["刷新监控"]
@@ -237,20 +251,52 @@ final class NetworkQualityUITests: XCTestCase {
         }
 
         XCTAssertTrue(element("city-美国 · 洛杉矶").waitForExistence(timeout: 10))
+        XCTAssertTrue(lifecycle.waitForExistence(timeout: 8))
         scrollToHeader(element("city-美国 · 圣何塞"), in: app)
         XCTAssertTrue(first.isHittable)
-        returnFromHome()
+        _ = try returnFromHome()
         checkDashboard()
         try capture("CityForeground.png")
 
         first.tap()
         let detail = app.navigationBars["SJC · Edge 01"]
         XCTAssertTrue(detail.waitForExistence(timeout: 8))
-        returnFromHome()
+        let detailCPU = element("detail-live-cpu")
+        XCTAssertTrue(detailCPU.waitForExistence(timeout: 8))
+        let resumed = try returnFromHome()
         XCTAssertTrue(detail.waitForExistence(timeout: 8))
+        let visibleCPU = detailCPU.label
+        XCTAssertTrue(visibleCPU.contains("%"), visibleCPU)
+        let cpuUpdate = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label CONTAINS %@ AND label != %@",
+                                                                          "%", visibleCPU), object: detailCPU)
+        XCTAssertEqual(XCTWaiter.wait(for: [cpuUpdate], timeout: 10), .completed,
+                       "The detail CPU metric did not update after resuming")
+        XCTAssertGreaterThan(try readLifecycle().demoTick, resumed.demoTick,
+                             "Demo polling did not advance while the detail stayed open")
         XCTAssertTrue(detail.buttons.firstMatch.isHittable)
         detail.buttons.firstMatch.tap()
         checkDashboard()
+    }
+
+    private struct DemoLifecycleSample {
+        let nonce: UUID
+        let foreground: Int
+        let background: Int
+        let active: Bool
+        let demoTick: Int
+
+        init?(_ value: Any?) {
+            guard let raw = value as? String else { return nil }
+            let fields = raw.split(separator: "|", omittingEmptySubsequences: false)
+            guard fields.count == 5, let nonce = UUID(uuidString: String(fields[0])),
+                  let foreground = Int(fields[1]), let background = Int(fields[2]),
+                  fields[3] == "0" || fields[3] == "1", let demoTick = Int(fields[4]) else { return nil }
+            self.nonce = nonce
+            self.foreground = foreground
+            self.background = background
+            self.active = fields[3] == "1"
+            self.demoTick = demoTick
+        }
     }
 
     func testDashboardRouteBadgesScrollHorizontallyAndAllowVerticalScrolling() throws {
